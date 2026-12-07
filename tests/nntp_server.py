@@ -5,6 +5,60 @@ Only binds to 127.0.0.1; no real provider or internet access is needed.
 import socket
 import threading
 import time
+import zlib
+
+
+def yenc_encode(data, name="file.bin", size=None, part=0, total=0, begin=0, end=0,
+                line_length=128, whole_crc=None):
+    """Encode bytes as a yEnc article body (used by the codec/download tests)."""
+    total_size = len(data) if size is None else size
+    out = bytearray()
+    if part:
+        out += (
+            f"=ybegin part={part} total={total} line={line_length} "
+            f"size={total_size} name={name}\r\n"
+        ).encode()
+        out += f"=ypart begin={begin} end={end}\r\n".encode()
+    else:
+        out += f"=ybegin line={line_length} size={total_size} name={name}\r\n".encode()
+    column = 0
+    for byte in data:
+        value = (byte + 42) & 0xFF
+        if value in (0x00, 0x0A, 0x0D, 0x3D):
+            out += b"=" + bytes([(value + 64) & 0xFF])
+            column += 2
+        else:
+            out.append(value)
+            column += 1
+        if column >= line_length:
+            out += b"\r\n"
+            column = 0
+    if column:
+        out += b"\r\n"
+    part_crc = zlib.crc32(data) & 0xFFFFFFFF
+    if part:
+        end_line = f"=yend size={len(data)} part={part} pcrc32={part_crc:08x}"
+        if whole_crc is not None:
+            end_line += f" crc32={whole_crc:08x}"
+    else:
+        end_line = f"=yend size={len(data)} crc32={part_crc:08x}"
+    out += (end_line + "\r\n").encode()
+    return bytes(out)
+
+
+def uu_encode(data, name="file.bin"):
+    """Encode bytes as a uuencoded article body (used by the codec tests)."""
+    lines = [f"begin 644 {name}"]
+    for offset in range(0, len(data), 45):
+        chunk = data[offset:offset + 45]
+        line = [chr(len(chunk) + 32)]
+        for position in range(0, len(chunk), 3):
+            group = chunk[position:position + 3].ljust(3, b"\0")
+            values = (group[0] << 16) | (group[1] << 8) | group[2]
+            line.extend(chr(32 + ((values >> shift) & 0x3F)) for shift in (18, 12, 6, 0))
+        lines.append("".join(line))
+    lines.extend(["`", "end"])
+    return ("\n".join(lines) + "\n").encode()
 
 
 def sample_articles(count=5):

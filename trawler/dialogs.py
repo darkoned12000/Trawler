@@ -1,10 +1,13 @@
 """Settings, group directory and header fetch dialogs."""
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -71,6 +74,24 @@ class ServerSettingsDialog(QDialog):
         form.addRow("Status", self.server_status)
         tabs.addTab(server_page, "Server")
 
+        downloads_page = QWidget()
+        downloads_form = QFormLayout(downloads_page)
+        folder_row = QHBoxLayout()
+        self.download_dir = QLineEdit(self.config.get("download_dir", ""))
+        self.download_dir.setPlaceholderText(str(Path.home() / "Downloads" / "Trawler"))
+        self.download_browse = QPushButton("Browse…")
+        folder_row.addWidget(self.download_dir, 1)
+        folder_row.addWidget(self.download_browse)
+        downloads_form.addRow("Download folder", folder_row)
+        downloads_note = QLabel(
+            "Downloaded files are written here. Leave it empty to use the default "
+            f"({Path.home() / 'Downloads' / 'Trawler'})."
+        )
+        downloads_note.setWordWrap(True)
+        downloads_form.addRow(downloads_note)
+        tabs.addTab(downloads_page, "Downloads")
+        self.download_browse.clicked.connect(self._choose_download_dir)
+
         appearance_page = QWidget()
         appearance_form = QFormLayout(appearance_page)
         self.theme = QComboBox()
@@ -100,6 +121,13 @@ class ServerSettingsDialog(QDialog):
         elif not checked and self.port.value() == 563:
             self.port.setValue(119)
 
+    def _choose_download_dir(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose download folder", self.download_dir.text() or str(Path.home())
+        )
+        if folder:
+            self.download_dir.setText(folder)
+
     def get_config(self):
         return {
             "host": self.host.text().strip(),
@@ -108,6 +136,7 @@ class ServerSettingsDialog(QDialog):
             "username": self.username.text().strip(),
             "password": self.password.text(),
             "remember_password": self.remember_password.isChecked(),
+            "download_dir": self.download_dir.text().strip(),
         }
 
     def _run_job(self, mode):

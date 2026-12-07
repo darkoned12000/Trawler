@@ -121,17 +121,17 @@ Known small items from Phase 0:
 
 ---
 
-## Phase 2 — Download engine ⬜
+## Phase 2 — Download engine 🚧
 
 **Milestone:** select a post, click Download, get the file on disk.
 
 ### 2.1 Article download
-- ⬜ Fetch parts by message-ID with `BODY` (or `ARTICLE`)
-- ⬜ **yEnc decoder** (single and multipart) with CRC32 verification; fast path (consider a C extension or `numpy`/`bytes.translate` approach for speed)
-- ⬜ UU-encoding and MIME/base64 fallback for old posts
-- ⬜ Reassemble parts into the final file using `=ypart` offsets; write directly to the correct position in a preallocated file
-- ⬜ Handle out-of-order and duplicate parts
-- ⬜ Handle missing articles (`430 No such article`) without aborting the whole download
+- ✅ Fetch parts by message-ID with `BODY` (or `ARTICLE`)
+- ✅ **yEnc decoder** (single and multipart) with CRC32 verification; fast path (`bytes.translate`, plus per-part and whole-file CRC checks)
+- ✅ UU-encoding and MIME/base64 fallback for old posts
+- ✅ Reassemble parts into the final file using `=ypart` offsets; write directly to the correct position in a preallocated file
+- ✅ Handle out-of-order and duplicate parts
+- ✅ Handle missing articles (`430 No such article`) without aborting the whole download
 
 ### 2.2 Connection management
 - ⬜ Connection pool with configurable limit per server (default conservative, e.g. 4)
@@ -147,7 +147,7 @@ Known small items from Phase 0:
 - ⬜ Remove, retry, and "re-download missing parts only"
 - ⬜ Persist queue in SQLite; resume after restart or crash
 - ⬜ Temp/incomplete folder separate from the final destination
-- ⬜ Configurable default download folder; per-group override
+- 🚧 Configurable default download folder; per-group override (folder setting done, override pending)
 - ⬜ Disk space check before and during downloading; auto-pause if disk is nearly full
 - ⬜ Global and per-item speed display; overall speed graph
 - 💡 Dry run: estimate total size, download time and quota use before starting
@@ -324,8 +324,9 @@ trawler/
   nntp.py        # NNTPError, NNTPClient and wire-protocol helpers
   db.py          # all SQLite access: schema, groups, subscriptions, headers
   parsing.py     # subject / collection / file-type parsing and search helpers
+  codec.py       # yEnc, uuencode and MIME base64 decoders
   models.py      # GroupModel, SubscriptionModel, PostNode, PostTreeModel
-  jobs.py        # ServerJob, HeaderFetchJob, ArticleFetchJob
+  jobs.py        # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
   dialogs.py     # ServerSettingsDialog, GroupDirectoryDialog, HeaderFetchDialog
   ui.py          # MainWindow (split further as the UI grows)
   utils.py       # pure helpers: dates, sizes, message-IDs, LIKE escaping

@@ -2,11 +2,14 @@
 import socket
 import sqlite3
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from . import codec
 from .db import save_groups, save_header_chunk, server_key, update_group_range
 from .nntp import NNTPClient, NNTPError
+from .utils import human_size, safe_filename, unique_path
 
 class ServerJob(QThread):
     progress = Signal(str)
@@ -233,3 +236,154 @@ class ArticleFetchJob(QThread):
                 self.failed.emit(self.message_id, f"Unexpected error: {e}")
         finally:
             client.quit()
+
+
+class DownloadJob(QThread):
+    """Download files part by part and reassemble them with their codec."""
+    progress = Signal(int, int, str)   # parts done, parts total, message
+    succeeded = Signal(str)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(self, cfg, files, download_dir, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.files = files  # [{"name", "parts": [{"message_id", "number", ...}], "expected_parts"}]
+        self.download_dir = Path(download_dir)
+        self._client = None
+        self._stop = False
+
+    def cancel(self):
+        # Best effort: shutting down the socket interrupts a blocking read.
+        self._stop = True
+        client = self._client
+        if client and client.sock:
+            try:
+                client.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def run(self):
+        cfg = self.cfg
+        client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"])
+        self._client = client
+        try:
+            self.download_dir.mkdir(parents=True, exist_ok=True)
+            self.progress.emit(0, 0, f"Connecting to {cfg['host']}:{cfg['port']}...")
+            client.connect()
+            client.login(cfg["username"], cfg["password"])
+            total = sum(len(item["parts"]) for item in self.files)
+            done = 0
+            summaries = []
+            for item in self.files:
+                if self._stop:
+                    break
+                summary, done = self._download_file(client, item, done, total)
+                summaries.append(summary)
+            if self._stop:
+                self.cancelled.emit("Download cancelled. Partial files were kept.")
+                return
+            self.succeeded.emit("\n".join(summaries))
+        except NNTPError as e:
+            if self._stop:
+                self.cancelled.emit("Download cancelled. Partial files were kept.")
+            else:
+                self.failed.emit(str(e))
+        except OSError as e:
+            if self._stop:
+                self.cancelled.emit("Download cancelled. Partial files were kept.")
+            else:
+                self.failed.emit(f"Could not write the download: {e}")
+        except Exception as e:  # keep the UI alive no matter what
+            self.failed.emit(f"Unexpected error: {e}")
+        finally:
+            client.quit()
+
+    def _download_file(self, client, item, done, total):
+        name = safe_filename(item["name"])
+        path = unique_path(self.download_dir, name)
+        parts = sorted(
+            item["parts"],
+            key=lambda part: (part.get("number") or 0, part.get("article") or 0),
+        )
+        expected = max(item.get("expected_parts") or 0, len(parts))
+        file_size = 0
+        whole_crc = None
+        written = 0
+        missing = 0
+        duplicates = 0
+        crc_errors = 0
+        offsets = set()
+        sequential = 0
+
+        with open(path, "wb") as handle:
+            for part in parts:
+                if self._stop:
+                    break
+                try:
+                    headers, body = client.article_raw(part["message_id"])
+                except NNTPError as e:
+                    if self._stop:
+                        break
+                    missing += 1
+                    done += 1
+                    self.progress.emit(
+                        done, total,
+                        f"{name}: part {part.get('number') or '?'} unavailable ({e})",
+                    )
+                    continue
+                decoded = codec.decode_article(headers, body)
+                data = decoded["data"]
+                if decoded["begin"] and decoded["end"]:
+                    offset = decoded["begin"] - 1          # =ypart is 1-based
+                elif decoded["encoding"] == "yenc" and not decoded["part"]:
+                    offset = 0                             # single-part yEnc
+                else:
+                    offset = sequential                    # uu/base64/raw
+                file_size = max(file_size, decoded["size"])
+                if decoded["crc32"] is not None:
+                    whole_crc = decoded["crc32"]
+                if decoded["pcrc32"] is not None and codec.crc32(data) != decoded["pcrc32"]:
+                    crc_errors += 1
+                    self.progress.emit(
+                        done, total,
+                        f"{name}: CRC mismatch on part {part.get('number') or '?'}",
+                    )
+                if offset in offsets:
+                    duplicates += 1
+                offsets.add(offset)
+                handle.seek(offset)
+                handle.write(data)
+                sequential = max(sequential, offset + len(data))
+                written += 1
+                done += 1
+                self.progress.emit(
+                    done, total,
+                    f"{name}: part {part.get('number') or written} "
+                    f"({human_size(len(data))}, {decoded['encoding']})",
+                )
+            final_size = file_size or sequential
+            if final_size:
+                handle.truncate(final_size)
+
+        if written and whole_crc is not None:
+            actual = codec.crc32_file(path)
+            if actual != whole_crc:
+                crc_errors += 1
+                self.progress.emit(
+                    done, total,
+                    f"{name}: whole-file CRC mismatch (expected {whole_crc:08x}, got {actual:08x})",
+                )
+        if written == 0:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return f"{name}: no parts could be downloaded ({missing} missing).", done
+        summary = (
+            f"{path}: {written}/{expected} parts, {human_size(path.stat().st_size)}"
+            f"{f', {missing} missing' if missing else ''}"
+            f"{f', {duplicates} duplicate' if duplicates else ''}"
+            f"{f', {crc_errors} CRC error(s)' if crc_errors else ''}."
+        )
+        return summary, done

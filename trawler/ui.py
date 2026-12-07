@@ -1,6 +1,7 @@
 """The main window: Browse / Downloads / History."""
 import html
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QFont, QGuiApplication
@@ -49,7 +50,7 @@ from .db import (
     set_subscription_folder,
 )
 from .dialogs import GroupDirectoryDialog, HeaderFetchDialog, ServerSettingsDialog
-from .jobs import ArticleFetchJob, HeaderFetchJob
+from .jobs import ArticleFetchJob, DownloadJob, HeaderFetchJob
 from .models import (
     GroupModel,
     PostTreeModel,
@@ -73,6 +74,7 @@ FILE_TYPE_FILTERS = [
 ]
 
 POST_LOAD_LIMIT = 20000
+POST_LOAD_STEP = 50000
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -82,11 +84,13 @@ class MainWindow(QMainWindow):
         self.job = None
         self.header_job = None
         self.article_job = None
+        self.download_job = None
         self.article_cache = {}
         self.pending_article = None
         self.preview_message_id = None
         self.detail_node = None
         self._threads_user_set = False
+        self.post_load_limit = POST_LOAD_LIMIT
         self.current_group = None
         self.updated = None
         self.config = self._load_config()
@@ -149,6 +153,8 @@ class MainWindow(QMainWindow):
 
         self.group_tabs = QTabWidget()
         self.group_tabs.setDocumentMode(True)
+        self._group_search_texts = {}
+        self._last_group_tab = 0
         self.all_groups_model = GroupModel()
         self.subscribed_groups_model = SubscriptionModel()
         self.all_groups_table = self._make_group_table(self.all_groups_model, "all_groups")
@@ -289,6 +295,14 @@ class MainWindow(QMainWindow):
         self.headers_note = QLabel("")
         self.headers_note.setObjectName("mutedHint")
         middle.addWidget(self.headers_note)
+        load_more_row = QHBoxLayout()
+        self.load_more_btn = QPushButton("Load more headers")
+        self.load_more_btn.hide()
+        self.load_more_label = QLabel("")
+        self.load_more_label.setObjectName("mutedHint")
+        load_more_row.addWidget(self.load_more_btn)
+        load_more_row.addWidget(self.load_more_label, 1)
+        middle.addLayout(load_more_row)
 
         right = QFrame()
         right.setFrameShape(QFrame.StyledPanel)
@@ -319,10 +333,10 @@ class MainWindow(QMainWindow):
         self.read_article_btn.setEnabled(False)
         self.read_article_btn.setToolTip("Load the text of the selected single-part post into the preview")
         self.detail_actions.addWidget(self.read_article_btn)
-        self.queue_selected_btn = QPushButton("Queue selected files")
-        self.queue_selected_btn.setEnabled(False)
-        self.queue_selected_btn.setToolTip("The download engine arrives in Phase 2.")
-        self.detail_actions.addWidget(self.queue_selected_btn)
+        self.download_btn = QPushButton("Download")
+        self.download_btn.setEnabled(False)
+        self.download_btn.setToolTip("Download the selected file or collection")
+        self.detail_actions.addWidget(self.download_btn)
         detail.addLayout(self.detail_actions)
 
         split.addWidget(self.groups_panel)
@@ -376,6 +390,8 @@ class MainWindow(QMainWindow):
         self.post_tree.customContextMenuRequested.connect(self._show_post_context_menu)
         self.post_tree.selectionModel().selectionChanged.connect(self._post_selected)
         self.read_article_btn.clicked.connect(self._read_selected_article)
+        self.download_btn.clicked.connect(self._download_selected)
+        self.load_more_btn.clicked.connect(self._load_more_posts)
 
     def _make_group_table(self, model, name):
         table = QTableView()
@@ -465,7 +481,17 @@ class MainWindow(QMainWindow):
         self._filter_group_tables()
         self._update_group_buttons()
 
-    def _group_tab_changed(self, *_):
+    def _group_tab_changed(self, index):
+        # The search box is shared, so remember each tab's filter instead of
+        # leaking (for example) an All-groups search into the subscriptions.
+        self._group_search_texts[self._last_group_tab] = self.group_search.text()
+        self._last_group_tab = index
+        remembered = self._group_search_texts.get(index, "")
+        if remembered != self.group_search.text():
+            self.group_search.blockSignals(True)
+            self.group_search.setText(remembered)
+            self.group_search.blockSignals(False)
+        self._filter_group_tables()
         self._update_group_count()
         self._update_group_buttons()
 
@@ -554,6 +580,7 @@ class MainWindow(QMainWindow):
         self._clear_preview()
         self.detail_node = None
         self.read_article_btn.setEnabled(False)
+        self.download_btn.setEnabled(False)
 
     def _set_folder(self, name, folder):
         set_subscription_folder(self._server_key(), name, folder)
@@ -701,6 +728,7 @@ class MainWindow(QMainWindow):
     def _show_group(self, name):
         if self.current_group != name:
             self._threads_user_set = False
+            self.post_load_limit = POST_LOAD_LIMIT
         if not self._threads_user_set:
             self.threads_check.blockSignals(True)
             self.threads_check.setChecked(self._looks_text_group(name))
@@ -714,7 +742,7 @@ class MainWindow(QMainWindow):
         )
         self.article_preview.clear()
         self.preview_message_id = None
-        self.queue_selected_btn.setEnabled(False)
+        self.download_btn.setEnabled(False)
 
     def _schedule_post_reload(self, *_):
         if self.current_group:
@@ -738,7 +766,7 @@ class MainWindow(QMainWindow):
         rows, total = load_group_headers(
             self._server_key(),
             self.current_group,
-            POST_LOAD_LIMIT,
+            self.post_load_limit,
             filters["search_text"],
             filters["min_size"],
             filters["max_size"],
@@ -784,9 +812,24 @@ class MainWindow(QMainWindow):
         else:
             note = "No headers cached for this group yet."
         self.headers_note.setText(note)
+        more = total > len(rows)
+        self.load_more_btn.setVisible(more)
+        self.load_more_label.setText(
+            f"{total - len(rows):,} older matching headers are not loaded yet." if more else ""
+        )
         self._clear_preview()
         self.detail_node = None
         self.read_article_btn.setEnabled(False)
+        self.download_btn.setEnabled(False)
+
+    def _load_more_posts(self):
+        if not self.current_group:
+            return
+        scroll = self.post_tree.verticalScrollBar().value()
+        self.post_load_limit += POST_LOAD_STEP
+        self._log(f"Loading more headers for {self.current_group} (window {self.post_load_limit:,})…")
+        self._reload_posts()
+        self.post_tree.verticalScrollBar().setValue(scroll)
 
     def _clear_post_filters(self):
         widgets = (
@@ -884,6 +927,7 @@ class MainWindow(QMainWindow):
     def _show_node_details(self, node):
         self.detail_node = node
         self.read_article_btn.setEnabled(len(node.parts) == 1)
+        self.download_btn.setEnabled(bool(node.articles))
         self.detail_title.setText(node.name)
         if node.kind == "collection":
             par2 = [child for child in node.children if child.name.lower().endswith(".par2")]
@@ -945,9 +989,10 @@ class MainWindow(QMainWindow):
             action = menu.addAction("Bookmark")
             action.triggered.connect(lambda: self._mark_node(node, "bookmarked", True))
         if len(node.parts) == 1:
-            menu.addSeparator()
             read = menu.addAction("Read article")
             read.triggered.connect(lambda: self._load_article_for(node))
+        download = menu.addAction("Download")
+        download.triggered.connect(lambda: self._start_download(node))
         menu.addSeparator()
         expand = menu.addAction("Expand all")
         expand.triggered.connect(self.post_tree.expandAll)
@@ -1026,16 +1071,114 @@ class MainWindow(QMainWindow):
             self._show_group(name)
 
     def _header_job_finished(self):
-        self.progress.hide()
-        self.cancel_btn.hide()
         self.header_job = None
+        self._update_busy_ui()
 
-    def _cancel_header_fetch(self):
-        if self.header_job and self.header_job.isRunning():
-            self.header_job.cancel()
-            self.cancel_btn.setEnabled(False)
-            self.status_label.setText("Cancelling header download…")
-            self._log("Cancelling header download…")
+    def _update_busy_ui(self):
+        busy = any(
+            job and job.isRunning() for job in (self.header_job, self.download_job)
+        )
+        if not busy:
+            self.progress.hide()
+            self.cancel_btn.hide()
+
+    def _cancel_active_job(self):
+        for job, label in ((self.header_job, "header download"), (self.download_job, "download")):
+            if job and job.isRunning():
+                job.cancel()
+                self.cancel_btn.setEnabled(False)
+                self.status_label.setText(f"Cancelling {label}…")
+                self._log(f"Cancelling {label}…")
+                return
+
+    # -- downloading -------------------------------------------------------
+    def _download_dir(self):
+        configured = self.config.get("download_dir")
+        return Path(configured) if configured else Path.home() / "Downloads" / "Trawler"
+
+    def _download_files_for(self, node):
+        file_nodes = node.children if node.kind == "collection" else [node]
+        files = []
+        for file_node in file_nodes:
+            parts = []
+            for part in file_node.parts:
+                message_id = normalize_message_id(part["message_id"])
+                if not message_id:
+                    continue
+                parts.append({
+                    "message_id": message_id,
+                    "article": part["article"],
+                    "subject": part["subject"],
+                    "number": parse_subject(part["subject"])["part"],
+                })
+            if parts:
+                files.append({
+                    "name": file_node.name,
+                    "parts": parts,
+                    "expected_parts": file_node.expected_parts,
+                })
+        return files
+
+    def _download_selected(self):
+        if self.detail_node is not None:
+            self._start_download(self.detail_node)
+
+    def _start_download(self, node):
+        if self.download_job and self.download_job.isRunning():
+            QMessageBox.information(
+                self, "Download running",
+                "Wait for the current download to finish, or cancel it first.",
+            )
+            return
+        files = self._download_files_for(node)
+        if not files:
+            QMessageBox.information(
+                self, "Nothing to download",
+                "The selected post has no message-IDs to fetch.",
+            )
+            return
+        directory = self._download_dir()
+        self.download_job = DownloadJob(dict(self.config), files, directory, self)
+        self.download_job.progress.connect(self._download_progress)
+        self.download_job.succeeded.connect(self._download_succeeded)
+        self.download_job.failed.connect(self._download_failed)
+        self.download_job.cancelled.connect(self._download_cancelled)
+        self.download_job.finished.connect(self._download_job_finished)
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.show()
+        self._log(f"Downloading {len(files)} file(s) to {directory}…")
+        self.status_label.setText(f"Downloading to {directory}…")
+        self.download_job.start()
+
+    def _download_progress(self, done, total, message):
+        if total:
+            self.progress.setRange(0, total)
+            self.progress.setValue(done)
+        else:
+            self.progress.setRange(0, 0)
+        self.status_label.setText(message)
+        self._log(message)
+
+    def _download_succeeded(self, message):
+        self.status_label.setText("Download finished")
+        self._log("Download finished.")
+        for line in message.splitlines():
+            self._log(line)
+
+    def _download_failed(self, message):
+        self.status_label.setText(message)
+        self._log(f"Download error: {message}")
+        QMessageBox.critical(self, "Download failed", message)
+
+    def _download_cancelled(self, message):
+        self.status_label.setText(message)
+        self._log(message)
+
+    def _download_job_finished(self):
+        self.download_job = None
+        self._update_busy_ui()
 
     def _build_downloads_tab(self):
         page = QWidget()
@@ -1069,7 +1212,7 @@ class MainWindow(QMainWindow):
         self.progress.hide()
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.hide()
-        self.cancel_btn.clicked.connect(self._cancel_header_fetch)
+        self.cancel_btn.clicked.connect(self._cancel_active_job)
         self.statusBar().addWidget(self.status_label, 1)
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().addPermanentWidget(self.cancel_btn)
@@ -1186,7 +1329,7 @@ class MainWindow(QMainWindow):
         self.toggle_queue_btn.setText("Hide queue" if visible else "Show queue")
 
     def closeEvent(self, event):
-        for job in (self.header_job, self.article_job):
+        for job in (self.header_job, self.article_job, self.download_job):
             if job and job.isRunning():
                 job.cancel()
                 if not job.wait(10000):

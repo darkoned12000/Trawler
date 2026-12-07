@@ -3,6 +3,7 @@ import re
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 
 def parse_header_date(value):
     """Best-effort RFC 2822 date -> epoch seconds (0 when unknown)."""
@@ -64,3 +65,22 @@ def parse_references(value):
 def like_pattern(term):
     escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
+
+
+def safe_filename(name):
+    """Strip directories and characters that are unsafe in a file name."""
+    name = (name or "").replace("\\", "/").split("/")[-1]
+    name = re.sub(r'[\x00-\x1f<>:"|?*]', "_", name).strip(" .")
+    return name[:200] or "download.bin"
+
+
+def unique_path(directory, name):
+    """A non-existing path inside directory, adding ' (1)', ' (2)' if needed."""
+    directory = Path(directory)
+    path = directory / name
+    stem, suffix = path.stem, path.suffix
+    counter = 1
+    while path.exists():
+        path = directory / f"{stem} ({counter}){suffix}"
+        counter += 1
+    return path

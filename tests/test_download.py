@@ -1,0 +1,155 @@
+"""DownloadJob: yEnc reassembly, missing/duplicate/out-of-order parts, fallbacks."""
+import base64
+import unittest
+from pathlib import Path
+
+from trawler import codec, jobs
+from tests.base import QtTestCase, process_until
+from tests.nntp_server import FakeNNTPServer, handler_for, uu_encode, yenc_encode
+
+
+def article(message_id, body_bytes, subject="post", encoding="8bit"):
+    return {
+        "subject": subject,
+        "from": "poster@example.com",
+        "date": "Mon, 07 Dec 2026 10:00:00 +0000",
+        "message-id": message_id,
+        "references": "",
+        "bytes": len(body_bytes),
+        "lines": 1,
+        "body_bytes": body_bytes,
+        "encoding": encoding,
+    }
+
+
+class DownloadJobTests(QtTestCase):
+    def config(self, server):
+        return {
+            "host": "127.0.0.1", "port": server.port, "ssl": False,
+            "username": "", "password": "",
+        }
+
+    def run_job(self, job):
+        result = {}
+        job.succeeded.connect(lambda message: result.setdefault("ok", message))
+        job.failed.connect(lambda message: result.setdefault("fail", message))
+        job.cancelled.connect(lambda message: result.setdefault("cancel", message))
+        job.start()
+        self.assertTrue(process_until(self.app, job.isFinished), "job did not finish")
+        self.app.processEvents()
+        job.wait()
+        return result
+
+    def make_multipart(self, data, chunk=300, name="movie.bin"):
+        """Return (articles, parts) for a yEnc multipart upload."""
+        articles = {}
+        parts = []
+        total_parts = (len(data) + chunk - 1) // chunk
+        whole_crc = codec.crc32(data)
+        for number in range(1, total_parts + 1):
+            begin = (number - 1) * chunk
+            end = min(len(data), begin + chunk)
+            piece = data[begin:end]
+            message_id = f"<part{number}@test>"
+            articles[number] = article(
+                message_id,
+                yenc_encode(
+                    piece, name=name, size=len(data), part=number, total=total_parts,
+                    begin=begin + 1, end=end,
+                    whole_crc=whole_crc if number == total_parts else None,
+                ),
+                subject=f'"{name}" yEnc ({number}/{total_parts})',
+            )
+            parts.append({"message_id": message_id, "article": number, "number": number})
+        return articles, parts
+
+    def test_multipart_yenc_is_reassembled(self):
+        data = bytes(range(256)) * 8
+        articles, parts = self.make_multipart(data)
+        with FakeNNTPServer(handler_for(articles)) as server:
+            job = jobs.DownloadJob(
+                self.config(server),
+                [{"name": "movie.bin", "parts": parts, "expected_parts": len(parts)}],
+                self._tmp.name,
+            )
+            result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        self.assertEqual((Path(self._tmp.name) / "movie.bin").read_bytes(), data)
+
+    def test_out_of_order_and_duplicate_parts(self):
+        data = bytes(range(200)) * 4
+        articles, parts = self.make_multipart(data, chunk=150)
+        shuffled = [parts[2], parts[0], parts[5], parts[1], parts[4], parts[3], parts[0]]
+        with FakeNNTPServer(handler_for(articles)) as server:
+            job = jobs.DownloadJob(
+                self.config(server),
+                [{"name": "dup.bin", "parts": shuffled, "expected_parts": len(parts)}],
+                self._tmp.name,
+            )
+            result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        self.assertEqual((Path(self._tmp.name) / "dup.bin").read_bytes(), data)
+        self.assertIn("duplicate", result["ok"])
+
+    def test_missing_part_does_not_abort_the_file(self):
+        data = b"x" * 600
+        articles, parts = self.make_multipart(data, chunk=200)
+        del articles[2]  # the server answers 430 for part 2
+        with FakeNNTPServer(handler_for(articles)) as server:
+            job = jobs.DownloadJob(
+                self.config(server),
+                [{"name": "missing.bin", "parts": parts, "expected_parts": 3}],
+                self._tmp.name,
+            )
+            result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        self.assertIn("1 missing", result["ok"])
+        output = (Path(self._tmp.name) / "missing.bin").read_bytes()
+        self.assertEqual(len(output), 600)
+        self.assertEqual(output[:200], data[:200])
+        self.assertEqual(output[200:400], b"\0" * 200)
+        self.assertEqual(output[400:], data[400:])
+
+    def test_uu_fallback(self):
+        data = b"Hello, uu world!\n" * 3
+        articles = {1: article("<uu@test>", uu_encode(data, "hello.txt"), subject="hello.txt")}
+        with FakeNNTPServer(handler_for(articles)) as server:
+            job = jobs.DownloadJob(
+                self.config(server),
+                [{"name": "hello.txt", "parts": [{"message_id": "<uu@test>", "article": 1, "number": 1}], "expected_parts": 1}],
+                self._tmp.name,
+            )
+            result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        self.assertEqual((Path(self._tmp.name) / "hello.txt").read_bytes(), data)
+
+    def test_mime_base64_fallback(self):
+        data = bytes(range(64))
+        articles = {1: article("<b64@test>", base64.encodebytes(data), encoding="base64")}
+        with FakeNNTPServer(handler_for(articles)) as server:
+            job = jobs.DownloadJob(
+                self.config(server),
+                [{"name": "data.bin", "parts": [{"message_id": "<b64@test>", "article": 1, "number": 1}], "expected_parts": 1}],
+                self._tmp.name,
+            )
+            result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        self.assertEqual((Path(self._tmp.name) / "data.bin").read_bytes(), data)
+
+    def test_unsafe_names_cannot_escape_the_download_folder(self):
+        data = b"payload"
+        articles = {1: article("<safe@test>", yenc_encode(data, name="../../evil.bin"))}
+        with FakeNNTPServer(handler_for(articles)) as server:
+            job = jobs.DownloadJob(
+                self.config(server),
+                [{"name": "../../evil.bin", "parts": [{"message_id": "<safe@test>", "article": 1, "number": 1}], "expected_parts": 1}],
+                self._tmp.name,
+            )
+            result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        self.assertEqual((Path(self._tmp.name) / "evil.bin").read_bytes(), data)
+        self.assertFalse((Path(self._tmp.name).parent / "evil.bin").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

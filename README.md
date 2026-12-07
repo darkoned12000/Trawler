@@ -12,8 +12,8 @@ planned versus what exists.
 
 **Current state:** Phases 0 and 1 of the roadmap are implemented – connect,
 list groups, subscribe, fetch and browse headers, read text articles and threads.
-The download engine (Phase 2) is not built yet, so queue/download buttons are
-placeholders.
+Phase 2.1 (article download) works too: you can download a selected file or
+collection to disk. The download queue (2.2–2.4) is not built yet.
 
 ---
 
@@ -156,6 +156,22 @@ warns when the cached group range is unknown.
 - Right-click a post to mark it read/unread or bookmark it (★). Click **Expand
   all** / **Collapse all** there too.
 - Colors: green = complete, orange = incomplete, gray = already seen.
+
+### Downloading files
+
+- Select a post (or a collection) and press **Download** in the details panel,
+  or use right-click → **Download**.
+- yEnc posts are reassembled from their parts using the offsets in the post
+  itself; uuencoded and base64 posts are supported as fallbacks. Parts are
+  verified with their CRC32 checksums, and the whole file is checked when the
+  post includes a full-file checksum.
+- Missing parts do not abort the download: the file is kept with the gaps
+  reported in the activity console (PAR2 repair comes in Phase 3).
+- Files are written to `~/Downloads/Trawler` by default. Change it in
+  **Settings → Preferences → Downloads** (a folder picker is provided), or set
+  `download_dir` in the config file.
+- Progress and a **Cancel** button appear in the status bar; per-part messages
+  go to the activity console.
 
 ### Activity console
 
@@ -316,9 +332,10 @@ NewsReader/
 │   ├── config.py            # app identity, XDG paths, config load/save/migration
 │   ├── utils.py             # dates, sizes, message-IDs, LIKE escaping
 │   ├── parsing.py           # subject / collection / file-type parsing
+│   ├── codec.py             # yEnc, uuencode and MIME base64 decoders
 │   ├── nntp.py              # NNTPError, NNTPClient, overview parsing
 │   ├── db.py                # SQLite storage (groups, subscriptions, headers)
-│   ├── jobs.py              # ServerJob, HeaderFetchJob, ArticleFetchJob
+│   ├── jobs.py              # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
 │   ├── models.py            # group/sidebar models and the posts tree
 │   ├── dialogs.py           # settings, group directory, header fetch dialogs
 │   └── ui.py                # MainWindow and the Browse workspace
@@ -341,7 +358,7 @@ NewsReader/
 | NNTP protocol | `trawler/nntp.py` – `NNTPClient`, `NNTPError`, `header_record`, `parse_overview_line` |
 | Subject parsing | `trawler/parsing.py` – `parse_subject`, `collection_base`, `file_category` |
 | Storage | `trawler/db.py` – `db_connect`, `save_groups`, `load_group_headers`, `save_header_chunk`, `purge_group_headers` |
-| Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob` |
+| Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob`, `DownloadJob` |
 | Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel` |
 | UI | `trawler/ui.py` – `MainWindow`; `trawler/dialogs.py` – the dialogs |
 | Config | `trawler/config.py` – `load_config`, `save_config`, `migrate_legacy_paths` |
@@ -366,7 +383,7 @@ NewsReader/
 
 ## Known limitations
 
-- No download engine yet: queue buttons are disabled until Phase 2.
+- No download queue yet: one file or collection downloads at a time (Phase 2.2–2.3).
 - No NZB import/export, PAR2 verification, extraction or deobfuscation yet.
 - No posting/replying.
 - One server at a time (multi-server support is Phase 5).

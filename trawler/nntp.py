@@ -280,11 +280,11 @@ class NNTPClient:
         return rows
 
     # -- full articles -----------------------------------------------------
-    def article(self, message_id):
-        """Fetch one article. Returns (headers, decoded body text).
+    def article_raw(self, message_id):
+        """Fetch one article as (headers, raw body bytes).
 
-        This is for text previews: lines are normalised to LF. The future
-        binary download path must preserve the raw bytes instead.
+        The body keeps its wire line endings so binary/yEnc payloads decode
+        exactly; text callers can normalise afterwards.
         """
         code, text = self.command(f"ARTICLE {message_id}")
         if code == 430:
@@ -294,7 +294,15 @@ class NNTPClient:
         raw = list(self._raw_lines())
         split = raw.index(b"") if b"" in raw else len(raw)
         headers = message_from_bytes(b"\r\n".join(raw[:split]) + b"\r\n\r\n")
-        body = b"\n".join(raw[split + 1:])
+        body = b"\r\n".join(raw[split + 1:])
+        return headers, body
+
+    def article(self, message_id):
+        """Fetch one article. Returns (headers, decoded body text).
+
+        This is for text previews: lines are normalised to LF.
+        """
+        headers, body = self.article_raw(message_id)
 
         encoding = (headers.get("Content-Transfer-Encoding") or "").strip().lower()
         if encoding == "quoted-printable":
@@ -307,6 +315,7 @@ class NNTPClient:
 
         charset = headers.get_content_charset() or "utf-8"
         try:
-            return headers, body.decode(charset, "replace")
+            text = body.decode(charset, "replace")
         except LookupError:
-            return headers, body.decode("utf-8", "replace")
+            text = body.decode("utf-8", "replace")
+        return headers, text.replace("\r\n", "\n")

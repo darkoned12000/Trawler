@@ -1,6 +1,7 @@
 """Main window and dialog smoke tests (offscreen Qt)."""
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from trawler import config, db, dialogs, nntp, ui
@@ -96,12 +97,53 @@ class MainWindowTests(QtTestCase):
         self.assertGreater(self.win.post_model.rowCount(), 0)
         self.assertIn("Showing cached posts for alt.ui", self.win.log_box.toPlainText())
 
+    def test_load_more_widens_the_header_window(self):
+        headers = [
+            nntp.header_record(n, f"Post {n}", "a@b", "Mon, 07 Dec 2026 10:00:00 +0000", f"<p{n}>", "", 100, 1)
+            for n in range(1, 6)
+        ]
+        self.seed(headers, high=5)
+        with patch.object(ui, "POST_LOAD_LIMIT", 2), patch.object(ui, "POST_LOAD_STEP", 2):
+            self.win._show_group("alt.ui")
+            self.assertEqual(self.win.post_model.rowCount(), 2)
+            self.assertFalse(self.win.load_more_btn.isHidden())
+            self.win._load_more_posts()
+            self.assertEqual(self.win.post_model.rowCount(), 4)
+            self.win._load_more_posts()
+            self.assertEqual(self.win.post_model.rowCount(), 5)
+            self.assertTrue(self.win.load_more_btn.isHidden())
+
+    def test_group_search_is_remembered_per_tab(self):
+        db.save_groups(self.key, [
+            ("alt.ui", 4, "", "y", 10, 1),
+            ("alt.other", 2, "", "y", 2, 1),
+        ])
+        db.set_subscription(self.key, "alt.ui", True)
+        db.set_subscription(self.key, "alt.other", True)
+        self.win._load_group_cache()
+        self.win.group_search.setText("alt.ui")
+        self.assertEqual(self.win.all_groups_model.rowCount(), 1)
+
+        self.win.group_tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(self.win.group_search.text(), "")
+        self.assertEqual(self.win.subscribed_groups_model.rowCount(), 2)
+
+        self.win.group_tabs.setCurrentIndex(0)
+        self.app.processEvents()
+        self.assertEqual(self.win.group_search.text(), "alt.ui")
+
     def test_column_widths_are_interactive_and_remembered(self):
         header = self.win.post_tree.header()
         for column in range(self.win.post_model.columnCount()):
             self.assertEqual(header.sectionResizeMode(column), QHeaderView.Interactive)
         self.win.post_tree.setColumnWidth(0, 123)
         self.assertEqual(self.win.config["column_widths"]["posts"][0], 123)
+
+    def test_download_directory_comes_from_config(self):
+        self.assertEqual(self.win._download_dir(), Path.home() / "Downloads" / "Trawler")
+        self.win.config["download_dir"] = str(Path(self._tmp.name) / "incoming")
+        self.assertEqual(self.win._download_dir(), Path(self._tmp.name) / "incoming")
 
     def test_activity_log_records_actions(self):
         self.win._subscribe_name("alt.ui")
@@ -211,6 +253,15 @@ class SettingsActivityTests(QtTestCase):
         text = " ".join(received)
         self.assertIn("Connecting to 127.0.0.1", text)
         self.assertIn("Connected", text)
+
+
+class ServerSettingsDialogTests(QtTestCase):
+    def test_download_folder_setting(self):
+        dialog = dialogs.ServerSettingsDialog({"download_dir": "/tmp/incoming"}, "system")
+        self.assertEqual(dialog.download_dir.text(), "/tmp/incoming")
+        self.assertEqual(dialog.get_config()["download_dir"], "/tmp/incoming")
+        dialog.download_dir.setText("/tmp/other")
+        self.assertEqual(dialog.get_config()["download_dir"], "/tmp/other")
 
 
 class HeaderFetchDialogTests(QtTestCase):
