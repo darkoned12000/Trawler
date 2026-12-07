@@ -1,0 +1,1197 @@
+"""The main window: Browse / Downloads / History."""
+import html
+from datetime import datetime
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QAction, QFont, QGuiApplication
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTabWidget,
+    QTableView,
+    QToolButton,
+    QTreeView,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import config
+from .db import (
+    count_group_headers,
+    load_group_headers,
+    load_group_info,
+    load_group_state,
+    load_groups,
+    load_subscriptions,
+    mark_subscription_seen,
+    purge_group_headers,
+    server_key,
+    set_headers_mark,
+    set_subscription,
+    set_subscription_favorite,
+    set_subscription_folder,
+)
+from .dialogs import GroupDirectoryDialog, HeaderFetchDialog, ServerSettingsDialog
+from .jobs import ArticleFetchJob, HeaderFetchJob
+from .models import (
+    GroupModel,
+    PostTreeModel,
+    SubscriptionModel,
+    build_post_nodes,
+    build_thread_nodes,
+    filter_post_nodes,
+    filter_thread_nodes,
+)
+from .parsing import parse_subject
+from .utils import date_with_age, human_size, normalize_message_id
+
+FILE_TYPE_FILTERS = [
+    ("", "Any type"),
+    ("video", "Video"),
+    ("audio", "Audio"),
+    ("image", "Image"),
+    ("archive", "Archive / PAR2"),
+    ("nzb", "NZB"),
+    ("other", "Other"),
+]
+
+POST_LOAD_LIMIT = 20000
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Trawler")
+        self.resize(1420, 900)
+        self.job = None
+        self.header_job = None
+        self.article_job = None
+        self.article_cache = {}
+        self.pending_article = None
+        self.preview_message_id = None
+        self.detail_node = None
+        self._threads_user_set = False
+        self.current_group = None
+        self.updated = None
+        self.config = self._load_config()
+        self.theme_name = self.config.get("theme", "system")
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.setCentralWidget(self.tabs)
+        self._build_browse_tab()
+        self._build_downloads_tab()
+        self._build_history_tab()
+        self._build_status_bar()
+        self._build_menu()
+        self._apply_theme(self.theme_name)
+        self._load_group_cache()
+
+    def _build_browse_tab(self):
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(8, 8, 8, 8)
+        toolbar = QHBoxLayout()
+        self.group_title = QLabel("Browse newsgroups")
+        self.group_title.setStyleSheet("font-size: 18px; font-weight: 600;")
+        self.toggle_queue_btn = QPushButton("Show queue")
+        toolbar.addWidget(self.group_title)
+        toolbar.addStretch(1)
+        toolbar.addWidget(self.toggle_queue_btn)
+        outer.addLayout(toolbar)
+
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        self.groups_panel = QFrame()
+        self.groups_panel.setFrameShape(QFrame.StyledPanel)
+        left = QVBoxLayout(self.groups_panel)
+        left.setContentsMargins(8, 8, 8, 8)
+        group_search_row = QHBoxLayout()
+        self.group_search = QLineEdit()
+        self.group_search.setPlaceholderText("Filter newsgroups…")
+        self.group_search.setClearButtonEnabled(True)
+        self.hide_empty_groups = QCheckBox("Hide empty")
+        self.columns_btn = QToolButton()
+        self.columns_btn.setText("Columns ▾")
+        self.columns_btn.setPopupMode(QToolButton.InstantPopup)
+        columns_menu = QMenu(self.columns_btn)
+        self.description_column_action = QAction("Description", self)
+        self.description_column_action.setCheckable(True)
+        self.description_column_action.setChecked(True)
+        self.posting_column_action = QAction("Posting", self)
+        self.posting_column_action.setCheckable(True)
+        self.posting_column_action.setChecked(True)
+        columns_menu.addAction(self.description_column_action)
+        columns_menu.addAction(self.posting_column_action)
+        self.columns_btn.setMenu(columns_menu)
+        self.description_column_action.toggled.connect(lambda visible: self._set_optional_group_column(2, visible))
+        self.posting_column_action.toggled.connect(lambda visible: self._set_optional_group_column(3, visible))
+        group_search_row.addWidget(self.group_search, 1)
+        group_search_row.addWidget(self.hide_empty_groups)
+        group_search_row.addWidget(self.columns_btn)
+        left.addLayout(group_search_row)
+
+        self.group_tabs = QTabWidget()
+        self.group_tabs.setDocumentMode(True)
+        self.all_groups_model = GroupModel()
+        self.subscribed_groups_model = SubscriptionModel()
+        self.all_groups_table = self._make_group_table(self.all_groups_model, "all_groups")
+        self.subscribed_groups_table = self._make_subscription_table()
+        self.group_tabs.addTab(self.all_groups_table, "All NewsGrps")
+
+        subscribed_page = QWidget()
+        subscribed_layout = QVBoxLayout(subscribed_page)
+        subscribed_layout.setContentsMargins(0, 4, 0, 0)
+        folder_row = QHBoxLayout()
+        self.folder_filter = QComboBox()
+        self.folder_filter.setToolTip("Show all subscribed groups, favorites, or one folder")
+        folder_row.addWidget(self.folder_filter, 1)
+        subscribed_layout.addLayout(folder_row)
+        subscribed_layout.addWidget(self.subscribed_groups_table, 1)
+        self.group_tabs.addTab(subscribed_page, "Subscribed NewsGrps")
+        left.addWidget(self.group_tabs, 1)
+
+        group_actions = QHBoxLayout()
+        self.subscribe_btn = QPushButton("Subscribe")
+        self.unsubscribe_btn = QPushButton("Unsubscribe")
+        self.subscribe_btn.setEnabled(False)
+        self.unsubscribe_btn.setEnabled(False)
+        group_actions.addWidget(self.subscribe_btn)
+        group_actions.addWidget(self.unsubscribe_btn)
+        left.addLayout(group_actions)
+        self.group_count_label = QLabel("No group list loaded")
+        self.group_count_label.setObjectName("mutedHint")
+        left.addWidget(self.group_count_label)
+
+        log_header = QHBoxLayout()
+        log_label = QLabel("Activity")
+        log_label.setObjectName("mutedHint")
+        log_header.addWidget(log_label)
+        log_header.addStretch(1)
+        self.clear_log_btn = QToolButton()
+        self.clear_log_btn.setText("Clear")
+        log_header.addWidget(self.clear_log_btn)
+        self.copy_log_btn = QToolButton()
+        self.copy_log_btn.setText("Copy all")
+        self.copy_log_btn.setToolTip(
+            "Copy the whole activity log to the clipboard. You can also select text and press Ctrl+C."
+        )
+        log_header.addWidget(self.copy_log_btn)
+        left.addLayout(log_header)
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(500)
+        self.log_box.setMaximumHeight(200)
+        self.log_box.setPlaceholderText("Connection and download messages appear here.")
+        self.log_box.setToolTip("Select text and press Ctrl+C, or use 'Copy all'.")
+        log_font = QFont("Monospace")
+        log_font.setStyleHint(QFont.TypeWriter)
+        log_font.setPointSize(9)
+        self.log_box.setFont(log_font)
+        left.addWidget(self.log_box)
+        self.clear_log_btn.clicked.connect(self.log_box.clear)
+        self.copy_log_btn.clicked.connect(self._copy_log)
+
+        center = QFrame()
+        center.setFrameShape(QFrame.StyledPanel)
+        middle = QVBoxLayout(center)
+        self.posts_title = QLabel("<b>Posts</b>")
+        middle.addWidget(self.posts_title)
+
+        search_row = QHBoxLayout()
+        self.post_search = QLineEdit()
+        self.post_search.setPlaceholderText("Search subjects… all words must match, -word excludes")
+        self.post_search.setClearButtonEnabled(True)
+        self.file_type_filter = QComboBox()
+        for value, label in FILE_TYPE_FILTERS:
+            self.file_type_filter.addItem(label, value)
+        self.hide_seen = QCheckBox("Hide seen")
+        self.threads_check = QCheckBox("Threads")
+        self.threads_check.setToolTip("Group text posts into reply threads")
+        self.filters_btn = QToolButton()
+        self.filters_btn.setText("Filters ▾")
+        self.filters_btn.setCheckable(True)
+        search_row.addWidget(self.post_search, 1)
+        search_row.addWidget(self.file_type_filter)
+        search_row.addWidget(self.hide_seen)
+        search_row.addWidget(self.threads_check)
+        search_row.addWidget(self.filters_btn)
+        middle.addLayout(search_row)
+
+        self.filter_panel = QWidget()
+        filter_layout = QHBoxLayout(self.filter_panel)
+        filter_layout.setContentsMargins(0, 0, 0, 0)
+        self.min_size = QSpinBox()
+        self.min_size.setRange(0, 1_000_000)
+        self.min_size.setSpecialValueText("Min size")
+        self.min_size.setSuffix(" MB")
+        self.max_size = QSpinBox()
+        self.max_size.setRange(0, 1_000_000)
+        self.max_size.setSpecialValueText("Max size")
+        self.max_size.setSuffix(" MB")
+        self.max_age = QSpinBox()
+        self.max_age.setRange(0, 36_500)
+        self.max_age.setSpecialValueText("Any age")
+        self.max_age.setSuffix(" days")
+        self.min_completion = QSpinBox()
+        self.min_completion.setRange(0, 100)
+        self.min_completion.setSpecialValueText("Any completion")
+        self.min_completion.setSuffix(" %")
+        self.clear_filters_btn = QPushButton("Clear")
+        for widget in (self.min_size, self.max_size, self.max_age, self.min_completion, self.clear_filters_btn):
+            filter_layout.addWidget(widget)
+        filter_layout.addStretch(1)
+        self.filter_panel.hide()
+        middle.addWidget(self.filter_panel)
+
+        self.post_model = PostTreeModel()
+        self.post_tree = QTreeView()
+        self.post_tree.setModel(self.post_model)
+        self.post_tree.setSortingEnabled(True)
+        self.post_tree.sortByColumn(2, Qt.DescendingOrder)
+        self.post_tree.setUniformRowHeights(True)
+        self.post_tree.setSelectionBehavior(QTreeView.SelectRows)
+        self.post_tree.setSelectionMode(QTreeView.SingleSelection)
+        self.post_tree.setEditTriggers(QTreeView.NoEditTriggers)
+        self.post_tree.setAlternatingRowColors(True)
+        self.post_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._setup_columns(
+            self.post_tree, "posts", [380, 170, 140, 90, 90, 80, 150]
+        )
+        self.post_tree.hide()
+        middle.addWidget(self.post_tree, 1)
+
+        self.posts_placeholder = QLabel(
+            "Select a subscribed group to browse its posts.\n\n"
+            "Double-click a group to choose what to download."
+        )
+        self.posts_placeholder.setAlignment(Qt.AlignCenter)
+        self.posts_placeholder.setWordWrap(True)
+        self.posts_placeholder.setObjectName("emptyState")
+        middle.addWidget(self.posts_placeholder, 1)
+
+        self.headers_note = QLabel("")
+        self.headers_note.setObjectName("mutedHint")
+        middle.addWidget(self.headers_note)
+
+        right = QFrame()
+        right.setFrameShape(QFrame.StyledPanel)
+        detail = QVBoxLayout(right)
+        detail.addWidget(QLabel("<b>Post details</b>"))
+        self.detail_title = QLabel("Nothing selected")
+        self.detail_title.setWordWrap(True)
+        self.detail_title.setTextFormat(Qt.PlainText)
+        self.detail_title.setStyleSheet("font-size: 15px; font-weight: 600;")
+        detail.addWidget(self.detail_title)
+        self.detail_body = QLabel("Select a post to inspect its message and attached files. The details panel stays here while you browse.")
+        self.detail_body.setWordWrap(True)
+        self.detail_body.setTextFormat(Qt.RichText)
+        self.detail_body.setObjectName("mutedHint")
+        detail.addWidget(self.detail_body)
+        preview_label = QLabel("<b>Article preview</b>")
+        detail.addWidget(preview_label)
+        self.article_preview = QPlainTextEdit()
+        self.article_preview.setReadOnly(True)
+        self.article_preview.setPlaceholderText("Select a text post to read it here.")
+        preview_font = QFont("Monospace")
+        preview_font.setStyleHint(QFont.TypeWriter)
+        preview_font.setPointSize(9)
+        self.article_preview.setFont(preview_font)
+        detail.addWidget(self.article_preview, 1)
+        self.detail_actions = QHBoxLayout()
+        self.read_article_btn = QPushButton("Read article")
+        self.read_article_btn.setEnabled(False)
+        self.read_article_btn.setToolTip("Load the text of the selected single-part post into the preview")
+        self.detail_actions.addWidget(self.read_article_btn)
+        self.queue_selected_btn = QPushButton("Queue selected files")
+        self.queue_selected_btn.setEnabled(False)
+        self.queue_selected_btn.setToolTip("The download engine arrives in Phase 2.")
+        self.detail_actions.addWidget(self.queue_selected_btn)
+        detail.addLayout(self.detail_actions)
+
+        split.addWidget(self.groups_panel)
+        split.addWidget(center)
+        split.addWidget(right)
+        split.setSizes([360, 680, 360])
+        outer.addWidget(split, 1)
+
+        self.queue_panel = QFrame()
+        self.queue_panel.setFrameShape(QFrame.StyledPanel)
+        queue_layout = QVBoxLayout(self.queue_panel)
+        queue_head = QHBoxLayout()
+        queue_head.addWidget(QLabel("<b>Download queue</b>"))
+        queue_head.addStretch(1)
+        self.queue_status = QLabel("No downloads queued")
+        queue_head.addWidget(self.queue_status)
+        queue_layout.addLayout(queue_head)
+        self.queue_summary = QLabel("Your active downloads will appear here.")
+        self.queue_summary.setObjectName("mutedHint")
+        queue_layout.addWidget(self.queue_summary)
+        self.queue_panel.hide()
+        outer.addWidget(self.queue_panel)
+
+        self.tabs.addTab(page, "Browse")
+        self.toggle_queue_btn.clicked.connect(self.toggle_queue)
+        self.group_search.textChanged.connect(self._filter_group_tables)
+        self.hide_empty_groups.toggled.connect(self._filter_group_tables)
+        self.folder_filter.currentIndexChanged.connect(self._filter_group_tables)
+        self.group_tabs.currentChanged.connect(self._group_tab_changed)
+        self.subscribe_btn.clicked.connect(self.subscribe_selected_group)
+        self.unsubscribe_btn.clicked.connect(self.unsubscribe_selected_group)
+        for table in (self.all_groups_table, self.subscribed_groups_table):
+            table.customContextMenuRequested.connect(lambda pos, view=table: self._show_group_context_menu(view, pos))
+            table.doubleClicked.connect(lambda index, view=table: self._activate_group(view, index))
+            table.selectionModel().selectionChanged.connect(self._update_group_buttons)
+        self.subscribed_groups_table.selectionModel().selectionChanged.connect(self._subscribed_group_selected)
+        self.post_reload_timer = QTimer(self)
+        self.post_reload_timer.setSingleShot(True)
+        self.post_reload_timer.setInterval(250)
+        self.post_reload_timer.timeout.connect(self._reload_posts)
+        self.post_search.textChanged.connect(self._schedule_post_reload)
+        self.file_type_filter.currentIndexChanged.connect(self._schedule_post_reload)
+        self.hide_seen.toggled.connect(self._schedule_post_reload)
+        self.threads_check.toggled.connect(self._threads_toggled)
+        self.min_size.valueChanged.connect(self._schedule_post_reload)
+        self.max_size.valueChanged.connect(self._schedule_post_reload)
+        self.max_age.valueChanged.connect(self._schedule_post_reload)
+        self.min_completion.valueChanged.connect(self._schedule_post_reload)
+        self.filters_btn.toggled.connect(self.filter_panel.setVisible)
+        self.clear_filters_btn.clicked.connect(self._clear_post_filters)
+        self.post_tree.customContextMenuRequested.connect(self._show_post_context_menu)
+        self.post_tree.selectionModel().selectionChanged.connect(self._post_selected)
+        self.read_article_btn.clicked.connect(self._read_selected_article)
+
+    def _make_group_table(self, model, name):
+        table = QTableView()
+        table.setModel(model)
+        table.setSortingEnabled(True)
+        table.setSelectionBehavior(QTableView.SelectRows)
+        table.setSelectionMode(QTableView.SingleSelection)
+        table.setEditTriggers(QTableView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().hide()
+        self._setup_columns(table, name, [190, 75, 160, 80])
+        table.setContextMenuPolicy(Qt.CustomContextMenu)
+        return table
+
+    def _make_subscription_table(self):
+        table = QTableView()
+        table.setModel(self.subscribed_groups_model)
+        table.setSortingEnabled(True)
+        table.setSelectionBehavior(QTableView.SelectRows)
+        table.setSelectionMode(QTableView.SingleSelection)
+        table.setEditTriggers(QTableView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().hide()
+        self._setup_columns(table, "subscriptions", [24, 190, 60, 100])
+        table.sortByColumn(1, Qt.AscendingOrder)
+        table.setContextMenuPolicy(Qt.CustomContextMenu)
+        return table
+
+    def _setup_columns(self, table, name, widths):
+        """All columns are user-resizable; widths persist in the config."""
+        header = table.horizontalHeader() if hasattr(table, "horizontalHeader") else table.header()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        saved = self.config.get("column_widths", {}).get(name) or []
+        for column, width in enumerate(widths):
+            if column < len(saved) and saved[column] > 0:
+                width = saved[column]
+            table.setColumnWidth(column, width)
+        # Connect after applying the widths so restoring does not overwrite them.
+        header.sectionResized.connect(
+            lambda *args, table=table, name=name: self._remember_column_width(table, name)
+        )
+
+    def _remember_column_width(self, table, name):
+        widths = [table.columnWidth(column) for column in range(table.model().columnCount())]
+        self.config.setdefault("column_widths", {})[name] = widths
+
+    def _set_optional_group_column(self, column, visible):
+        self.all_groups_table.setColumnHidden(column, not visible)
+
+    def _server_key(self):
+        return server_key(self.config.get("host", ""), int(self.config.get("port", 563)))
+
+    def _filter_group_tables(self, *_):
+        query = self.group_search.text()
+        hide_empty = self.hide_empty_groups.isChecked()
+        self.all_groups_model.apply_filter(query, hide_empty)
+        self.subscribed_groups_model.apply_filter(query, self.folder_filter.currentData() or "", hide_empty)
+        self._update_group_count()
+
+    def _refresh_folder_filter(self):
+        current = self.folder_filter.currentData()
+        folders = sorted({row[4] for row in self.subscribed_groups if len(row) > 4 and row[4]})
+        self.folder_filter.blockSignals(True)
+        self.folder_filter.clear()
+        self.folder_filter.addItem("All subscriptions", "")
+        self.folder_filter.addItem("★ Favorites", SubscriptionModel.FAVORITES_FILTER)
+        for folder in folders:
+            self.folder_filter.addItem(folder, folder)
+        index = self.folder_filter.findData(current)
+        self.folder_filter.setCurrentIndex(max(0, index))
+        self.folder_filter.blockSignals(False)
+
+    def _current_group_selection(self):
+        if self.group_tabs.currentIndex() == 0:
+            view, model = self.all_groups_table, self.all_groups_model
+        else:
+            view, model = self.subscribed_groups_table, self.subscribed_groups_model
+        index = view.currentIndex()
+        if not index.isValid():
+            return None
+        return model.name_at(index.row())
+
+    def _refresh_group_models(self):
+        self.all_groups_model.set_data(self.cached_groups)
+        self.subscribed_groups_model.set_data(self.subscribed_groups)
+        self._refresh_folder_filter()
+        self._filter_group_tables()
+        self._update_group_buttons()
+
+    def _group_tab_changed(self, *_):
+        self._update_group_count()
+        self._update_group_buttons()
+
+    def _update_group_buttons(self, *_):
+        on_all = self.group_tabs.currentIndex() == 0
+        view = self.all_groups_table if on_all else self.subscribed_groups_table
+        has_selection = view.currentIndex().isValid()
+        self.subscribe_btn.setEnabled(on_all and has_selection)
+        self.unsubscribe_btn.setEnabled(not on_all and has_selection)
+
+    def _update_group_count(self, *_):
+        if not hasattr(self, "group_tabs"):
+            return
+        if self.group_tabs.currentIndex() == 0:
+            model, label = self.all_groups_model, "all groups"
+        else:
+            model, label = self.subscribed_groups_model, "subscriptions"
+        self.group_count_label.setText(f"{model.rowCount():,} {label} shown")
+
+    def subscribe_selected_group(self):
+        self._subscribe_name(self._current_group_selection())
+
+    def unsubscribe_selected_group(self):
+        self._unsubscribe_name(self._current_group_selection())
+
+    def _subscribe_name(self, name):
+        if not name:
+            return
+        key = self._server_key()
+        set_subscription(key, name, True)
+        self.subscribed_groups = load_subscriptions(key)
+        self._refresh_group_models()
+        self.status_label.setText(f"Subscribed to {name}")
+        self._log(f"Subscribed to {name}.")
+
+    def _unsubscribe_name(self, name):
+        if not name:
+            return
+        key = self._server_key()
+        cached = count_group_headers(key, name)
+        purge = self._confirm_unsubscribe(name, cached)
+        if purge is None:
+            return
+        set_subscription(key, name, False)
+        if purge:
+            deleted = purge_group_headers(key, name)
+            self._log(f"Deleted {deleted:,} cached headers for {name}.")
+            if self.current_group == name:
+                self._close_group_view()
+        self.subscribed_groups = load_subscriptions(key)
+        self._refresh_group_models()
+        self.status_label.setText(f"Unsubscribed from {name}")
+        self._log(f"Unsubscribed from {name}.")
+
+    def _confirm_unsubscribe(self, name, cached):
+        """Returns None to cancel, False to keep the cache, True to purge it."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Unsubscribe")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"Unsubscribe from {name}?")
+        if cached:
+            box.setInformativeText(
+                f"{cached:,} cached posts are stored locally. Keeping them makes re-subscribing instant."
+            )
+        else:
+            box.setInformativeText("No cached posts are stored for this group.")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        checkbox = QCheckBox("Also delete cached posts for this group")
+        checkbox.setEnabled(cached > 0)
+        box.setCheckBox(checkbox)
+        if box.exec() != QMessageBox.Yes:
+            return None
+        return checkbox.isChecked()
+
+    def _close_group_view(self):
+        self.current_group = None
+        self.post_model.set_roots([])
+        self.post_tree.hide()
+        self.posts_placeholder.show()
+        self.posts_title.setText("<b>Posts</b>")
+        self.post_search.clear()
+        self.headers_note.clear()
+        self.detail_title.setText("Nothing selected")
+        self.detail_body.setText("Select a post to inspect its headers.")
+        self._clear_preview()
+        self.detail_node = None
+        self.read_article_btn.setEnabled(False)
+
+    def _set_folder(self, name, folder):
+        set_subscription_folder(self._server_key(), name, folder)
+        self.subscribed_groups = load_subscriptions(self._server_key())
+        self._refresh_group_models()
+        self.status_label.setText(
+            f"Moved {name} to {folder}" if folder else f"Removed {name} from its folder"
+        )
+        self._log(
+            f"Moved {name} to folder '{folder}'." if folder else f"Removed {name} from its folder."
+        )
+
+    def _new_folder_for(self, name):
+        folder, ok = QInputDialog.getText(self, "New folder", "Folder name:")
+        if ok and folder.strip():
+            self._set_folder(name, folder.strip())
+
+    def _toggle_favorite(self, entry):
+        favorite = not entry["favorite"]
+        set_subscription_favorite(self._server_key(), entry["name"], favorite)
+        self.subscribed_groups = load_subscriptions(self._server_key())
+        self._refresh_group_models()
+        self._log(
+            f"{'Added' if favorite else 'Removed'} {entry['name']} "
+            f"{'to' if favorite else 'from'} favorites."
+        )
+
+    def _mark_seen(self, name):
+        mark_subscription_seen(self._server_key(), name)
+        self.subscribed_groups = load_subscriptions(self._server_key())
+        self._refresh_group_models()
+        self.status_label.setText(f"Marked {name} as read")
+        self._log(f"Marked {name} as read.")
+
+    def _log(self, message):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        bar = self.log_box.verticalScrollBar()
+        at_bottom = bar.value() >= bar.maximum() - 4
+        self.log_box.appendPlainText(f"[{stamp}] {message}")
+        if at_bottom:
+            bar.setValue(bar.maximum())
+
+    def _copy_log(self):
+        QGuiApplication.clipboard().setText(self.log_box.toPlainText())
+        self.status_label.setText("Activity log copied to the clipboard")
+
+    def _show_group_context_menu(self, view, pos):
+        index = view.indexAt(pos)
+        if not index.isValid():
+            return
+        view.selectRow(index.row())
+        menu = QMenu(self)
+        if view is self.all_groups_table:
+            name = self.all_groups_model.name_at(index.row())
+            if name in {row[0] for row in self.subscribed_groups}:
+                action = menu.addAction("Unsubscribe")
+                action.triggered.connect(lambda: self._unsubscribe_name(name))
+            else:
+                action = menu.addAction("Subscribe")
+                action.triggered.connect(lambda: self._subscribe_name(name))
+        else:
+            entry = self.subscribed_groups_model.entry_at(index.row())
+            action = menu.addAction("Unsubscribe")
+            action.triggered.connect(lambda: self._unsubscribe_name(entry["name"]))
+            menu.addSeparator()
+            favorite = menu.addAction("Remove from favorites" if entry["favorite"] else "Add to favorites")
+            favorite.triggered.connect(lambda: self._toggle_favorite(entry))
+            folder_menu = menu.addMenu("Move to folder")
+            folders = sorted({row[4] for row in self.subscribed_groups if len(row) > 4 and row[4]})
+            for folder in folders:
+                folder_action = folder_menu.addAction(folder)
+                folder_action.triggered.connect(lambda checked=False, f=folder: self._set_folder(entry["name"], f))
+            if folders:
+                folder_menu.addSeparator()
+            new_folder = folder_menu.addAction("New folder…")
+            new_folder.triggered.connect(lambda: self._new_folder_for(entry["name"]))
+            if entry["folder"]:
+                remove_folder = folder_menu.addAction("Remove from folder")
+                remove_folder.triggered.connect(lambda: self._set_folder(entry["name"], ""))
+            menu.addSeparator()
+            mark_read = menu.addAction("Mark all as read")
+            mark_read.triggered.connect(lambda: self._mark_seen(entry["name"]))
+        menu.exec(view.viewport().mapToGlobal(pos))
+
+    def _activate_group(self, view, index):
+        if not index.isValid():
+            return
+        if view is self.all_groups_table:
+            name = self.all_groups_model.name_at(index.row())
+            if name in {row[0] for row in self.subscribed_groups}:
+                self._unsubscribe_name(name)
+            else:
+                self._subscribe_name(name)
+            return
+        self._open_group(self.subscribed_groups_model.name_at(index.row()))
+
+    def _subscribed_group_selected(self, *_):
+        """Single-clicking a subscribed group shows its cached posts immediately."""
+        index = self.subscribed_groups_table.currentIndex()
+        if not index.isValid():
+            return
+        name = self.subscribed_groups_model.name_at(index.row())
+        if name != self.current_group:
+            self._show_group(name)
+            self._log(f"Showing cached posts for {name}.")
+
+    # -- header browsing ---------------------------------------------------
+    def _open_group(self, name):
+        if self.header_job and self.header_job.isRunning():
+            QMessageBox.information(
+                self, "Header download running",
+                "Wait for the current header download to finish, or cancel it first.",
+            )
+            return
+        key = self._server_key()
+        count, low, high = load_group_info(key, name)
+        _last_seen, last_fetched = load_group_state(key, name)
+        if high > 0:
+            self._log(f"Opened {name}: {count:,} articles (range {low:,}–{high:,}).")
+        else:
+            self._log(f"Opened {name}: {count:,} articles (article range not cached yet).")
+        dialog = HeaderFetchDialog(name, count, low, high, last_fetched, self)
+        if dialog.exec() == QDialog.Accepted:
+            choice = dialog.selected_choice()
+            self._start_header_fetch(name, choice, last_fetched)
+        self._show_group(name)
+
+    def _looks_text_group(self, name):
+        """Threaded view by default for discussion groups, flat for binaries."""
+        if "binaries" in name.lower():
+            return False
+        rows, _ = load_group_headers(self._server_key(), name, 200)
+        if not rows:
+            return True
+        binary = sum(
+            1 for row in rows
+            if parse_subject(row[1])["total"] > 1 or "yenc" in row[1].lower()
+        )
+        return binary < max(1, len(rows) // 4)
+
+    def _threads_toggled(self, _checked):
+        self._threads_user_set = True
+        self._schedule_post_reload()
+
+    def _show_group(self, name):
+        if self.current_group != name:
+            self._threads_user_set = False
+        if not self._threads_user_set:
+            self.threads_check.blockSignals(True)
+            self.threads_check.setChecked(self._looks_text_group(name))
+            self.threads_check.blockSignals(False)
+        self.current_group = name
+        self.posts_title.setText(f"<b>Posts</b> · {html.escape(name)}")
+        self._reload_posts()
+        self.detail_title.setText("Nothing selected")
+        self.detail_body.setText(
+            "Select a post to inspect its headers. Download actions arrive with the Phase 2 engine."
+        )
+        self.article_preview.clear()
+        self.preview_message_id = None
+        self.queue_selected_btn.setEnabled(False)
+
+    def _schedule_post_reload(self, *_):
+        if self.current_group:
+            self.post_reload_timer.start()
+
+    def _post_filters(self):
+        return {
+            "search_text": self.post_search.text(),
+            "min_size": self.min_size.value() * 1024 * 1024,
+            "max_size": self.max_size.value() * 1024 * 1024,
+            "max_age_days": self.max_age.value(),
+            "file_type": self.file_type_filter.currentData() or "",
+            "min_completion": self.min_completion.value(),
+            "hide_seen": self.hide_seen.isChecked(),
+        }
+
+    def _reload_posts(self):
+        if not self.current_group:
+            return
+        filters = self._post_filters()
+        rows, total = load_group_headers(
+            self._server_key(),
+            self.current_group,
+            POST_LOAD_LIMIT,
+            filters["search_text"],
+            filters["min_size"],
+            filters["max_size"],
+            filters["max_age_days"],
+        )
+        headers = [
+            {
+                "article": row[0], "subject": row[1], "author": row[2], "date": row[3],
+                "timestamp": row[4], "bytes": row[5], "message_id": row[6], "lines": row[7],
+                "seen": row[8], "bookmarked": row[9], "references": row[10],
+            }
+            for row in rows
+        ]
+        roots = None
+        threaded = self.threads_check.isChecked()
+        self.post_model.set_threaded(threaded)
+        if threaded:
+            roots = filter_thread_nodes(
+                build_thread_nodes(headers, self.current_group),
+                filters["hide_seen"],
+            )
+        else:
+            roots = filter_post_nodes(
+                build_post_nodes(headers, self.current_group),
+                filters["file_type"],
+                filters["min_completion"],
+                filters["hide_seen"],
+            )
+        self.post_model.set_roots(roots)
+        has_rows = bool(roots)
+        self.post_tree.setVisible(has_rows)
+        self.posts_placeholder.setVisible(not has_rows)
+        if total:
+            if total > len(rows):
+                note = (
+                    f"Loaded the newest {len(rows):,} of {total:,} matching headers. "
+                    "Narrow the filters to reach older posts."
+                )
+            else:
+                note = f"{total:,} matching headers."
+            noun = "threads" if threaded else "rows after grouping"
+            note += f" · {len(roots):,} {noun}"
+        else:
+            note = "No headers cached for this group yet."
+        self.headers_note.setText(note)
+        self._clear_preview()
+        self.detail_node = None
+        self.read_article_btn.setEnabled(False)
+
+    def _clear_post_filters(self):
+        widgets = (
+            self.post_search, self.min_size, self.max_size, self.max_age,
+            self.min_completion, self.file_type_filter, self.hide_seen,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.post_search.clear()
+        self.min_size.setValue(0)
+        self.max_size.setValue(0)
+        self.max_age.setValue(0)
+        self.min_completion.setValue(0)
+        self.file_type_filter.setCurrentIndex(0)
+        self.hide_seen.setChecked(False)
+        for widget in widgets:
+            widget.blockSignals(False)
+        self._reload_posts()
+
+    def _post_selected(self, *_):
+        indexes = self.post_tree.selectionModel().selectedRows()
+        if not indexes:
+            return
+        node = indexes[0].internalPointer()
+        self._show_node_details(node)
+        if self.threads_check.isChecked():
+            self._load_article_for(node)
+        elif len(node.parts) == 1:
+            self._clear_preview("Use the 'Read article' button to preview this post.")
+        else:
+            self._clear_preview("Multipart posts cannot be previewed as text.")
+
+    def _read_selected_article(self):
+        if self.detail_node is not None:
+            self._load_article_for(self.detail_node)
+
+    def _clear_preview(self, hint="Select a text post to read it here."):
+        self.preview_message_id = None
+        self.article_preview.clear()
+        self.article_preview.setPlaceholderText(hint)
+
+    def _load_article_for(self, node):
+        if len(node.parts) != 1:
+            self._clear_preview("Only single-part text posts can be previewed.")
+            return
+        message_id = normalize_message_id(node.parts[0]["message_id"])
+        if not message_id:
+            self._clear_preview("This post has no message-ID, so it cannot be fetched.")
+            return
+        self.preview_message_id = message_id
+        cached = self.article_cache.get(message_id)
+        if cached is not None:
+            self.article_preview.setPlainText(cached)
+            return
+        self.article_preview.clear()
+        self.article_preview.setPlaceholderText("Loading article…")
+        self.pending_article = message_id
+        self._start_next_article()
+
+    def _start_next_article(self):
+        if self.article_job and self.article_job.isRunning():
+            return
+        if not self.pending_article:
+            return
+        message_id = self.pending_article
+        self.pending_article = None
+        self.article_job = ArticleFetchJob(dict(self.config), message_id, self)
+        self.article_job.progress.connect(self._article_progress)
+        self.article_job.succeeded.connect(self._article_loaded)
+        self.article_job.failed.connect(self._article_failed)
+        self.article_job.finished.connect(self._article_job_finished)
+        self.article_job.start()
+
+    def _article_progress(self, message):
+        if self.preview_message_id and not self.article_preview.toPlainText():
+            self.article_preview.setPlaceholderText(message)
+
+    def _article_loaded(self, message_id, text):
+        self.article_cache[message_id] = text
+        while len(self.article_cache) > 100:
+            self.article_cache.pop(next(iter(self.article_cache)))
+        if message_id == self.preview_message_id:
+            self.article_preview.setPlainText(text)
+
+    def _article_failed(self, message_id, message):
+        self._log(f"Could not fetch article {message_id}: {message}")
+        if message_id == self.preview_message_id:
+            self.article_preview.setPlainText(f"Could not load the article.\n\n{message}")
+
+    def _article_job_finished(self):
+        self.article_job = None
+        if self.pending_article:
+            self._start_next_article()
+
+    def _show_node_details(self, node):
+        self.detail_node = node
+        self.read_article_btn.setEnabled(len(node.parts) == 1)
+        self.detail_title.setText(node.name)
+        if node.kind == "collection":
+            par2 = [child for child in node.children if child.name.lower().endswith(".par2")]
+            par2_text = f"yes · {len(par2)} file(s)" if par2 else "none detected"
+            file_items = "".join(
+                f"<li>{html.escape(child.name)} · {child.cached_parts:,}/{child.expected_parts:,} parts · "
+                f"{human_size(child.size)} · {child.completion}%</li>"
+                for child in node.children[:40]
+            )
+            if len(node.children) > 40:
+                file_items += f"<li>… and {len(node.children) - 40:,} more files</li>"
+            self.detail_body.setText(
+                f"<p><b>Collection</b> · {len(node.children)} files<br>"
+                f"Poster: {html.escape(node.author_label)}<br>"
+                f"Newest post: {date_with_age(*node.newest_pair)}<br>"
+                f"Size: {human_size(node.size)}<br>"
+                f"Parts cached: {node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
+                f"PAR2: {par2_text}</p>"
+                f"<ul>{file_items}</ul>"
+            )
+        elif node.kind == "thread":
+            part = node.parts[0]
+            self.detail_body.setText(
+                f"<p><b>Text post</b><br>"
+                f"Poster: {html.escape(node.author)}<br>"
+                f"Date: {date_with_age(part['date'], part['timestamp'])}<br>"
+                f"This post: {human_size(part['bytes'])} · {part['lines']:,} lines<br>"
+                f"Thread: {node.reply_count:,} replies · {human_size(node.size)}<br>"
+                f"Message-ID: {html.escape(part['message_id'])}</p>"
+            )
+        else:
+            articles = node.articles
+            span = f"{min(articles):,}–{max(articles):,}" if articles else "unknown"
+            self.detail_body.setText(
+                f"<p><b>File</b><br>"
+                f"Poster: {html.escape(node.author)}<br>"
+                f"Newest post: {date_with_age(*node.newest_pair)}<br>"
+                f"Size: {human_size(node.size)}<br>"
+                f"Parts cached: {node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
+                f"Articles: {span}</p>"
+            )
+
+    def _show_post_context_menu(self, pos):
+        index = self.post_tree.indexAt(pos)
+        if not index.isValid():
+            return
+        node = index.internalPointer()
+        menu = QMenu(self)
+        if node.seen:
+            action = menu.addAction("Mark as unread")
+            action.triggered.connect(lambda: self._mark_node(node, "seen", False))
+        else:
+            action = menu.addAction("Mark as read")
+            action.triggered.connect(lambda: self._mark_node(node, "seen", True))
+        if node.bookmarked:
+            action = menu.addAction("Remove bookmark")
+            action.triggered.connect(lambda: self._mark_node(node, "bookmarked", False))
+        else:
+            action = menu.addAction("Bookmark")
+            action.triggered.connect(lambda: self._mark_node(node, "bookmarked", True))
+        if len(node.parts) == 1:
+            menu.addSeparator()
+            read = menu.addAction("Read article")
+            read.triggered.connect(lambda: self._load_article_for(node))
+        menu.addSeparator()
+        expand = menu.addAction("Expand all")
+        expand.triggered.connect(self.post_tree.expandAll)
+        collapse = menu.addAction("Collapse all")
+        collapse.triggered.connect(self.post_tree.collapseAll)
+        menu.exec(self.post_tree.viewport().mapToGlobal(pos))
+
+    def _mark_node(self, node, field, value):
+        set_headers_mark(self._server_key(), self.current_group, node.articles, field, value)
+        for part in node.all_parts:
+            part[field] = 1 if value else 0
+        self.post_model.refresh_node(node)
+        self._show_node_details(node)
+        count = len(node.articles)
+        if field == "seen":
+            self._log(f"Marked {count:,} header(s) as {'read' if value else 'unread'} in {self.current_group}.")
+        else:
+            self._log(f"{'Bookmarked' if value else 'Removed bookmark from'} {count:,} header(s) in {self.current_group}.")
+        if field == "seen" and self.hide_seen.isChecked():
+            self._reload_posts()
+
+    def _start_header_fetch(self, name, choice, last_fetched):
+        mode = choice["mode"]
+        label = {
+            "new": "only new articles",
+            "articles": f"the last {choice['articles']:,} articles",
+            "days": f"the last {choice['days']} days",
+            "all": "everything",
+        }.get(mode, mode)
+        self._log(f"Fetching headers for {name} ({label})…")
+        self.header_job = HeaderFetchJob(
+            dict(self.config), name, mode,
+            articles=choice["articles"], days=choice["days"],
+            last_fetched=last_fetched, parent=self,
+        )
+        self.header_job.progress.connect(self._header_progress)
+        self.header_job.succeeded.connect(self._header_succeeded)
+        self.header_job.failed.connect(self._header_failed)
+        self.header_job.cancelled.connect(self._header_cancelled)
+        self.header_job.finished.connect(self._header_job_finished)
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.show()
+        self.status_label.setText(f"Fetching headers for {name}…")
+        self.header_job.start()
+
+    def _header_progress(self, fetched, total, message):
+        if total > 0:
+            self.progress.setRange(0, total)
+            self.progress.setValue(fetched)
+        else:
+            self.progress.setRange(0, 0)
+        self.status_label.setText(message)
+        self._log(message)
+
+    def _header_succeeded(self, message):
+        self.status_label.setText(message)
+        self._log(message)
+        self._refresh_group_if_current()
+
+    def _header_failed(self, message):
+        self.status_label.setText(message)
+        self._log(f"Error: {message}")
+        QMessageBox.critical(self, "Header download failed", message)
+
+    def _header_cancelled(self, message):
+        self.status_label.setText(message)
+        self._log(message)
+        self._refresh_group_if_current()
+
+    def _refresh_group_if_current(self):
+        job = self.header_job
+        name = job.group_name if job else self.current_group
+        if name and self.current_group == name:
+            self._show_group(name)
+
+    def _header_job_finished(self):
+        self.progress.hide()
+        self.cancel_btn.hide()
+        self.header_job = None
+
+    def _cancel_header_fetch(self):
+        if self.header_job and self.header_job.isRunning():
+            self.header_job.cancel()
+            self.cancel_btn.setEnabled(False)
+            self.status_label.setText("Cancelling header download…")
+            self._log("Cancelling header download…")
+
+    def _build_downloads_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        heading = QLabel("Downloads")
+        heading.setStyleSheet("font-size: 18px; font-weight: 600;")
+        layout.addWidget(heading)
+        self.downloads_empty = QLabel("Nothing is downloading yet.\n\nWhen you queue files from Browse, active jobs and their progress will be shown here.")
+        self.downloads_empty.setAlignment(Qt.AlignCenter)
+        self.downloads_empty.setObjectName("emptyState")
+        layout.addWidget(self.downloads_empty, 1)
+        self.tabs.addTab(page, "Downloads")
+
+    def _build_history_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        heading = QLabel("Download history")
+        heading.setStyleSheet("font-size: 18px; font-weight: 600;")
+        layout.addWidget(heading)
+        self.history_empty = QLabel("Completed and failed downloads will be recorded here.")
+        self.history_empty.setAlignment(Qt.AlignCenter)
+        self.history_empty.setObjectName("emptyState")
+        layout.addWidget(self.history_empty, 1)
+        self.tabs.addTab(page, "History")
+
+    def _build_status_bar(self):
+        self.status_label = QLabel("Ready")
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setMaximumWidth(150)
+        self.progress.hide()
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.hide()
+        self.cancel_btn.clicked.connect(self._cancel_header_fetch)
+        self.statusBar().addWidget(self.status_label, 1)
+        self.statusBar().addPermanentWidget(self.progress)
+        self.statusBar().addPermanentWidget(self.cancel_btn)
+
+    def _build_menu(self):
+        # Keep the menu bar clear on the left and place app controls at the far right.
+        corner = QWidget(self.menuBar())
+        corner_layout = QHBoxLayout(corner)
+        corner_layout.setContentsMargins(0, 0, 8, 0)
+        corner_layout.setSpacing(6)
+
+        settings_button = QToolButton(corner)
+        settings_button.setText("Settings")
+        settings_button.setPopupMode(QToolButton.InstantPopup)
+        settings_menu = QMenu(settings_button)
+        server_action = QAction("Preferences…", self)
+        server_action.triggered.connect(self.open_settings)
+        settings_menu.addAction(server_action)
+        settings_button.setMenu(settings_menu)
+
+        exit_button = QPushButton("Exit", corner)
+        exit_button.clicked.connect(self.close)
+        corner_layout.addWidget(settings_button)
+        corner_layout.addWidget(exit_button)
+        self.menuBar().setCornerWidget(corner, Qt.TopRightCorner)
+
+    def _load_config(self):
+        return config.load_config()
+
+    def _save_config(self):
+        error = config.save_config(self.config)
+        if error:
+            self.statusBar().showMessage(error, 6000)
+
+    def _apply_theme(self, theme):
+        app = QApplication.instance()
+        if theme == "system":
+            app.setStyleSheet("")
+            app.setPalette(app.style().standardPalette())
+            return
+        from PySide6.QtGui import QPalette, QColor
+        palette = QPalette()
+        if theme == "dark":
+            palette.setColor(QPalette.Window, QColor("#20242b"))
+            palette.setColor(QPalette.WindowText, QColor("#e7eaf0"))
+            palette.setColor(QPalette.Base, QColor("#171a20"))
+            palette.setColor(QPalette.AlternateBase, QColor("#252a33"))
+            palette.setColor(QPalette.ToolTipBase, QColor("#2b303a"))
+            palette.setColor(QPalette.ToolTipText, QColor("#f4f5f7"))
+            palette.setColor(QPalette.Text, QColor("#e7eaf0"))
+            palette.setColor(QPalette.Button, QColor("#2b303a"))
+            palette.setColor(QPalette.ButtonText, QColor("#e7eaf0"))
+            palette.setColor(QPalette.Highlight, QColor("#3d78b8"))
+            palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+        else:
+            palette = app.style().standardPalette()
+        app.setPalette(palette)
+
+    def open_settings(self):
+        dialog = ServerSettingsDialog(self.config, self.theme_name, self)
+        dialog.activity.connect(self._log)
+        if dialog.exec() == QDialog.Accepted:
+            self.config.update(dialog.get_config())
+            self.theme_name = dialog.theme.currentData()
+            self.config["theme"] = self.theme_name
+            self._save_config()
+            self._apply_theme(self.theme_name)
+            self._log(
+                f"Settings saved for {self.config.get('host') or '(no server)'}:"
+                f"{self.config.get('port', 563)}."
+            )
+            self._load_group_cache()
+
+    def _load_group_cache(self):
+        host = self.config.get("host", "").strip()
+        if not host:
+            self.cached_groups = []
+            self.subscribed_groups = []
+            self.updated = None
+            self._refresh_group_models()
+            self.status_label.setText("Set up your Usenet server in Settings to get started.")
+            return
+        key = server_key(host, int(self.config.get("port", 563)))
+        self.cached_groups, self.updated = load_groups(key)
+        self.subscribed_groups = load_subscriptions(key)
+        self._refresh_group_models()
+        if self.cached_groups:
+            self.status_label.setText(f"{len(self.cached_groups):,} groups cached · list refreshed {self.updated or 'unknown'}")
+            self._log(
+                f"Loaded {len(self.cached_groups):,} groups from the local cache for {key} "
+                f"(list refreshed {self.updated or 'unknown'})."
+            )
+        else:
+            self.status_label.setText("No group list cached yet. Open Settings → Server to download it.")
+            self._log(f"No cached group list for {key}. Download it from Settings → Server.")
+
+    def open_group_directory(self):
+        if not self.config.get("host"):
+            self._log("No server configured; open Settings first.")
+            QMessageBox.information(self, "Server not configured", "Open Settings → Server and enter your provider details first.")
+            self.open_settings()
+            return
+        rows, updated = load_groups(server_key(self.config["host"], int(self.config["port"])))
+        if not rows:
+            self._log("No cached group list; download it from Settings → Server.")
+            QMessageBox.information(self, "No group list", "Open Settings → Server and choose Download group list first.")
+            self.open_settings()
+            rows, updated = load_groups(server_key(self.config["host"], int(self.config["port"])))
+        GroupDirectoryDialog(rows, updated, self).exec()
+
+    def toggle_queue(self):
+        visible = not self.queue_panel.isVisible()
+        self.queue_panel.setVisible(visible)
+        self.toggle_queue_btn.setText("Hide queue" if visible else "Show queue")
+
+    def closeEvent(self, event):
+        for job in (self.header_job, self.article_job):
+            if job and job.isRunning():
+                job.cancel()
+                if not job.wait(10000):
+                    self.status_label.setText("Waiting for the download to stop…")
+                    event.ignore()
+                    return
+        self._save_config()
+        super().closeEvent(event)

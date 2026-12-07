@@ -1,0 +1,603 @@
+"""Qt item models and the grouped/threaded post tree."""
+from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtGui import QColor, QFont
+
+from .parsing import common_title, file_category, parse_subject
+from .utils import date_with_age, human_size, normalize_message_id, parse_references
+
+class GroupModel(QAbstractTableModel):
+    HEADERS = ["Newsgroup", "Articles", "Description", "Posting"]
+
+    def __init__(self):
+        super().__init__()
+        # (name, article_count, description, posting_status, search_key)
+        self._all = []
+        self._rows = []
+        self._sort = (0, Qt.AscendingOrder)
+
+    @property
+    def total(self):
+        return len(self._all)
+
+    def set_data(self, rows):
+        prepared = []
+        posting_labels = {
+            "y": "Allowed",
+            "m": "Moderated",
+            "n": "Read-only",
+            "j": "Read-only",
+        }
+        for row in rows:
+            name, count = row[0], row[1]
+            description = row[2] if len(row) > 2 and row[2] else "—"
+            flag = row[3] if len(row) > 3 else ""
+            posting = posting_labels.get(flag.lower(), "Unknown")
+            prepared.append((name, count, description, posting,
+                             f"{name} {description} {posting}".lower()))
+        self._all = prepared
+
+    def apply_filter(self, text="", hide_empty=False):
+        terms = text.lower().split()
+        self.beginResetModel()
+        self._rows = [
+            row for row in self._all
+            if (not hide_empty or row[1] > 0) and all(term in row[4] for term in terms)
+        ]
+        self._sort_rows()
+        self.endResetModel()
+
+    def _sort_rows(self):
+        col, order = self._sort
+        self._rows.sort(key=lambda row: row[col].casefold() if isinstance(row[col], str) else row[col],
+                        reverse=(order == Qt.DescendingOrder))
+
+    def name_at(self, row):
+        return self._rows[row][0]
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else 4
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self._rows[index.row()]
+        if role == Qt.DisplayRole:
+            return f"{row[1]:,}" if index.column() == 1 else row[index.column()]
+        if role == Qt.TextAlignmentRole and index.column() == 1:
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        return None
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.HEADERS[section]
+        return None
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        self._sort = (column, order)
+        self.layoutAboutToBeChanged.emit()
+        self._sort_rows()
+        self.layoutChanged.emit()
+
+class SubscriptionModel(QAbstractTableModel):
+    """Compact sidebar list of subscribed groups.
+
+    Row tuple layout:
+      0 star   1 name   2 new   3 folder   4 favorite   5 raw folder
+      6 article count   7 description   8 search key
+    """
+    HEADERS = ["", "Newsgroup", "New", "Folder"]
+    FAVORITES_FILTER = "__favorites__"
+
+    def __init__(self):
+        super().__init__()
+        self._all = []
+        self._rows = []
+        self._sort = (1, Qt.AscendingOrder)
+
+    @property
+    def total(self):
+        return len(self._all)
+
+    def set_data(self, rows):
+        prepared = []
+        for row in rows:
+            name = row[0]
+            count = row[1] if len(row) > 1 else 0
+            description = row[2] if len(row) > 2 and row[2] else ""
+            folder = row[4] if len(row) > 4 and row[4] else ""
+            favorite = bool(row[5]) if len(row) > 5 else False
+            last_seen = row[6] if len(row) > 6 else 0
+            high = row[7] if len(row) > 7 else 0
+            new = max(0, high - last_seen)
+            prepared.append((
+                "★" if favorite else "",
+                name,
+                new,
+                folder,
+                favorite,
+                folder,
+                count,
+                description,
+                f"{name} {description} {folder}".lower(),
+            ))
+        self._all = prepared
+
+    def apply_filter(self, text="", folder="", hide_empty=False):
+        terms = text.lower().split()
+        self.beginResetModel()
+        self._rows = [
+            row for row in self._all
+            if all(term in row[8] for term in terms)
+            and (not hide_empty or row[6] > 0)
+            and (
+                not folder
+                or (folder == self.FAVORITES_FILTER and row[4])
+                or (folder != self.FAVORITES_FILTER and row[5] == folder)
+            )
+        ]
+        self._sort_rows()
+        self.endResetModel()
+
+    def _sort_rows(self):
+        col, order = self._sort
+        self._rows.sort(
+            key=lambda row: row[col].casefold() if isinstance(row[col], str) else row[col],
+            reverse=(order == Qt.DescendingOrder),
+        )
+
+    def name_at(self, row):
+        return self._rows[row][1]
+
+    def entry_at(self, row):
+        entry = self._rows[row]
+        return {"name": entry[1], "folder": entry[5], "favorite": entry[4]}
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else 4
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self._rows[index.row()]
+        column = index.column()
+        if role == Qt.DisplayRole:
+            return f"{row[column]:,}" if column == 2 else row[column]
+        if role == Qt.TextAlignmentRole and column == 2:
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ForegroundRole and column == 0 and row[4]:
+            return QColor("#e0a800")
+        if role == Qt.ToolTipRole:
+            if column == 2:
+                return "New articles since you last opened this group"
+            if column == 0 and row[4]:
+                return "Favorite"
+            if column == 1:
+                details = [row[1], f"{row[6]:,} articles"]
+                if row[7]:
+                    details.append(row[7])
+                if row[5]:
+                    details.append(f"Folder: {row[5]}")
+                return "\n".join(details)
+        return None
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.HEADERS[section]
+        return None
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        self._sort = (column, order)
+        self.layoutAboutToBeChanged.emit()
+        self._sort_rows()
+        self.layoutChanged.emit()
+
+class PostNode:
+    """A row in the posts tree: a file, a collection, or a threaded text post."""
+    __slots__ = (
+        "kind", "parent", "children", "parts", "name", "author", "group",
+        "declared_total", "collection_key", "collection_total", "row",
+    )
+
+    def __init__(self, kind, name="", author="", group=""):
+        self.kind = kind
+        self.parent = None
+        self.children = []
+        self.parts = []
+        self.name = name
+        self.author = author
+        self.group = group
+        self.declared_total = 0
+        self.collection_key = None
+        self.collection_total = 0
+        self.row = 0
+
+    @property
+    def cached_parts(self):
+        return len(self.parts) + sum(child.cached_parts for child in self.children)
+
+    @property
+    def expected_parts(self):
+        if self.kind == "thread":
+            return self.cached_parts
+        if self.kind == "collection":
+            return sum(child.expected_parts for child in self.children)
+        return max(self.declared_total, self.cached_parts, 1)
+
+    @property
+    def completion(self):
+        expected = self.expected_parts
+        return 100 if not expected else min(100, round(100 * self.cached_parts / expected))
+
+    @property
+    def size(self):
+        return sum(part["bytes"] for part in self.parts) + sum(child.size for child in self.children)
+
+    @property
+    def newest_pair(self):
+        """(raw date, epoch) of the newest part in this subtree."""
+        pairs = [child.newest_pair for child in self.children]
+        if self.parts:
+            part = max(self.parts, key=lambda item: item["timestamp"])
+            pairs.append((part["date"], part["timestamp"]))
+        return max(pairs, key=lambda pair: pair[1], default=("", 0))
+
+    @property
+    def newest(self):
+        return self.newest_pair[1]
+
+    @property
+    def author_label(self):
+        if self.kind == "collection":
+            authors = {child.author for child in self.children}
+            return authors.pop() if len(authors) == 1 else "multiple posters"
+        return self.author
+
+    @property
+    def seen(self):
+        if self.kind == "thread":
+            return (
+                all(part["seen"] for part in self.parts)
+                and all(child.seen for child in self.children)
+            )
+        if self.kind == "collection":
+            return all(child.seen for child in self.children)
+        return bool(self.parts) and all(part["seen"] for part in self.parts)
+
+    @property
+    def bookmarked(self):
+        return (
+            any(part["bookmarked"] for part in self.parts)
+            or any(child.bookmarked for child in self.children)
+        )
+
+    @property
+    def articles(self):
+        articles = [part["article"] for part in self.parts]
+        for child in self.children:
+            articles.extend(child.articles)
+        return articles
+
+    @property
+    def all_parts(self):
+        parts = list(self.parts)
+        for child in self.children:
+            parts.extend(child.all_parts)
+        return parts
+
+    @property
+    def reply_count(self):
+        return sum(1 + child.reply_count for child in self.children)
+
+def build_post_nodes(headers, group_name=""):
+    """Turn flat header dicts into collection/file nodes."""
+    files = {}
+    for header in headers:
+        parsed = parse_subject(header["subject"])
+        collection_key = (header["author"], parsed["base"], parsed["collection_total"])
+        if parsed["total"]:
+            file_key = (collection_key, parsed["name"].lower(), parsed["total"])
+        else:
+            file_key = (collection_key, parsed["name"].lower(), 0, header["article"])
+        node = files.get(file_key)
+        if node is None:
+            node = PostNode("file", parsed["name"], header["author"], group_name)
+            node.collection_key = collection_key
+            files[file_key] = node
+        node.parts.append(header)
+        node.declared_total = max(node.declared_total, parsed["total"])
+        node.collection_total = max(node.collection_total, parsed["collection_total"])
+
+    collections = {}
+    for node in files.values():
+        collections.setdefault(node.collection_key, []).append(node)
+
+    roots = []
+    for key, children in collections.items():
+        children.sort(key=lambda node: max(part["article"] for part in node.parts))
+        if len(children) == 1:
+            roots.append(children[0])
+            continue
+        tag_total = key[2]
+        root = PostNode("collection", common_title([child.name for child in children]), children[0].author, group_name)
+        root.collection_key = key
+        root.collection_total = tag_total
+        root.children = children
+        for child in children:
+            child.parent = root
+        roots.append(root)
+    roots.sort(key=lambda node: node.newest, reverse=True)
+    return roots
+
+def filter_post_nodes(roots, file_type="", min_completion=0, hide_seen=False):
+    """Filters that need the grouped view (file type, completion, read state).
+
+    The freshly built tree is mutated in place (children are dropped and
+    reparented), so callers must not reuse the input nodes afterwards.
+    """
+    def file_ok(node):
+        if file_type and file_category(node.name) != file_type:
+            return False
+        if min_completion and node.completion < min_completion:
+            return False
+        if hide_seen and node.seen:
+            return False
+        return True
+
+    kept = []
+    for root in roots:
+        if root.kind == "collection":
+            children = [child for child in root.children if file_ok(child)]
+            if not children:
+                continue
+            root.children = children
+            for child in children:
+                child.parent = root
+        elif not file_ok(root):
+            continue
+        kept.append(root)
+    return kept
+
+def _thread_cycle(parent, node):
+    current = parent
+    hops = 0
+    while current is not None and hops < 1000:
+        if current is node:
+            return True
+        current = current.parent
+        hops += 1
+    return hops >= 1000
+
+def build_thread_nodes(headers, group_name=""):
+    """Turn text headers into a reply tree using References headers."""
+    nodes = {}
+    for header in headers:
+        message_id = normalize_message_id(header["message_id"])
+        if not message_id or message_id in nodes:
+            continue
+        node = PostNode("thread", header["subject"] or "(no subject)", header["author"], group_name)
+        node.parts.append(header)
+        nodes[message_id] = node
+
+    roots = []
+    for header in headers:
+        message_id = normalize_message_id(header["message_id"])
+        node = nodes.get(message_id)
+        if node is None:
+            continue
+        parent = None
+        for reference in reversed(parse_references(header["references"])):
+            candidate = nodes.get(normalize_message_id(reference))
+            if candidate is not None and candidate is not node and not _thread_cycle(candidate, node):
+                parent = candidate
+                break
+        if parent is None:
+            roots.append(node)
+        else:
+            node.parent = parent
+            parent.children.append(node)
+
+    for node in nodes.values():
+        node.children.sort(key=lambda child: min(child.articles) if child.articles else 0)
+    roots.sort(key=lambda node: node.newest, reverse=True)
+    return roots
+
+def filter_thread_nodes(nodes, hide_seen=False):
+    """Recursively drop fully-seen threads when 'hide seen' is on."""
+    kept = []
+    for node in nodes:
+        node.children = filter_thread_nodes(node.children, hide_seen)
+        if hide_seen and node.seen:
+            continue
+        kept.append(node)
+    return kept
+
+class PostTreeModel(QAbstractItemModel):
+    """Tree of upload collections/files, or threaded text posts."""
+    HEADERS = ["Subject / file", "Poster", "Date", "Size", "Parts", "Complete", "Group"]
+    THREAD_HEADERS = ["Subject", "Poster", "Date", "Size", "Replies", "", "Group"]
+
+    def __init__(self):
+        super().__init__()
+        self._roots = []
+        self._sort = (2, Qt.DescendingOrder)
+        self._threaded = False
+
+    def set_threaded(self, threaded):
+        if threaded == self._threaded:
+            return
+        self._threaded = threaded
+        self.headerDataChanged.emit(Qt.Horizontal, 0, self.columnCount() - 1)
+
+    def set_roots(self, roots):
+        self.beginResetModel()
+        self._roots = roots
+        self._apply_sort()
+        self.endResetModel()
+
+    def roots(self):
+        return self._roots
+
+    def node_at(self, index):
+        return index.internalPointer() if index.isValid() else None
+
+    def refresh_node(self, node):
+        self._emit_row_changed(node)
+        for child in node.children:
+            self.refresh_node(child)
+
+    def _emit_row_changed(self, node):
+        parent_index = QModelIndex() if node.parent is None else self.createIndex(node.parent.row, 0, node.parent)
+        self.dataChanged.emit(
+            self.index(node.row, 0, parent_index),
+            self.index(node.row, self.columnCount() - 1, parent_index),
+        )
+
+    def index(self, row, column, parent=QModelIndex()):
+        if not self.hasIndex(row, column, parent):
+            return QModelIndex()
+        if parent.isValid():
+            node = parent.internalPointer().children[row]
+        else:
+            node = self._roots[row]
+        return self.createIndex(row, column, node)
+
+    def parent(self, index):
+        if not index.isValid():
+            return QModelIndex()
+        node = index.internalPointer().parent
+        if node is None:
+            return QModelIndex()
+        return self.createIndex(node.row, 0, node)
+
+    def rowCount(self, parent=QModelIndex()):
+        if parent.column() > 0:
+            return 0
+        if not parent.isValid():
+            return len(self._roots)
+        return len(parent.internalPointer().children)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.HEADERS)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        node = index.internalPointer()
+        column = index.column()
+        if role == Qt.DisplayRole:
+            return self._text(node, column)
+        if role == Qt.TextAlignmentRole and column in (3, 4, 5):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ForegroundRole and column == 0:
+            if node.seen:
+                return QColor("#8a8f98")
+            if node.completion < 100:
+                return QColor("#c77d2f")
+            return QColor("#3f9b55")
+        if role == Qt.FontRole and column == 0 and node.bookmarked:
+            font = QFont()
+            font.setBold(True)
+            return font
+        if role == Qt.ToolTipRole:
+            return self._tooltip(node)
+        return None
+
+    def _text(self, node, column):
+        star = "★ " if node.bookmarked else ""
+        if column == 0:
+            if node.kind == "collection":
+                count = len(node.children)
+                return f"{star}{node.name}  ·  {count} file{'s' if count != 1 else ''}"
+            return star + node.name
+        if column == 1:
+            return node.author_label
+        if column == 2:
+            return date_with_age(*node.newest_pair)
+        if column == 3:
+            return human_size(node.size)
+        if column == 4:
+            if self._threaded:
+                return f"{node.reply_count:,}" if node.reply_count else ""
+            return f"{node.cached_parts:,}/{node.expected_parts:,}"
+        if column == 5:
+            return "" if self._threaded else f"{node.completion}%"
+        if column == 6:
+            return node.group
+        return ""
+
+    def _tooltip(self, node):
+        if node.kind == "collection":
+            return (
+                f"{len(node.children)} files · {node.cached_parts:,}/{node.expected_parts:,} parts cached\n"
+                f"Newest post: {date_with_age(*node.newest_pair)}"
+            )
+        if node.kind == "thread":
+            part = node.parts[0]
+            return (
+                f"{node.name}\n{node.author}\n{date_with_age(part['date'], part['timestamp'])}\n"
+                f"{node.reply_count:,} replies in thread · {human_size(node.size)}"
+            )
+        articles = node.articles
+        span = f"articles {min(articles):,}–{max(articles):,}" if articles else "no parts"
+        return f"{node.name}\n{node.author}\n{node.cached_parts:,}/{node.expected_parts:,} parts · {span}"
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            headers = self.THREAD_HEADERS if self._threaded else self.HEADERS
+            return headers[section]
+        return None
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        self._sort = (column, order)
+        self.layoutAboutToBeChanged.emit()
+        self._apply_sort()
+        self.layoutChanged.emit()
+
+    def _apply_sort(self):
+        column, order = self._sort
+        reverse = order == Qt.DescendingOrder
+
+        def key(node):
+            if column == 0:
+                return node.name.casefold()
+            if column == 1:
+                return node.author_label.casefold()
+            if column == 2:
+                return node.newest
+            if column == 3:
+                return node.size
+            if column == 4:
+                return node.reply_count if self._threaded else node.cached_parts
+            if column == 5:
+                return node.completion
+            return node.group.casefold()
+
+        self._roots.sort(key=key, reverse=reverse)
+        for row, root in enumerate(self._roots):
+            root.row = row
+            if not root.children:
+                continue
+            if self._threaded:
+                # Replies stay in conversation order; only the thread roots sort.
+                self._assign_rows(root.children)
+            else:
+                self._sort_level(root.children, key, reverse)
+
+    def _sort_level(self, nodes, key, reverse):
+        nodes.sort(key=key, reverse=reverse)
+        for row, node in enumerate(nodes):
+            node.row = row
+            if node.children:
+                self._sort_level(node.children, key, reverse)
+
+    def _assign_rows(self, nodes):
+        for row, node in enumerate(nodes):
+            node.row = row
+            if node.children:
+                self._assign_rows(node.children)

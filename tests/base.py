@@ -1,0 +1,54 @@
+"""Shared fixtures for the test suite."""
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from trawler import config, db
+
+_APP = None
+
+
+def ensure_app():
+    """Return the single QApplication instance for the whole test run."""
+    global _APP
+    from PySide6.QtWidgets import QApplication
+
+    if _APP is None:
+        _APP = QApplication.instance() or QApplication([])
+    return _APP
+
+
+def process_until(app, condition, timeout=10.0):
+    """Spin the Qt event loop until condition() is true (or the timeout expires)."""
+    deadline = time.time() + timeout
+    while not condition() and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    app.processEvents()
+    return condition()
+
+
+class DatabaseTestCase(unittest.TestCase):
+    """Points the application's storage at a throwaway directory per test."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="usenet-tests-")
+        self._saved_paths = (config.DATA_DIR, config.CONFIG_DIR, config.CONFIG_FILE)
+        root = Path(self._tmp.name)
+        config.DATA_DIR = root / "data"
+        config.CONFIG_DIR = root / "config"
+        config.CONFIG_FILE = config.CONFIG_DIR / "config.json"
+        self.key = db.server_key("news.example.com", 563)
+
+    def tearDown(self):
+        config.DATA_DIR, config.CONFIG_DIR, config.CONFIG_FILE = self._saved_paths
+        self._tmp.cleanup()
+
+
+class QtTestCase(DatabaseTestCase):
+    """Database isolation plus a live QApplication for widget/model tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.app = ensure_app()

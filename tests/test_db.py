@@ -1,0 +1,153 @@
+"""SQLite schema, subscriptions and the header cache."""
+import sqlite3
+import unittest
+from datetime import datetime, timezone
+from email.utils import format_datetime
+
+from trawler import config, db, nntp
+from tests.base import DatabaseTestCase
+
+
+def record(article, subject=None, date=None, size=None):
+    return nntp.header_record(
+        article,
+        subject or f"Subject {article}",
+        "a@b",
+        date or "Mon, 07 Dec 2026 10:00:00 +0000",
+        f"<m{article}@example.com>",
+        "",
+        size if size is not None else 100 * article,
+        article,
+    )
+
+
+class SchemaTests(DatabaseTestCase):
+    def test_phase0_database_migrates_in_place(self):
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(config.DATA_DIR / "groups.db")
+        con.execute("CREATE TABLE groups (server TEXT, name TEXT, count INTEGER, descr TEXT)")
+        con.execute("ALTER TABLE groups ADD COLUMN posting TEXT DEFAULT ''")
+        con.execute("CREATE TABLE meta (server TEXT PRIMARY KEY, updated TEXT)")
+        con.execute("CREATE TABLE subscriptions (server TEXT, name TEXT, PRIMARY KEY(server, name))")
+        con.execute("INSERT INTO groups VALUES ('srv:563', 'alt.old', 500, 'Old group', 'y')")
+        con.execute("INSERT INTO subscriptions VALUES ('srv:563', 'alt.old')")
+        con.commit()
+        con.close()
+
+        con = db.db_connect()
+        group_columns = {row[1] for row in con.execute("PRAGMA table_info(groups)")}
+        subscription_columns = {row[1] for row in con.execute("PRAGMA table_info(subscriptions)")}
+        header_columns = {row[1] for row in con.execute("PRAGMA table_info(headers)")}
+        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        con.close()
+
+        self.assertTrue({"posting", "high", "low"} <= group_columns)
+        self.assertTrue({"folder", "favorite", "added"} <= subscription_columns)
+        self.assertTrue({"seen", "bookmarked"} <= header_columns)
+        self.assertTrue({"group_state", "headers"} <= tables)
+
+    def test_journal_mode_is_wal(self):
+        con = db.db_connect()
+        mode = con.execute("PRAGMA journal_mode").fetchone()[0]
+        con.close()
+        self.assertEqual(mode.lower(), "wal")
+
+
+class SubscriptionTests(DatabaseTestCase):
+    def test_subscribe_folder_favorite_and_unsubscribe(self):
+        db.save_groups(self.key, [("alt.test", 10, "Test", "y", 100, 1)])
+        db.set_subscription(self.key, "alt.test", True)
+        rows = db.load_subscriptions(self.key)
+        self.assertEqual(rows[0][0], "alt.test")
+        self.assertEqual(rows[0][6], 100)  # last_seen seeded from the high-water mark
+
+        db.set_subscription_folder(self.key, "alt.test", "Linux")
+        db.set_subscription_favorite(self.key, "alt.test", True)
+        row = db.load_subscriptions(self.key)[0]
+        self.assertEqual(row[4], "Linux")
+        self.assertEqual(row[5], 1)
+
+        db.set_subscription(self.key, "alt.test", False)
+        self.assertEqual(db.load_subscriptions(self.key), [])
+
+    def test_subscriptions_are_per_server(self):
+        other = db.server_key("other.example.com", 563)
+        db.set_subscription(self.key, "alt.one", True)
+        db.set_subscription(other, "alt.two", True)
+        self.assertEqual([row[0] for row in db.load_subscriptions(self.key)], ["alt.one"])
+        self.assertEqual([row[0] for row in db.load_subscriptions(other)], ["alt.two"])
+
+    def test_new_count_uses_the_high_water_mark(self):
+        db.save_groups(self.key, [("alt.test", 10, "", "y", 100, 90)])
+        db.set_subscription(self.key, "alt.test", True)
+        db.save_groups(self.key, [("alt.test", 15, "", "y", 105, 90)])
+        row = db.load_subscriptions(self.key)[0]
+        self.assertEqual(row[7] - row[6], 5)
+        db.mark_subscription_seen(self.key, "alt.test")
+        row = db.load_subscriptions(self.key)[0]
+        self.assertEqual(row[7] - row[6], 0)
+
+
+class HeaderCacheTests(DatabaseTestCase):
+    def setUp(self):
+        super().setUp()
+        db.save_groups(self.key, [("alt.test", 10, "", "y", 10, 1)])
+
+    def test_chunks_are_cached_and_the_resume_point_never_rewinds(self):
+        db.save_header_chunk(self.key, "alt.test", [record(3)], 3)
+        db.save_header_chunk(self.key, "alt.test", [record(4)], 4)
+        db.save_header_chunk(self.key, "alt.test", [], 2)
+        self.assertEqual(db.load_group_state(self.key, "alt.test"), (0, 4))
+        rows, total = db.load_group_headers(self.key, "alt.test", 10)
+        self.assertEqual(total, 2)
+        self.assertEqual([row[0] for row in rows], [4, 3])
+
+    def test_marks_survive_a_refetch(self):
+        item = record(1)
+        db.save_header_chunk(self.key, "alt.test", [item], 1)
+        db.set_headers_mark(self.key, "alt.test", [1], "seen", True)
+        db.set_headers_mark(self.key, "alt.test", [1], "bookmarked", True)
+        db.save_header_chunk(self.key, "alt.test", [item], 1)
+        rows, _ = db.load_group_headers(self.key, "alt.test", 10)
+        self.assertEqual((rows[0][8], rows[0][9]), (1, 1))
+
+    def test_text_size_and_age_filters(self):
+        now = format_datetime(datetime.now(timezone.utc))
+        old = "Mon, 01 Jan 2020 10:00:00 +0000"
+        db.save_header_chunk(self.key, "alt.test", [
+            record(1, subject="Alpha Beta", date=now, size=100),
+            record(2, subject="Gamma", date=old, size=500),
+        ], 2)
+
+        rows, total = db.load_group_headers(self.key, "alt.test", 10, search_text="alpha")
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0][0], 1)
+
+        _, total = db.load_group_headers(self.key, "alt.test", 10, search_text="alpha -beta")
+        self.assertEqual(total, 0)
+
+        _, total = db.load_group_headers(self.key, "alt.test", 10, min_size=200)
+        self.assertEqual(total, 1)
+        _, total = db.load_group_headers(self.key, "alt.test", 10, max_size=200)
+        self.assertEqual(total, 1)
+
+        _, total = db.load_group_headers(self.key, "alt.test", 10, max_age_days=1)
+        self.assertEqual(total, 1)
+
+    def test_limit_returns_newest_first(self):
+        db.save_header_chunk(self.key, "alt.test", [record(n) for n in range(1, 6)], 5)
+        rows, total = db.load_group_headers(self.key, "alt.test", 3)
+        self.assertEqual(total, 5)
+        self.assertEqual([row[0] for row in rows], [5, 4, 3])
+
+    def test_purge_removes_headers_and_reading_state(self):
+        db.save_header_chunk(self.key, "alt.test", [record(1), record(2)], 2)
+        db.set_headers_mark(self.key, "alt.test", [1], "seen", True)
+        self.assertEqual(db.count_group_headers(self.key, "alt.test"), 2)
+        self.assertEqual(db.purge_group_headers(self.key, "alt.test"), 2)
+        self.assertEqual(db.count_group_headers(self.key, "alt.test"), 0)
+        self.assertEqual(db.load_group_state(self.key, "alt.test"), (0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

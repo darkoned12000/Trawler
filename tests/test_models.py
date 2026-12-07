@@ -1,0 +1,128 @@
+"""Qt item models: group lists, subscription sidebar and the posts tree."""
+import unittest
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QFont
+
+from trawler import models
+from tests.base import QtTestCase
+
+
+def header(article, subject, author="alice", ts=1_800_000_000, size=100, seen=0, bookmarked=0):
+    return {
+        "article": article, "subject": subject, "author": author,
+        "date": "Mon, 07 Dec 2026 10:00:00 +0000", "timestamp": ts,
+        "bytes": size, "message_id": f"<m{article}>", "lines": 5,
+        "seen": seen, "bookmarked": bookmarked,
+    }
+
+
+class GroupModelTests(QtTestCase):
+    def test_filter_hide_empty_and_sort(self):
+        model = models.GroupModel()
+        model.set_data([
+            ("alt.video", 10, "Video group", "y"),
+            ("alt.empty", 0, "", "y"),
+            ("alt.audio", 5, "Audio group", "m"),
+        ])
+        model.apply_filter("alt", hide_empty=True)
+        self.assertEqual(model.rowCount(), 2)
+        model.apply_filter("video", False)
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(model.name_at(0), "alt.video")
+        model.sort(1, Qt.DescendingOrder)
+        model.apply_filter("", False)
+        self.assertEqual(model.name_at(0), "alt.video")
+
+
+class SubscriptionModelTests(QtTestCase):
+    ROWS = [
+        ("alt.one", 10, "One", "y", "Linux", 1, 100, 110),
+        ("alt.two", 20, "Two", "y", "", 0, 50, 50),
+    ]
+
+    def test_new_counts_and_folder_filters(self):
+        model = models.SubscriptionModel()
+        model.set_data(self.ROWS)
+        model.apply_filter("", "")
+        self.assertEqual(model.rowCount(), 2)
+        self.assertEqual(model.data(model.index(0, 2)), "10")
+        model.apply_filter("", models.SubscriptionModel.FAVORITES_FILTER)
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(model.name_at(0), "alt.one")
+        model.apply_filter("", "Linux")
+        self.assertEqual(model.rowCount(), 1)
+        model.apply_filter("two", "")
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(model.name_at(0), "alt.two")
+
+    def test_entry_at_exposes_folder_and_favorite(self):
+        model = models.SubscriptionModel()
+        model.set_data(self.ROWS)
+        model.apply_filter("", "")
+        self.assertEqual(
+            model.entry_at(0),
+            {"name": "alt.one", "folder": "Linux", "favorite": True},
+        )
+
+
+class PostTreeModelTests(QtTestCase):
+    def build_roots(self):
+        return models.build_post_nodes([
+            header(1, '[01/03] - "Show.part01.rar" yEnc (1/2)', size=100),
+            header(2, '[01/03] - "Show.part01.rar" yEnc (2/2)', size=100),
+            header(3, '[02/03] - "Show.part02.rar" yEnc (1/1)', size=200),
+            header(4, '[03/03] - "Show.par2" yEnc (1/1)', size=10),
+            header(5, "Lone post", author="bob", size=5),
+        ], "alt.test")
+
+    def test_tree_structure_and_indexes(self):
+        model = models.PostTreeModel()
+        model.set_roots(self.build_roots())
+        self.assertEqual(model.rowCount(), 2)
+        collection = next(node for node in model.roots() if node.kind == "collection")
+        parent_index = model.index(model.roots().index(collection), 0)
+        self.assertEqual(model.rowCount(parent_index), 3)
+        child_index = model.index(0, 0, parent_index)
+        self.assertIs(model.parent(child_index).internalPointer(), collection)
+        self.assertEqual(model.columnCount(), 7)
+        self.assertFalse(model.parent(parent_index).isValid())
+
+    def test_sorting_by_size(self):
+        model = models.PostTreeModel()
+        model.set_roots(self.build_roots())
+        model.sort(3, Qt.DescendingOrder)
+        sizes = [root.size for root in model.roots()]
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+
+    def test_colors_and_bookmarks(self):
+        model = models.PostTreeModel()
+        model.set_roots(models.build_post_nodes([
+            header(1, "Seen", seen=1),
+            header(2, "Marked", bookmarked=1),
+        ], "alt.test"))
+        for row, node in enumerate(model.roots()):
+            index = model.index(row, 0)
+            if node.name == "Seen":
+                self.assertIsInstance(model.data(index, Qt.ForegroundRole), QColor)
+            if node.name == "Marked":
+                self.assertIsInstance(model.data(index, Qt.FontRole), QFont)
+
+    def test_multipart_parts_merge_into_one_file(self):
+        roots = models.build_post_nodes([
+            header(1, '"file.rar" yEnc (1/3)'),
+            header(2, '"file.rar" yEnc (2/3)'),
+            header(3, '"file.rar" yEnc (3/3)'),
+        ], "alt.test")
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0].cached_parts, 3)
+        self.assertEqual(roots[0].expected_parts, 3)
+        self.assertEqual(roots[0].completion, 100)
+
+    def test_incomplete_multipart_completion(self):
+        roots = models.build_post_nodes([header(1, '"file.rar" yEnc (1/4)')], "alt.test")
+        self.assertEqual(roots[0].completion, 25)
+
+
+if __name__ == "__main__":
+    unittest.main()

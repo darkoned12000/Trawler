@@ -1,0 +1,249 @@
+"""Main window and dialog smoke tests (offscreen Qt)."""
+import json
+import unittest
+from unittest.mock import patch
+
+from trawler import config, db, dialogs, nntp, ui
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox
+from tests.base import QtTestCase, process_until
+from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles
+
+
+class MainWindowTests(QtTestCase):
+    def setUp(self):
+        super().setUp()
+        self.win = ui.MainWindow()
+        self.win.config["host"] = "news.example.com"
+        self.win.config["port"] = 563
+        self.win._load_group_cache()
+
+    def tearDown(self):
+        self.win.close()
+        super().tearDown()
+
+    def seed(self, headers, high=10):
+        db.save_groups(self.key, [("alt.ui", len(headers), "UI group", "y", high, 1)])
+        db.save_header_chunk(self.key, "alt.ui", headers, high)
+
+    def seed_sample(self):
+        self.seed([
+            nntp.header_record(1, '[01/02] - "Show.part01.rar" yEnc (1/2)', "alice@example.com", "Mon, 07 Dec 2026 09:00:00 +0000", "<a1>", "", 400, 4),
+            nntp.header_record(2, '[01/02] - "Show.part01.rar" yEnc (2/2)', "alice@example.com", "Mon, 07 Dec 2026 09:01:00 +0000", "<a2>", "", 400, 4),
+            nntp.header_record(3, '[02/02] - "Show.par2" yEnc (1/1)', "alice@example.com", "Mon, 07 Dec 2026 09:02:00 +0000", "<a3>", "", 50, 1),
+            nntp.header_record(4, "A lone post", "carol@example.com", "Mon, 07 Dec 2026 09:03:00 +0000", "<a4>", "", 10, 1),
+        ])
+
+    def test_window_builds(self):
+        self.assertIsNotNone(self.win.post_tree.model())
+        self.assertEqual(self.win.tabs.count(), 3)
+        self.assertEqual(self.win.post_model.rowCount(), 0)
+
+    def test_group_tree_details_and_marks(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        self.assertEqual(self.win.post_model.rowCount(), 2)
+        collection = next(node for node in self.win.post_model.roots() if node.kind == "collection")
+        self.win._show_node_details(collection)
+        self.assertIn("Collection", self.win.detail_body.text())
+        self.assertIn("PAR2: yes", self.win.detail_body.text())
+
+        self.win._mark_node(collection, "seen", True)
+        rows, _ = db.load_group_headers(self.key, "alt.ui", 100)
+        self.assertTrue(all(row[8] == 1 for row in rows if row[0] in (1, 2, 3)))
+
+    def test_bookmark_is_persisted_and_reflected(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        lone = next(node for node in self.win.post_model.roots() if node.kind == "file")
+        self.win._mark_node(lone, "bookmarked", True)
+        self.assertTrue(lone.bookmarked)
+        rows, _ = db.load_group_headers(self.key, "alt.ui", 100)
+        self.assertEqual([row[9] for row in rows if row[0] == 4], [1])
+
+    def test_hide_seen_and_text_search(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        collection = next(node for node in self.win.post_model.roots() if node.kind == "collection")
+        self.win._mark_node(collection, "seen", True)
+
+        self.win.hide_seen.setChecked(True)
+        self.win._reload_posts()
+        self.assertEqual([node.name for node in self.win.post_model.roots()], ["A lone post"])
+
+        self.win.hide_seen.setChecked(False)
+        self.win.post_search.setText("lone")
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertEqual(self.win.post_model.roots()[0].name, "A lone post")
+
+        self.win.post_tree.setCurrentIndex(self.win.post_model.index(0, 0))
+        self.app.processEvents()
+        self.assertEqual(self.win.detail_title.text(), "A lone post")
+
+    def test_unknown_group_shows_the_empty_state(self):
+        self.win._show_group("alt.nothing")
+        self.assertTrue(self.win.post_tree.isHidden())
+        self.assertFalse(self.win.posts_placeholder.isHidden())
+
+    def test_clicking_a_subscribed_group_shows_cached_posts_without_fetching(self):
+        self.seed_sample()
+        db.set_subscription(self.key, "alt.ui", True)
+        self.win._load_group_cache()
+        self.win.subscribed_groups_table.selectRow(0)
+        self.app.processEvents()
+        self.assertEqual(self.win.current_group, "alt.ui")
+        self.assertGreater(self.win.post_model.rowCount(), 0)
+        self.assertIn("Showing cached posts for alt.ui", self.win.log_box.toPlainText())
+
+    def test_column_widths_are_interactive_and_remembered(self):
+        header = self.win.post_tree.header()
+        for column in range(self.win.post_model.columnCount()):
+            self.assertEqual(header.sectionResizeMode(column), QHeaderView.Interactive)
+        self.win.post_tree.setColumnWidth(0, 123)
+        self.assertEqual(self.win.config["column_widths"]["posts"][0], 123)
+
+    def test_activity_log_records_actions(self):
+        self.win._subscribe_name("alt.ui")
+        self.assertIn("Subscribed to alt.ui", self.win.log_box.toPlainText())
+        self.win._log("custom message")
+        self.assertIn("custom message", self.win.log_box.toPlainText())
+
+    def test_activity_log_can_be_copied(self):
+        self.win._log("an error worth sharing")
+        self.win._copy_log()
+        self.assertIn("an error worth sharing", QGuiApplication.clipboard().text())
+
+    def test_activity_log_follows_the_newest_entry(self):
+        self.win.show()
+        self.win.log_box.setFixedHeight(60)
+        self.app.processEvents()
+        for number in range(200):
+            self.win._log(f"line {number}")
+        self.app.processEvents()
+        bar = self.win.log_box.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        # Do not yank the view if the user scrolled up to read an old error.
+        bar.setValue(0)
+        self.win._log("another line")
+        self.assertEqual(bar.value(), 0)
+
+    def test_read_article_button_only_for_single_part_posts(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        collection = next(node for node in self.win.post_model.roots() if node.kind == "collection")
+        self.win._show_node_details(collection)
+        self.assertFalse(self.win.read_article_btn.isEnabled())
+        lone = next(node for node in self.win.post_model.roots() if node.kind == "file")
+        self.win._show_node_details(lone)
+        self.assertTrue(self.win.read_article_btn.isEnabled())
+
+    def test_password_is_not_written_when_not_remembered(self):
+        self.win.config.update({"password": "secret", "remember_password": False})
+        self.win._save_config()
+        self.assertEqual(json.loads(config.CONFIG_FILE.read_text())["password"], "")
+        # The password is still available in memory for this session.
+        self.assertEqual(self.win.config["password"], "secret")
+
+        self.win.config["remember_password"] = True
+        self.win._save_config()
+        self.assertEqual(json.loads(config.CONFIG_FILE.read_text())["password"], "secret")
+
+    def test_saving_settings_keeps_other_config(self):
+        self.win.config["column_widths"] = {"posts": [11, 12, 13, 14, 15, 16, 17]}
+        server_config = {
+            "host": "news.example.com", "port": 563, "ssl": True,
+            "username": "", "password": "", "remember_password": True,
+        }
+        with patch.object(dialogs.ServerSettingsDialog, "exec", return_value=QDialog.Accepted), \
+             patch.object(dialogs.ServerSettingsDialog, "get_config", return_value=server_config):
+            self.win.open_settings()
+        self.assertEqual(self.win.config["column_widths"]["posts"][0], 11)
+        self.assertEqual(self.win.config["host"], "news.example.com")
+
+    def test_marking_headers_is_logged(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        collection = next(node for node in self.win.post_model.roots() if node.kind == "collection")
+        self.win._mark_node(collection, "seen", True)
+        self.assertIn("Marked 3 header(s) as read", self.win.log_box.toPlainText())
+
+    def test_unsubscribe_can_keep_or_delete_cached_posts(self):
+        self.seed_sample()
+        self.win._subscribe_name("alt.ui")
+        with patch.object(self.win, "_confirm_unsubscribe", return_value=False):
+            self.win._unsubscribe_name("alt.ui")
+        self.assertEqual(db.count_group_headers(self.key, "alt.ui"), 4)
+        self.assertIn("Unsubscribed from alt.ui.", self.win.log_box.toPlainText())
+
+        self.win._subscribe_name("alt.ui")
+        with patch.object(self.win, "_confirm_unsubscribe", return_value=True):
+            self.win._unsubscribe_name("alt.ui")
+        self.assertEqual(db.count_group_headers(self.key, "alt.ui"), 0)
+        self.assertIn("Deleted 4 cached headers for alt.ui.", self.win.log_box.toPlainText())
+
+    def test_unsubscribe_cancel_keeps_the_subscription(self):
+        self.seed_sample()
+        self.win._subscribe_name("alt.ui")
+        with patch.object(self.win, "_confirm_unsubscribe", return_value=None):
+            self.win._unsubscribe_name("alt.ui")
+        self.assertEqual(len(db.load_subscriptions(self.key)), 1)
+        self.assertEqual(db.count_group_headers(self.key, "alt.ui"), 4)
+
+
+class SettingsActivityTests(QtTestCase):
+    def test_connection_messages_are_forwarded_to_the_console(self):
+        win = ui.MainWindow()
+        dialog = dialogs.ServerSettingsDialog(win.config, "system", win)
+        received = []
+        dialog.activity.connect(received.append)
+        with FakeNNTPServer(handler_for(sample_articles(5))) as server:
+            dialog.host.setText("127.0.0.1")
+            dialog.use_ssl.setChecked(False)
+            dialog.port.setValue(server.port)
+            with patch.object(QMessageBox, "information"), patch.object(QMessageBox, "critical"):
+                dialog._run_job("test")
+                self.assertTrue(process_until(self.app, dialog.job.isFinished))
+                self.app.processEvents()
+                dialog.job.wait()
+        win.close()
+        text = " ".join(received)
+        self.assertIn("Connecting to 127.0.0.1", text)
+        self.assertIn("Connected", text)
+
+
+class HeaderFetchDialogTests(QtTestCase):
+    def test_safe_defaults(self):
+        dialog = dialogs.HeaderFetchDialog("alt.test", 1000, 100, 1000, 900)
+        self.assertEqual(dialog.mode.currentData(), "new")
+        self.assertEqual(dialog.selected_choice(), {"mode": "new", "articles": 5000, "days": 30})
+
+        fresh = dialogs.HeaderFetchDialog("alt.test", 1000, 100, 1000, 0)
+        self.assertEqual(fresh.mode.currentData(), "articles")
+
+    def test_stale_range_is_explained(self):
+        dialog = dialogs.HeaderFetchDialog("alt.test", 2_000_000, 0, 0, 0)
+        self.assertIn("range is not cached", dialog.info_label.text())
+        self.assertIn("exact range is read from the server", dialog.summary.text())
+
+    def test_days_mode_returns_the_choice(self):
+        dialog = dialogs.HeaderFetchDialog("alt.test", 1000, 100, 1000, 0)
+        dialog.mode.setCurrentIndex(dialog.mode.findData("days"))
+        dialog.days.setValue(7)
+        self.assertEqual(dialog.selected_choice()["mode"], "days")
+        self.assertEqual(dialog.selected_choice()["days"], 7)
+
+    def test_long_info_text_is_not_clipped(self):
+        dialog = dialogs.HeaderFetchDialog("alt.test", 2_000_000, 0, 0, 0)
+        dialog.show()
+        self.app.processEvents()
+        self.assertGreaterEqual(
+            dialog.info_label.height(),
+            dialog.info_label.heightForWidth(dialog.info_label.width()),
+        )
+        dialog.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

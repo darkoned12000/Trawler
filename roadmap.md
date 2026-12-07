@@ -1,0 +1,453 @@
+# Usenet Client for Linux — Feature Roadmap
+
+**Name:** Trawler (decided 2026-12-07; logo in `assets/Trawler_Logo.jpeg`)
+**Goal:** A simple, GUI-first Usenet binary downloader for Linux in the spirit of GrabIt: add a server, browse or search groups, click a post, download the files. No web UI, no separate indexer setup required for basic use.
+**Stack (current):** Python 3.9+, PySide6 (Qt 6), SQLite, custom NNTP client (`nntplib` was removed in Python 3.13).
+**Last updated:** 2026-12-07
+
+Legend: ✅ done · 🚧 in progress · ⬜ planned · 💡 idea / maybe
+
+---
+
+## Guiding principles
+
+1. **Simple first.** The default path (connect → pick group → pick post → download) must need no configuration beyond server credentials.
+2. **Never freeze the UI.** All network and disk work runs in background threads/async tasks.
+3. **Clear errors.** Every failure explains what went wrong and what to try (wrong port, SSL mismatch, bad login, missing article).
+4. **Resumable and crash-safe.** Queue, partial files and caches survive restarts and crashes.
+5. **Respect provider limits.** Connection counts, retention and bandwidth behave politely.
+6. **Local-first and private.** No telemetry, no cloud accounts, credentials stored securely.
+7. **Use external tools where they are best** (`par2`, `unrar`/`7z`) instead of reimplementing them.
+
+## UI design decisions — agreed 2026-12-07
+
+The first full interface will use a custom design, with simplicity and the core
+Usenet workflow taking priority over a crowded feature-rich dashboard.
+
+- **Appearance:** provide both dark and light themes. Include a system-theme
+  option as well as manual dark/light selection.
+- **Main navigation:** use three top-level tabs: **Browse**, **Downloads**, and
+  **History**.
+- **Browse layout:** keep subscribed groups in a left sidebar, the post/header
+  list in the center, and the selected post's details in a right-side panel.
+- **Post details:** selecting a post updates the right-side panel; do not open a
+  separate window for ordinary post inspection. The panel should be resizable
+  and hideable.
+- **Download queue:** provide a collapsible queue strip/panel at the bottom of
+  the Browse workspace when useful; the full queue and its controls live in the
+  Downloads tab.
+- **Settings:** keep server management and application preferences in a
+  settings dialog rather than permanently occupying the Browse workspace.
+- **Interaction:** favor progressive disclosure. Keep common actions visible
+  and put less frequently used controls in context menus, details, or settings.
+- **Toolkit:** retain Python and PySide6. Do not rewrite the application in
+  another language or UI framework unless later performance or capability
+  requirements justify it.
+
+The intended Browse workflow is:
+
+1. Choose a subscribed group in the left sidebar.
+2. Browse, search, sort, and filter its posts in the center list.
+3. Select a post to inspect its collection and file contents in the right panel.
+4. Queue the whole collection or selected files for download.
+5. Monitor active transfers in the queue strip or Downloads tab.
+
+This is a design decision, not a claim that these UI features are implemented.
+
+---
+
+## Phase 0 — Foundation ✅
+
+Status: complete and tested against a real provider.
+
+- ✅ Custom NNTP client (connect, `AUTHINFO USER/PASS`, `LIST ACTIVE`, `LIST NEWSGROUPS`, `QUIT`)
+- ✅ SSL/TLS with certificate verification
+- ✅ Friendly error messages (DNS failure, refused, timeout, SSL mismatch, bad credentials)
+- ✅ Server settings dialog fields: host, port, SSL, username, password
+- ✅ Test Connection button
+- ✅ Group list download with progress, cached in SQLite per server
+- ✅ Fast multi-word search over group names and descriptions
+- ✅ Sort by name, article count and description; hide empty groups
+- ✅ Config saved to `~/.config/trawler/config.json` (mode 0600)
+- ✅ Background worker thread so the UI stays responsive
+
+Known small items from Phase 0:
+
+- ⬜ Hide the Description column when the server only repeats the group name
+- ⬜ Show estimated article counts more clearly (counts are `high - low + 1`, not exact)
+- ⬜ Move password storage to the system keyring (Secret Service / KWallet) with plain-file fallback
+
+---
+
+## Phase 1 — Subscribe and browse group contents 🚧
+
+**Milestone:** open a group and see its posts in a sortable list.
+
+### 1.1 Subscriptions
+- ✅ Subscribe / unsubscribe from the group list (button, context menu, double-click)
+- ✅ Sidebar of subscribed groups with unread/new-header counts (high-water mark based until header caching lands in 1.2)
+- ✅ Favorites / folders for organizing groups
+- ✅ Persist subscriptions per server in SQLite
+
+### 1.2 Header retrieval
+- ✅ `GROUP`, `OVER`/`XOVER`, and `HDR` support with fallback between them
+- ✅ Prompt when opening a group: last N days / last N articles / only new since last visit
+- ✅ **Safe defaults for huge groups** (billions of articles): never fetch everything unless explicitly asked
+- ✅ Incremental updates: remember the last article number per group and fetch only new headers
+- ✅ Headers cached in SQLite (indexed by group, article number, subject, date)
+- ✅ Progress and cancel for long header downloads
+- ✅ Resumable header downloads after interruption
+- ✅ Retention awareness: detect the server's lowest available article and handle expired ranges
+
+### 1.3 Header list UI
+- ✅ Browse workspace: subscribed-groups sidebar, central header list, right-side post-details panel
+- ✅ Table columns: subject/file name, poster, date/age, size, parts (e.g. 49/50), completion %, group
+- ✅ **Multipart grouping:** parse subjects like `"name.rar" yEnc (12/50)` into one row per file
+- ✅ **Collection grouping:** combine related files from one upload (e.g. `[01/20] ... [20/20]`) into expandable parent rows
+- ✅ Sort and filter by any column
+- ✅ Quick filters: min/max size, max age, minimum completion %, file type (video, audio, archive, image, NZB)
+- ✅ Text search within the group (all words must match; optional exclude terms with `-word`)
+- 🚧 Color coding: complete, incomplete, already downloaded, already seen (downloaded state arrives with the Phase 2 engine)
+- ✅ Selecting a header updates the right-side details panel without opening a separate window
+- ✅ Details panel shows collection metadata, file list, part counts, sizes, completion and available PAR2 information
+- ⬜ Queue the whole collection or selected files from the details panel (needs the Phase 2 download engine)
+- ✅ Mark as read/unread; hide already seen items
+- ✅ Bookmark / star posts for later
+
+### 1.4 Text articles (low priority)
+- ✅ Read plain-text posts (`ARTICLE`/`BODY`) in a preview pane
+- ✅ Threading for discussion groups
+- ✅ Posting/replying is out of scope for 1.4 (Phase 8 covers it)
+
+---
+
+## Phase 2 — Download engine ⬜
+
+**Milestone:** select a post, click Download, get the file on disk.
+
+### 2.1 Article download
+- ⬜ Fetch parts by message-ID with `BODY` (or `ARTICLE`)
+- ⬜ **yEnc decoder** (single and multipart) with CRC32 verification; fast path (consider a C extension or `numpy`/`bytes.translate` approach for speed)
+- ⬜ UU-encoding and MIME/base64 fallback for old posts
+- ⬜ Reassemble parts into the final file using `=ypart` offsets; write directly to the correct position in a preallocated file
+- ⬜ Handle out-of-order and duplicate parts
+- ⬜ Handle missing articles (`430 No such article`) without aborting the whole download
+
+### 2.2 Connection management
+- ⬜ Connection pool with configurable limit per server (default conservative, e.g. 4)
+- ⬜ Async I/O (`asyncio`) or per-connection threads; reuse authenticated connections
+- ⬜ Automatic reconnect with exponential backoff
+- ⬜ Detect and respect provider limits ("too many connections" errors)
+- ⬜ Keepalive / idle timeout handling
+
+### 2.3 Download queue
+- ⬜ Queue list: name, size, progress, speed, ETA, status, server
+- ⬜ Pause / resume (per item and global)
+- ⬜ Priority (high / normal / low / force) and drag-to-reorder
+- ⬜ Remove, retry, and "re-download missing parts only"
+- ⬜ Persist queue in SQLite; resume after restart or crash
+- ⬜ Temp/incomplete folder separate from the final destination
+- ⬜ Configurable default download folder; per-group override
+- ⬜ Disk space check before and during downloading; auto-pause if disk is nearly full
+- ⬜ Global and per-item speed display; overall speed graph
+- 💡 Dry run: estimate total size, download time and quota use before starting
+
+### 2.4 Bandwidth control
+- ⬜ Global speed limit (KB/s or MB/s) with quick toggle
+- ⬜ Scheduled limits (e.g. full speed at night, throttled during the day)
+- ⬜ Monthly data quota tracking with warnings
+
+---
+
+## Phase 3 — NZB support and post-processing ⬜
+
+**Milestone:** open an NZB file and have the result verified and extracted automatically.
+
+### 3.1 NZB
+- ⬜ Import `.nzb` files (drag and drop, File → Open, command-line argument)
+- ⬜ Register as the default handler for `.nzb` files and `nzb:` links (desktop entry + MIME type)
+- ⬜ Export selected header-list items as an NZB file
+- ⬜ Watch folder: auto-import NZBs dropped into a chosen directory
+- ⬜ Merge multiple NZBs, split large ones, and detect duplicates already in the queue or history
+
+### 3.2 PAR2
+- ⬜ Detect `.par2` files in a download and prioritize them correctly (download index par2 first, extra recovery blocks only when needed)
+- ⬜ Verify with `par2` (par2cmdline or par2cmdline-turbo / multipar-equivalent)
+- ⬜ Repair automatically when blocks are missing; fetch just enough extra recovery volumes
+- ⬜ Clear status display: verified / repaired / unrepairable
+
+### 3.3 Extraction
+- ⬜ Extract RAR (`unrar`/`unrar-free`/`7z`), ZIP, 7z, and split archives
+- ⬜ Password-protected archives: try a user-managed password list and NZB-embedded passwords
+- ⬜ Detect missing external tools and show how to install them
+- ⬜ Delete archives and par2 files after success (configurable)
+- ⬜ Move final files to a category-specific folder
+- 💡 Quarantine folder: extract and inspect first, move files to the final folder only after verification passes
+
+### 3.4 Smart handling
+- ⬜ **Deobfuscation:** rename files with randomized names using par2 metadata or archive contents
+- ⬜ Sanitize file names (illegal characters, length limits)
+- ⬜ Detect and flag suspicious executables or fake archives before extraction
+- 💡 Pre-flight checks: warn about suspicious extensions inside archives, password-protected files with no known password, or sizes that do not match the claimed content
+- 💡 Optional antivirus hook (e.g. `clamscan`) on extracted files before moving them to their final folder
+- ⬜ Duplicate detection (same release downloaded before, even if the file name changed – compare size and part counts)
+- ⬜ Post-processing scripts: run a user script after completion with environment variables (path, name, status)
+
+---
+
+## Phase 4 — Search ⬜
+
+**Milestone:** find content without manually browsing groups.
+
+- ⬜ **Local header search** across all cached groups (SQLite FTS5 full-text index)
+- ⬜ Saved searches with a "new results" badge
+- ⬜ Search filters: group, size, age, completion, file type
+- ⬜ **Indexer support (Newznab API):** add one or more indexers (URL + API key), search by text or category, download NZBs straight into the queue
+- ⬜ Combined results from several indexers and local headers, deduplicated
+- ⬜ Optional integration with a provider's search service if one exists
+- ⬜ Category browsing (video, audio, books, software) with the standard Newznab category tree
+- 💡 Metadata lookups (title, year, cover art) for recognized releases
+- 💡 Regex search mode for power users
+- 💡 Natural-language search: turn "linux ISO from last week over 1 GB" into filters
+- 💡 Saved watches: desktop notification when a new post matches a saved search
+
+---
+
+## Phase 5 — Multiple servers and reliability ⬜
+
+- ⬜ Multiple servers with priority levels (primary + backup/fill servers)
+- ⬜ Automatic fallback: retry missing articles on lower-priority servers (including block/unlimited servers)
+- ⬜ Per-server connection limit, SSL setting, enable/disable, and name
+- ⬜ Per-server statistics: articles downloaded, failures, data used, average speed
+- 💡 Fill report: show which backup server supplied each missing article
+- 💡 Provider benchmark: one-click speed, retention depth and completeness test per provider
+- ⬜ Retention test: check whether a post is still available before queuing it (`STAT` sampling)
+- ⬜ "Health" indicator in the header list based on article availability
+- ⬜ Server connection status panel with a live log
+- ⬜ IPv6 and proxy support (SOCKS5/HTTP) for restricted networks
+- ⬜ Alternative port suggestions when the default is blocked (443, 5563, 119)
+
+---
+
+## Phase 6 — Automation ⬜
+
+- ⬜ **RSS feeds** from indexers with rules (include/exclude words, size, category) → auto-queue matches
+- ⬜ Download scheduler (time windows, days of the week)
+- ⬜ Auto-subscribe to new groups matching a pattern
+- ⬜ Auto-download from subscribed groups by filter rule (e.g. file type + minimum completion)
+- ⬜ Command-line interface: `usenet-client add file.nzb`, `status`, `pause`, `resume`
+- 💡 Scriptable CLI search flags: `usenet search "linux iso" --min-size 1G --add`
+- ⬜ Local API / D-Bus interface for scripting and integration with other apps
+- ⬜ Shut down, suspend, or quit when the queue finishes (optional)
+- 💡 Optional headless/daemon mode with a minimal web UI for remote machines
+- 💡 Sonarr/Radarr-style integration hooks
+
+---
+
+## Phase 7 — UI/UX polish ⬜
+
+The main navigation and workspace design are decided above. Implementation can
+be staged alongside the earlier functional phases; this phase covers the
+remaining UI/UX work.
+
+- ⬜ Implement the three top-level tabs: Browse, Downloads, and History
+- ⬜ Implement the Browse layout: groups sidebar, central post list, right-side details panel
+- ⬜ Make the post-details panel resizable and hideable; save panel and window layout between sessions
+- ⬜ Add a collapsible download-queue strip/panel at the bottom of Browse
+- ⬜ Implement coordinated dark and light themes, with follow-system and manual selection
+- 💡 Style tree/table selections, placeholders and the activity log consistently in both themes
+- ⬜ System tray icon with speed tooltip and quick pause
+- ⬜ Desktop notifications on completion and on errors
+- ⬜ Keyboard shortcuts and a shortcut help sheet
+- ⬜ Searchable History view: completed, failed and deleted items with logs, source group, size and final path
+- ⬜ Statistics dashboard: data used per day/month, per server
+- ⬜ First-run wizard: pick a provider preset, enter credentials, test the connection
+- ⬜ Provider presets (hostnames, SSL ports, connection limits) for popular providers
+- ⬜ Settings dialog with sections: Servers, Downloads, Post-processing, Bandwidth, Indexers, Interface
+- ⬜ Localization/i18n support
+- ⬜ Accessibility pass (screen reader labels, keyboard-only navigation, high contrast)
+- ⬜ Log viewer with filtering and "copy diagnostics" for bug reports (credentials redacted)
+- 💡 Protocol inspector: raw NNTP conversation window with passwords redacted, for troubleshooting a new provider
+- 💡 Download heartbeat: animated per-connection speed graph while transfers run
+
+---
+
+## Phase 8 — Advanced / optional features 💡
+
+- 💡 Posting binaries: yEnc encoding, splitting, PAR2 creation, NZB creation, upload queue
+- 💡 Posting and replying to text articles with identity management
+- 💡 Article caching so re-browsing a group is instant
+- 💡 Header compression (`XFEATURE COMPRESS GZIP` / `COMPRESS DEFLATE`) to speed up large header downloads
+- 💡 Kill-file / filters to hide spam posters or junk subjects, with a learning filter (right-click "junk" hides similar subjects or posters)
+- 💡 Poster profiles / reputation: everything a poster has posted, their typical completeness and your download history from them
+- 💡 Preview media while downloading (sequential download mode for video)
+- 💡 Thumbnail previews: fetch just the first part of an image or the first few MB of a video to show a preview before downloading the whole file
+- 💡 Smart collections: recognize a season, album or software release spread over many posts as one expandable card
+- 💡 Group temperature: sparkline of posts per day next to each group, so you can tell which groups are alive
+- 💡 Group discovery: suggest related groups from name patterns and cross-posting overlap
+- 💡 Timeline view: scrub through a group's history with posts as dots by size and date
+- 💡 Visual part-health bar per post: segmented green/red bar of parts present vs missing, with a hover breakdown
+- 💡 Tagging and notes: tag posts, keep a "to watch" list and annotate downloads
+- 💡 Usenet archaeology mode: browse old text groups as a readable forum, with a "this day in Usenet history" feature
+- 💡 Group map: zoomable graph of the Usenet hierarchy with activity-sized bubbles
+- 💡 Share cards: export a post's details as text or JSON without sharing the files
+- 💡 Import settings and history from Pan, SABnzbd or GrabIt
+- 💡 Plugin system (Python plugins for post-processing and search providers)
+- 💡 Multi-user / remote control via a mobile-friendly web interface
+- 💡 Sync settings between machines (encrypted export/import file)
+
+---
+
+## Architecture notes
+
+### Suggested module layout
+```
+trawler/
+  nntp/          # protocol client, connection pool, SSL, compression
+  codec/         # yEnc, UU, MIME decoders (optionally native extension)
+  db/            # SQLite schema, migrations, FTS5 search
+  models/        # Qt table/tree models (groups, headers, queue, history)
+  engine/        # queue manager, scheduler, bandwidth limiter, retries
+  postproc/      # par2 / unrar / 7z wrappers, deobfuscation, scripts
+  nzb/           # NZB parser and writer
+  indexers/      # Newznab client, RSS
+  ui/            # windows, dialogs, widgets, themes
+  cli.py         # command-line interface
+  main.py
+```
+
+The first split of the current single file (before Phase 2) should be flat and
+match the current code:
+
+```
+trawler/
+  nntp.py        # NNTPError, NNTPClient and wire-protocol helpers
+  db.py          # all SQLite access: schema, groups, subscriptions, headers
+  parsing.py     # subject / collection / file-type parsing and search helpers
+  models.py      # GroupModel, SubscriptionModel, PostNode, PostTreeModel
+  jobs.py        # ServerJob, HeaderFetchJob, ArticleFetchJob
+  dialogs.py     # ServerSettingsDialog, GroupDirectoryDialog, HeaderFetchDialog
+  ui.py          # MainWindow (split further as the UI grows)
+  utils.py       # pure helpers: dates, sizes, message-IDs, LIKE escaping
+  config.py      # XDG paths and config load/save
+  main.py        # entry point
+```
+
+### Data storage
+- SQLite for groups, subscriptions, headers, queue, history and stats; use schema migrations from the start
+- WAL mode; batched inserts for header imports; indexes on (group, article number) and an FTS5 table for subjects
+- Config in `~/.config/<app>/`, data in `~/.local/share/<app>/`, following XDG paths
+- Credentials in the system keyring, with an explicit warning if the plain-file fallback is used
+
+### Performance
+- Group lists of 100k+ entries and header sets of millions of rows are expected: use virtualized models and database-side filtering/sorting for large result sets
+- Build the posts tree off the UI thread (or show a busy indicator) for very large groups; filtering currently runs synchronously after a 250 ms debounce
+- Move yEnc decoding off the main thread (and consider a native extension or `numpy` for speed on gigabit connections)
+- Prefer pipelined NNTP commands over strict request/response where the server allows it
+- Avoid holding whole files in memory; write parts straight to disk
+
+### Reliability
+- Atomic writes for config and queue state
+- Crash recovery: on start, reconcile the queue with partial files on disk
+- Defensive parsing: servers return malformed lines, odd encodings and unexpected status codes
+- Unit tests with a fake NNTP server (as used for the Phase 0 tests), plus recorded protocol transcripts from real providers
+- Use a connection-per-thread SQLite helper instead of opening a connection in every function once the DB layer is split
+
+### Security
+- Always verify TLS certificates by default; make "allow insecure" a clearly labelled, per-server opt-in
+- Never log passwords; redact usernames in diagnostics
+- Reject CR/LF/NUL in NNTP command arguments (implemented in `NNTPClient.command`)
+- Decide credential storage: system keyring with plain-file fallback, or never remembering the password
+- Validate file names and paths from posts and NZBs (no path traversal)
+- Treat downloaded archives and executables as untrusted; never auto-run anything
+- Verify external tool paths before invoking; pass arguments as lists, never via the shell
+
+---
+
+## Packaging and distribution ⬜
+
+- ⬜ `pyproject.toml` with pinned dependencies and an entry point
+- ✅ Virtual-environment install instructions in the README
+- ⬜ Desktop entry (`.desktop`), icon set and MIME registration for `.nzb`
+- ⬜ AppImage for portable use
+- ⬜ Flatpak (sandboxed; needs permissions for the download folder and network)
+- ⬜ `.deb` / `.rpm` packages and AUR package
+- ⬜ CI: lint (ruff), type check (mypy), tests (pytest), build artifacts
+- ⬜ Versioned releases and a changelog
+
+---
+
+## Testing plan
+
+The automated suite lives in `tests/`:
+`python3 -m unittest discover -s tests -t . -v` (see `tests/README.md`).
+
+- 🚧 Unit tests: NNTP parsing, yEnc/UU decoding (with known-good test vectors), NZB parsing, subject parsing, filter logic
+- 🚧 Integration tests: fake NNTP server covering auth failures, dropped connections, missing articles, slow responses, TLS
+- ✅ GUI smoke tests with `QT_QPA_PLATFORM=offscreen`
+- ⬜ Large-data tests: 1M+ headers, 200k+ groups, 100 GB+ queue items
+- ⬜ Cross-distro checks: Ubuntu/Debian, Fedora, Arch; Wayland and X11
+- ⬜ Manual test matrix with several real providers and port/SSL combinations
+
+---
+
+## Legal and ethical note
+
+A Usenet client is a legitimate, general-purpose tool, like a web browser or an email program. Usenet carries both legal and illegal material, and what you download and share is your responsibility. This project should:
+
+- Not bundle or promote indexers or sources of infringing content
+- Make it easy to use legal sources (public-domain, Creative Commons, open-source releases, personal backups, text discussion groups)
+- Keep any "report/ignore" and filtering features easy to reach
+
+---
+
+## Suggested build order (summary)
+
+| Order | Milestone | Outcome |
+|------:|-----------|---------|
+| 0 | Phase 0 (done) | Connect, list and search groups |
+| 1 | UI foundation (initial slice of Phase 7) | Main window, Browse/Downloads/History tabs, theme support and three-panel Browse shell; preserve existing Phase 0 behavior |
+| 2 | Phase 1.1–1.4 | Subscribe, browse headers, grouped multipart posts, post details and text threads |
+| 3 | Phase 2.1–2.3 | Download selected files or collections with yEnc and a persistent queue |
+| 4 | Phase 3.1–3.3 | NZB import, PAR2 repair, auto-extract |
+| 5 | Phase 5 (partial) | Backup servers and reliability |
+| 6 | Phase 4 | Search and indexers |
+| 7 | Remaining Phase 7 | Tray, notifications, first-run wizard, accessibility and other UI polish |
+| 8 | Packaging | AppImage/Flatpak releases |
+| 9 | Phase 6, 8 | Automation and advanced features |
+
+**Module split done (2026-12-07):** the single file now lives in the flat `trawler/` layout described under Architecture notes, ready for the Phase 2 download engine.
+
+### External review highlights (2026-12-07)
+
+An outside review picked these as the best value for effort:
+- Part-health bars and availability sampling
+- Smart collections (basic collection grouping already exists in 1.3)
+- A protocol inspector for setup troubleshooting
+- Pre-flight checks and a quarantine folder
+- Saved watches with notifications
+
+---
+
+## Open questions / decisions to make
+
+Resolved UI decisions are recorded in **UI design decisions — agreed 2026-12-07**:
+custom design, dark and light themes, Browse/Downloads/History tabs, and a
+right-side post-details panel.
+
+- ✅ App name and icon: **Trawler**, logo at `assets/Trawler_Logo.jpeg` (candidates considered: Newsstand, Usenaut, Postmark, Threadline, Paperboy, Spool, Nibble, Trawler)
+- Async (`asyncio` + `qasync`) vs. threaded connection workers
+- Native extension for yEnc (C/Rust) vs. pure Python with optimizations
+- Whether to rewrite in another language/toolkit later (Rust + Qt/Tauri) if performance demands it
+- Default connection count and speed limits
+- Which external tools to require vs. make optional (`par2`, `unrar`, `7z`)
+- Credential storage: system keyring vs. plain-file fallback vs. never remembering the password
+- License for the project (MIT, GPL-3.0, etc.)
+
+---
+
+## Idea inbox
+
+_Add new ideas here as they come up, then triage them into a phase above._
+
+-

@@ -1,0 +1,328 @@
+"""Settings, group directory and header fetch dialogs."""
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QTableView,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .jobs import ServerJob
+from .models import GroupModel
+
+class ServerSettingsDialog(QDialog):
+    activity = Signal(str)  # forwarded to the main activity console
+
+    def __init__(self, config, theme, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(520)
+        self.config = dict(config)
+        self.job = None
+        root = QVBoxLayout(self)
+        tabs = QTabWidget()
+
+        server_page = QWidget()
+        form = QFormLayout(server_page)
+        self.host = QLineEdit(self.config.get("host", ""))
+        self.host.setPlaceholderText("news.yourprovider.com")
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setValue(int(self.config.get("port", 563)))
+        self.use_ssl = QCheckBox("Use SSL/TLS")
+        self.use_ssl.setChecked(bool(self.config.get("ssl", True)))
+        self.username = QLineEdit(self.config.get("username", ""))
+        self.password = QLineEdit(self.config.get("password", ""))
+        self.password.setEchoMode(QLineEdit.Password)
+        self.remember_password = QCheckBox("Remember password on this computer")
+        self.remember_password.setChecked(bool(self.config.get("remember_password", True)))
+        password_note = QLabel(
+            "Stored in the config file (permissions 0600) until system-keyring support arrives."
+        )
+        password_note.setWordWrap(True)
+        password_note.setObjectName("mutedHint")
+        self.test_btn = QPushButton("Test connection")
+        self.fetch_btn = QPushButton("Download group list")
+        self.server_status = QLabel("Configure your provider connection.")
+        self.server_status.setWordWrap(True)
+        form.addRow("Server address", self.host)
+        form.addRow("Port", self.port)
+        form.addRow("", self.use_ssl)
+        form.addRow("Username", self.username)
+        form.addRow("Password", self.password)
+        form.addRow("", self.remember_password)
+        form.addRow("", password_note)
+        actions = QHBoxLayout()
+        actions.addWidget(self.test_btn)
+        actions.addWidget(self.fetch_btn)
+        form.addRow("", actions)
+        form.addRow("Status", self.server_status)
+        tabs.addTab(server_page, "Server")
+
+        appearance_page = QWidget()
+        appearance_form = QFormLayout(appearance_page)
+        self.theme = QComboBox()
+        self.theme.addItem("Follow system", "system")
+        self.theme.addItem("Light", "light")
+        self.theme.addItem("Dark", "dark")
+        idx = self.theme.findData(theme)
+        self.theme.setCurrentIndex(max(0, idx))
+        appearance_form.addRow("Appearance", self.theme)
+        note = QLabel("Theme changes apply immediately when you save these settings.")
+        note.setWordWrap(True)
+        appearance_form.addRow(note)
+        tabs.addTab(appearance_page, "Appearance")
+        root.addWidget(tabs)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+        self.test_btn.clicked.connect(lambda: self._run_job("test"))
+        self.fetch_btn.clicked.connect(lambda: self._run_job("groups"))
+        self.use_ssl.toggled.connect(self._ssl_toggled)
+
+    def _ssl_toggled(self, checked):
+        if checked and self.port.value() == 119:
+            self.port.setValue(563)
+        elif not checked and self.port.value() == 563:
+            self.port.setValue(119)
+
+    def get_config(self):
+        return {
+            "host": self.host.text().strip(),
+            "port": self.port.value(),
+            "ssl": self.use_ssl.isChecked(),
+            "username": self.username.text().strip(),
+            "password": self.password.text(),
+            "remember_password": self.remember_password.isChecked(),
+        }
+
+    def _run_job(self, mode):
+        cfg = self.get_config()
+        if not cfg["host"]:
+            QMessageBox.warning(self, "Missing server", "Enter your server address first.")
+            return
+        if self.job and self.job.isRunning():
+            return
+        self.test_btn.setEnabled(False)
+        self.fetch_btn.setEnabled(False)
+        self.server_status.setText("Connecting...")
+        self.job = ServerJob(cfg, mode, self)
+        self.job.progress.connect(self.server_status.setText)
+        self.job.progress.connect(self.activity.emit)
+        self.job.succeeded.connect(lambda msg: self._job_done(mode, msg))
+        self.job.succeeded.connect(self.activity.emit)
+        self.job.failed.connect(self._job_failed)
+        self.job.failed.connect(self.activity.emit)
+        self.job.start()
+
+    def _job_done(self, mode, message):
+        self.test_btn.setEnabled(True)
+        self.fetch_btn.setEnabled(True)
+        self.server_status.setText(message)
+        if mode == "test":
+            QMessageBox.information(self, "Connection successful", message)
+
+    def reject(self):
+        if self.job and self.job.isRunning():
+            QMessageBox.information(self, "Request in progress", "Wait for the server request to finish before closing Settings.")
+            return
+        super().reject()
+
+    def _job_failed(self, message):
+        self.test_btn.setEnabled(True)
+        self.fetch_btn.setEnabled(True)
+        self.server_status.setText(message)
+        QMessageBox.critical(self, "Connection failed", message)
+
+class GroupDirectoryDialog(QDialog):
+    """Cached server group directory; subscription management is the next slice."""
+    def __init__(self, rows, updated, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Newsgroup directory")
+        self.resize(820, 560)
+        layout = QVBoxLayout(self)
+        search_row = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter groups (for example: linux or alt.binaries)...")
+        self.search.setClearButtonEnabled(True)
+        self.hide_empty = QCheckBox("Hide empty")
+        search_row.addWidget(self.search, 1)
+        search_row.addWidget(self.hide_empty)
+        layout.addLayout(search_row)
+        self.model = GroupModel()
+        self.model.set_data(rows)
+        self.model.apply_filter("", False)
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSortingEnabled(True)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().hide()
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        for column, width in enumerate([300, 90, 340, 90]):
+            self.table.setColumnWidth(column, width)
+        layout.addWidget(self.table, 1)
+        self.count = QLabel()
+        self.count.setText(f"{len(rows):,} cached groups" + (f" · updated {updated}" if updated else ""))
+        layout.addWidget(self.count)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+        self.search.textChanged.connect(self._filter)
+        self.hide_empty.toggled.connect(self._filter)
+
+    def _filter(self, *_):
+        self.model.apply_filter(self.search.text(), self.hide_empty.isChecked())
+        self.count.setText(f"Showing {self.model.rowCount():,} of {self.model.total:,} cached groups")
+
+class HeaderFetchDialog(QDialog):
+    """Choose which article range to download when opening a group."""
+
+    def __init__(self, group_name, count, low, high, last_fetched, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Fetch headers · {group_name}")
+        self.setMinimumWidth(520)
+        self.group_name = group_name
+        self.count, self.low, self.high = count, low, high
+        self.last_fetched = last_fetched
+
+        layout = QVBoxLayout(self)
+        heading = QLabel(group_name)
+        heading_font = heading.font()
+        heading_font.setBold(True)
+        heading.setFont(heading_font)
+        heading.setWordWrap(True)
+        layout.addWidget(heading)
+        if high > 0:
+            info_text = f"{count:,} articles available on the server (range {low:,}–{high:,})."
+        else:
+            info_text = (
+                f"{count:,} articles available on the server.\n"
+                "The article range is not cached yet - exact numbers are read from the server "
+                "when the download starts. Refresh the group list in Settings for better estimates."
+            )
+        self.info_label = QLabel(info_text)
+        self.info_label.setWordWrap(True)
+        self.info_label.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.info_label)
+
+        form = QFormLayout()
+        self.mode = QComboBox()
+        if last_fetched and last_fetched >= low:
+            self.mode.addItem("Only new since last visit", "new")
+        self.mode.addItem("Last N days", "days")
+        self.mode.addItem("Last N articles", "articles")
+        self.mode.addItem("Everything (not recommended)", "all")
+        default_mode = "new" if last_fetched and last_fetched >= low else "articles"
+        self.mode.setCurrentIndex(self.mode.findData(default_mode))
+        form.addRow("What to fetch", self.mode)
+
+        self.days = QSpinBox()
+        self.days.setRange(1, 3650)
+        self.days.setValue(30)
+        self.days.setSuffix(" days")
+        form.addRow("", self.days)
+
+        self.articles = QSpinBox()
+        self.articles.setRange(100, 10_000_000)
+        self.articles.setSingleStep(1000)
+        self.articles.setValue(5000)
+        self.articles.setSuffix(" articles")
+        form.addRow("", self.articles)
+
+        self.confirm_all = QCheckBox("I understand this can download a huge number of headers")
+        form.addRow("", self.confirm_all)
+        layout.addLayout(form)
+
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setObjectName("mutedHint")
+        layout.addWidget(self.summary)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.mode.currentIndexChanged.connect(self._update)
+        self.days.valueChanged.connect(self._update)
+        self.articles.valueChanged.connect(self._update)
+        self._update()
+
+    def _update(self, *_):
+        mode = self.mode.currentData()
+        self.days.setVisible(mode == "days")
+        self.articles.setVisible(mode == "articles")
+        self.confirm_all.setVisible(mode == "all")
+        if mode == "new":
+            if self.high > 0:
+                start = max(self.low, self.last_fetched + 1)
+                self.summary.setText(f"About {max(0, self.high - start + 1):,} new headers will be requested.")
+            else:
+                self.summary.setText(
+                    "Only articles newer than your last download will be requested. "
+                    "The exact range is read from the server when the download starts."
+                )
+        elif mode == "articles":
+            if self.high > 0:
+                start = max(self.low, self.high - self.articles.value() + 1)
+                self.summary.setText(
+                    f"About {max(0, self.high - start + 1):,} headers will be requested "
+                    f"(articles {start:,}–{self.high:,})."
+                )
+            else:
+                self.summary.setText(
+                    f"About {min(self.articles.value(), self.count):,} headers will be requested. "
+                    "The exact range is read from the server when the download starts."
+                )
+        elif mode == "all":
+            available = max(0, self.high - self.low + 1) if self.high > 0 else self.count
+            self.summary.setText(
+                f"All {available:,} articles in the group will be requested. "
+                "This may take a very long time."
+            )
+        else:
+            self.summary.setText(
+                f"Fetches from the newest article backwards until posts older than "
+                f"{self.days.value()} days are reached."
+            )
+
+    def accept(self):
+        mode = self.mode.currentData()
+        if mode == "all" and not self.confirm_all.isChecked():
+            QMessageBox.warning(
+                self, "Confirm large download",
+                "Tick the confirmation box before downloading every header in the group.",
+            )
+            return
+        if mode == "new" and self.high > 0 and self.last_fetched >= self.high:
+            QMessageBox.information(self, "Up to date", "There are no new articles since your last download.")
+            return
+        super().accept()
+
+    def selected_choice(self):
+        """The user's choice. The concrete article range is resolved by the job
+        from the server's live GROUP reply, so stale cached ranges cannot
+        produce an empty download."""
+        return {
+            "mode": self.mode.currentData(),
+            "articles": self.articles.value(),
+            "days": self.days.value(),
+        }

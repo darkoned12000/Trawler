@@ -1,0 +1,392 @@
+# Trawler
+
+A simple, GUI-first Usenet browser for Linux, in the spirit of GrabIt: add a
+server, browse or search newsgroups, subscribe to the ones you like, pull their
+headers and inspect posts. Built with Python and PySide6 (Qt 6), with a custom
+NNTP client and a local SQLite cache. The logo lives in
+[`assets/Trawler_Logo.jpeg`](assets/Trawler_Logo.jpeg).
+
+The long-term plan (binary downloads, NZB, PAR2, extraction, search, queueing)
+lives in [`roadmap.md`](roadmap.md). It is the source of truth for what is
+planned versus what exists.
+
+**Current state:** Phases 0 and 1 of the roadmap are implemented – connect,
+list groups, subscribe, fetch and browse headers, read text articles and threads.
+The download engine (Phase 2) is not built yet, so queue/download buttons are
+placeholders.
+
+---
+
+## Features at a glance
+
+- Custom NNTP client with SSL/TLS certificate verification and friendly errors.
+- Download the server's group list once, cached per server in SQLite.
+- Instant multi-word search, sorting and filtering of the group list.
+- Subscriptions with folders and favorites, persisted per server.
+- Header retrieval with `OVER` → `XOVER` → `HDR` fallback, incremental updates,
+  retention awareness, cancel and resume.
+- Grouped browsing: multipart parts become one row per file, related files are
+  gathered into expandable collections.
+- Threaded text-group view with a plain-text article preview pane.
+- Sortable posts tree with filters (size, age, completion, file type), text
+  search (`-word` to exclude), read/bookmark marks and a details panel.
+- Dark, light and follow-system themes.
+- An activity console capturing connection, subscription and download messages,
+  with a "Copy all" button for sharing errors.
+
+---
+
+## Requirements
+
+- Linux (the app is developed and tested there; Qt itself is cross-platform).
+- Python **3.9 or newer** (developed on Python 3.14).
+- [PySide6](https://pypi.org/project/PySide6/) (Qt 6 for Python) – developed
+  against PySide6 6.12.1.
+- A Usenet provider account (host, port, optional username/password).
+
+No other Python packages are required to run the app or the tests.
+
+---
+
+## Installation
+
+Using a virtual environment is recommended:
+
+```sh
+cd NewsReader
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install PySide6
+```
+
+If your distribution packages PySide6 (e.g. `python3-pyside6`), you can use that
+instead, but a virtual environment is the most predictable option.
+
+---
+
+## Running
+
+From the repository root, either entry point works:
+
+```sh
+python3 usenet_groups.py      # compatibility launcher
+python3 -m trawler           # run the package directly
+```
+
+On a headless machine (no display), Qt can still construct the window with the
+offscreen platform – useful for smoke tests, not for real use:
+
+```sh
+QT_QPA_PLATFORM=offscreen python3 -m trawler
+```
+
+---
+
+## First-time setup
+
+1. Click **Settings** in the top-right corner and choose **Preferences…**.
+2. On the **Server** tab, enter:
+   - **Server address** – e.g. `news.yourprovider.com`
+   - **Port** – usually `563` with SSL, or `119` without
+   - **Use SSL/TLS** – keep checked unless your provider says otherwise
+   - **Username / Password** – your Usenet account credentials (they can differ
+     from your provider's website login)
+3. Click **Test connection**. A clear error message is shown if something is
+   wrong (see [Troubleshooting](#troubleshooting)).
+4. Click **Download group list** and wait for it to finish. The list is saved
+   locally, so you only need to do this again when you want fresh data.
+5. Choose **Save**, then pick a group in the **All NewsGrps** tab and click
+   **Subscribe** (or double-click it, or right-click → Subscribe).
+
+The default port is `563` with SSL. Toggling SSL switches the port between
+`563` and `119`.
+
+---
+
+## Using the app
+
+### Browsing and subscribing
+
+- The left panel has two tabs: **All NewsGrps** (everything the server carries)
+  and **Subscribed NewsGrps** (your subscriptions).
+- Use the filter box above them to search group names and descriptions; **Hide
+  empty** removes groups with no articles.
+- Subscribe / unsubscribe with the buttons, by double-clicking a row in the
+  **All** tab, or from the right-click menu.
+- In the **Subscribed** tab, right-click a group to:
+  - move it into a folder (or create a new folder),
+  - add/remove it from favorites,
+  - mark everything as read,
+  - unsubscribe.
+- The folder dropdown above the subscribed list filters by folder or by
+  **★ Favorites**.
+- Unsubscribing asks for confirmation and offers to delete the cached posts for
+  that group. Keeping them makes re-subscribing instant.
+
+### Fetching headers
+
+Double-click a subscribed group. A dialog asks what to fetch:
+
+| Choice | Meaning |
+| --- | --- |
+| Only new since last visit | Incremental update from the last saved article number |
+| Last N days | Scans backwards from the newest article until it passes the cutoff |
+| Last N articles | Fetches the newest N articles (default) |
+| Everything | The whole group – requires a confirmation checkbox |
+
+Downloads run in the background with progress in the status bar and a
+**Cancel** button. Headers are committed in chunks, so an interrupted download
+resumes where it stopped. The dialog never defaults to "Everything", and it
+warns when the cached group range is unknown.
+
+### Reading posts
+
+- Collections are expandable parent rows; their files are children. Multipart
+  posts are merged into a single file row with a parts count like `49/50`.
+- In text groups the **Threads** view is on by default: replies nest under their
+  parent post and the Parts column becomes a reply count. The checkbox switches
+  back to the flat/collection view (and binary groups default it off).
+- Selecting a text post loads its body into the **Article preview** pane on the
+  right (single-part posts only, fetched in the background and cached).
+- Click a column header to sort. Select a row to see its details on the right.
+- Toolbar filters: text search (all words must match, prefix a word with `-` to
+  exclude it), file type, **Hide seen**, and a **Filters** panel with min/max
+  size, max age and minimum completion.
+- Right-click a post to mark it read/unread or bookmark it (★). Click **Expand
+  all** / **Collapse all** there too.
+- Colors: green = complete, orange = incomplete, gray = already seen.
+
+### Activity console
+
+Below the subscription buttons in the left panel. It records subscriptions,
+folder/favorite changes, group opens, header fetch progress, connection problems
+and errors from the Settings dialog. Select text and press `Ctrl+C`, or use
+**Copy all**, when you want to share an error with someone (or an AI assistant).
+**Clear** empties it.
+
+---
+
+## Where your data lives
+
+The app follows the XDG base-directory conventions.
+
+| What | Default path |
+| --- | --- |
+| Settings (JSON, mode `0600`) | `~/.config/trawler/config.json` |
+| Group list, subscriptions, cached headers (SQLite) | `~/.local/share/trawler/groups.db` |
+
+If `XDG_CONFIG_HOME` / `XDG_DATA_HOME` are set, those directories are used
+instead. On first launch after the rename, the old `usenet-groups` config and
+data directories are moved to `trawler` automatically (if the move fails they
+are left untouched).
+
+The config file currently contains host, port, SSL flag, username, password,
+theme and saved column widths. Passwords are protected by file permissions
+(`0600`) only – you can turn off **Remember password** in Settings, and moving
+them to the system keyring is a known roadmap item.
+SQLite runs in WAL mode, so you may also see `groups.db-wal` and `groups.db-shm`.
+
+### Inspecting the database
+
+Useful when debugging (read-only is safest while the app is running):
+
+```sh
+sqlite3 ~/.local/share/trawler/groups.db
+
+-- tables: groups, meta, subscriptions, group_state, headers
+SELECT name, count, high, low FROM groups WHERE server = 'news.example.com:563' LIMIT 20;
+SELECT name, folder, favorite FROM subscriptions;
+SELECT name, last_seen, last_fetched FROM group_state;
+SELECT group_name, COUNT(*) FROM headers GROUP BY group_name ORDER BY 2 DESC LIMIT 20;
+```
+
+`last_seen` drives the sidebar's "New" count; `last_fetched` is the resume point
+for header downloads.
+
+---
+
+## Troubleshooting
+
+### Connection problems
+
+| Message / symptom | Likely cause and fix |
+| --- | --- |
+| "Could not find a server called …" | Typo in the host name, or no internet/DNS. |
+| "… refused the connection" | Wrong port, or the provider blocks it. Try `563`, `443`, `5563` (SSL) or `119` (plain). |
+| "Timed out connecting …" | Firewall/VPN blocking the port. Try another provider port. |
+| "SSL handshake failed" | The port is not an SSL port (or vice versa). Match the **Use SSL** checkbox to the port. |
+| "The server's SSL certificate could not be verified" | Wrong server address, a captive portal, or a wrong system clock. The app always verifies certificates. |
+| "Login failed" | Usenet credentials differ from the provider's website login. Check username/password. |
+| "The server did not accept the connection" | Provider-side refusal, maintenance, or too many connections. |
+
+All connection errors also appear in the **activity console** and in the
+Settings dialog's status label.
+
+### Nothing is fetched when opening a group
+
+- The group range may be stale in the local group list. The fetch dialog now
+  reads the real range from the server when the download starts, but
+  refreshing the list (Settings → Download group list) keeps the estimates
+  accurate.
+- If the group was removed from the server you will get "The server no longer
+  carries the group …".
+- If the console says "Already up to date", there are no articles newer than
+  your saved position. Try **Last N articles** instead of **Only new**.
+
+### Posts list is empty
+
+- You have not fetched headers for this group yet – double-click the group.
+- Filters may be hiding everything: clear the search box, set the filters back
+  to their "Any" state with **Clear**, and untick **Hide seen**.
+
+### Header download fails or stalls
+
+- Check the activity console first; errors are copied there verbatim.
+- A dropped connection is retried at the NNTP level only as far as the
+  provider allows; re-running the fetch resumes from the last saved chunk.
+- Use **Cancel** to stop a long download; closing the window also cancels and
+  waits for the background thread.
+- For groups with billions of articles, avoid **Everything**.
+
+### "database is locked" or the app hangs on startup
+
+SQLite is in WAL mode with a 10-second busy timeout. If it persists, make sure
+only one instance of the app is running, and that no `sqlite3` shell holds a
+write transaction. A hung or killed process can leave the WAL files behind –
+they are recovered automatically on the next open.
+
+### Resetting everything
+
+This deletes settings, subscriptions and cached headers. Do it only when you
+mean it:
+
+```sh
+rm -f ~/.config/trawler/config.json
+rm -f ~/.local/share/trawler/groups.db*
+```
+
+### The window does not appear / Qt errors on startup
+
+- Confirm PySide6 is installed: `python3 -c "import PySide6; print(PySide6.__version__)"`.
+- On a headless box, use `QT_QPA_PLATFORM=offscreen`.
+- Wayland/X11 issues are usually a Qt platform-plugin problem; try
+  `QT_QPA_PLATFORM=xcb` or `wayland` explicitly.
+
+---
+
+## Running the tests
+
+The suite uses only the standard library (`unittest`) plus PySide6. From the
+repository root:
+
+```sh
+python3 -m unittest discover -s tests -t . -v
+```
+
+Run a single module or test:
+
+```sh
+python3 -m unittest tests.test_subjects -v
+python3 -m unittest tests.test_db.HeaderCacheTests.test_marks_survive_a_refetch -v
+```
+
+`pytest tests` also works if pytest is installed, but no pytest plugins are
+required.
+
+The tests are fully isolated:
+
+- every test gets a temporary data/config directory, so your real settings and
+  database are untouched,
+- the NNTP tests use a fake server on `127.0.0.1` with an ephemeral port,
+- Qt runs with `QT_QPA_PLATFORM=offscreen`.
+
+See [`tests/README.md`](tests/README.md) for the per-module coverage table.
+
+---
+
+## Project structure
+
+```
+NewsReader/
+├── trawler/                 # the application package
+│   ├── __init__.py
+│   ├── __main__.py          # python -m trawler
+│   ├── main.py              # entry point
+│   ├── config.py            # app identity, XDG paths, config load/save/migration
+│   ├── utils.py             # dates, sizes, message-IDs, LIKE escaping
+│   ├── parsing.py           # subject / collection / file-type parsing
+│   ├── nntp.py              # NNTPError, NNTPClient, overview parsing
+│   ├── db.py                # SQLite storage (groups, subscriptions, headers)
+│   ├── jobs.py              # ServerJob, HeaderFetchJob, ArticleFetchJob
+│   ├── models.py            # group/sidebar models and the posts tree
+│   ├── dialogs.py           # settings, group directory, header fetch dialogs
+│   └── ui.py                # MainWindow and the Browse workspace
+├── assets/
+│   └── Trawler_Logo.jpeg
+├── usenet_groups.py         # thin compatibility launcher
+├── roadmap.md               # feature roadmap and design decisions
+├── README.md                # this file
+└── tests/                   # unittest suite + fake NNTP server
+    ├── base.py
+    ├── nntp_server.py
+    ├── test_*.py
+    └── README.md
+```
+
+### Key entry points
+
+| Area | Module and names |
+| --- | --- |
+| NNTP protocol | `trawler/nntp.py` – `NNTPClient`, `NNTPError`, `header_record`, `parse_overview_line` |
+| Subject parsing | `trawler/parsing.py` – `parse_subject`, `collection_base`, `file_category` |
+| Storage | `trawler/db.py` – `db_connect`, `save_groups`, `load_group_headers`, `save_header_chunk`, `purge_group_headers` |
+| Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob` |
+| Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel` |
+| UI | `trawler/ui.py` – `MainWindow`; `trawler/dialogs.py` – the dialogs |
+| Config | `trawler/config.py` – `load_config`, `save_config`, `migrate_legacy_paths` |
+
+---
+
+## Development notes
+
+- UI work never blocks on the network: server requests and header downloads run
+  in `QThread` subclasses and report through signals.
+- The database schema is created/migrated lazily and idempotently in
+  `db_connect()` – there is no migration framework yet, just additive
+  `ALTER TABLE` checks.
+- Header rows are cached per (server, group, article). Re-fetching a header keeps
+  its `seen`/`bookmarked` state.
+- Passwords must never be logged; the console shows server messages, not
+  credentials.
+- Code style is plain Python with Qt naming where Qt requires it
+  (`rowCount`, `headerData`, …), 4-space indentation and no type hints so far.
+
+---
+
+## Known limitations
+
+- No download engine yet: queue buttons are disabled until Phase 2.
+- No NZB import/export, PAR2 verification, extraction or deobfuscation yet.
+- No posting/replying.
+- One server at a time (multi-server support is Phase 5).
+- Passwords are stored in the config file, not the keyring.
+- Header completion is based on locally cached parts, not server-side
+  availability checks.
+- The posts view loads the newest 20,000 matching headers; narrow with filters
+  for older ones.
+- Packaging (desktop entry, AppImage, Flatpak, deb/rpm) is not set up yet.
+
+---
+
+## Security and privacy
+
+- No telemetry and no cloud accounts; everything stays local.
+- TLS certificates are always verified – there is no "insecure" opt-in yet.
+- Downloaded content should be treated as untrusted; the app never executes
+  anything it downloads.
+- Credentials are only as safe as the config file permissions (`0600`).
+
+## License
+
+Not chosen yet (see the roadmap's open questions).
