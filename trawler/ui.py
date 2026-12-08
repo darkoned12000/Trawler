@@ -1,5 +1,6 @@
 """The main window: Browse / Downloads / History."""
 import html
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -38,9 +39,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .api import ApiServer
 from . import bandwidth, config, nzb
+from .automation import finish_action, scan_auto_downloads, split_words
 from .db import (
     add_bandwidth_usage,
+    auto_subscribe,
     count_group_headers,
     delete_search,
     load_bandwidth_usage,
@@ -51,6 +55,7 @@ from .db import (
     load_searches,
     load_server_stats,
     load_subscriptions,
+    mark_rss_seen,
     mark_subscription_seen,
     purge_group_headers,
     queue_items,
@@ -75,9 +80,11 @@ from .jobs import (
     HeaderFetchJob,
     IndexerFetchJob,
     IndexerSearchJob,
+    RssCheckJob,
     SearchIndexJob,
 )
 from .models import (
+    FILE_TYPE_FILTERS,
     GroupModel,
     PostNode,
     PostTreeModel,
@@ -92,16 +99,6 @@ from .parsing import parse_natural_query, parse_subject, release_metadata
 from .postproc import PostProcessJob
 from .queue import PRIORITY_LEVELS, QueueManager
 from .utils import date_with_age, format_duration, human_size, normalize_message_id, safe_filename
-
-FILE_TYPE_FILTERS = [
-    ("", "Any type"),
-    ("video", "Video"),
-    ("audio", "Audio"),
-    ("image", "Image"),
-    ("archive", "Archive / PAR2"),
-    ("nzb", "NZB"),
-    ("other", "Other"),
-]
 
 POST_LOAD_LIMIT = 20000
 POST_LOAD_STEP = 50000
@@ -162,6 +159,11 @@ class MainWindow(QMainWindow):
         self.availability_job = None
         self.indexer_results = []
         self.indexer_results_query = ""
+        self.api_server = None
+        self._rss_job = None
+        self._rss_pending = []
+        self._rss_fetch_job = None
+        self._auto_scanning = False
         self.article_cache = {}
         self.pending_article = None
         self.preview_message_id = None
@@ -181,6 +183,10 @@ class MainWindow(QMainWindow):
         self._watch_timer = QTimer(self)
         self._watch_timer.setInterval(15_000)
         self._watch_timer.timeout.connect(self._scan_watch_folder)
+        self._rss_timer = QTimer(self)
+        self._rss_timer.timeout.connect(self._check_rss)
+        self._auto_timer = QTimer(self)
+        self._auto_timer.timeout.connect(self._run_auto_rules)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -196,6 +202,7 @@ class MainWindow(QMainWindow):
         self._bandwidth_tick()
         self._bandwidth_timer.start()
         self._watch_timer.start()
+        self._start_automation()
         if search_index_needed():
             self._start_search_index()
 
@@ -1870,6 +1877,7 @@ class MainWindow(QMainWindow):
         self.queue_manager.batch_finished.connect(self._batch_finished)
         self.queue_manager.log.connect(self._log)
         self.queue_manager.server_activity.connect(self._server_activity)
+        self.queue_manager.queue_idle.connect(self._queue_idle)
         self.limit_check.toggled.connect(self._limit_changed)
         self.limit_spin.valueChanged.connect(self._limit_changed)
         self._refresh_queue_view()
@@ -2032,6 +2040,126 @@ class MainWindow(QMainWindow):
         if pending:
             add_bandwidth_usage(self._current_month(), pending)
 
+    def _start_automation(self):
+        self._rss_timer.setInterval(
+            max(1, int(self.config.get("rss_poll_minutes", 30))) * 60_000
+        )
+        self._auto_timer.setInterval(
+            max(1, int(self.config.get("auto_poll_minutes", 10))) * 60_000
+        )
+        feeds = self.config.get("rss_feeds") or []
+        if any(feed.get("enabled", True) and feed.get("url") for feed in feeds):
+            self._rss_timer.start()
+        if self.config.get("auto_rules"):
+            self._auto_timer.start()
+        if self.config.get("api_enabled", False) and self.api_server is None:
+            self._start_api()
+
+    def _restart_automation(self):
+        self._rss_timer.stop()
+        self._auto_timer.stop()
+        if self.api_server is not None:
+            self.api_server.stop()
+            self.api_server = None
+        self._start_automation()
+
+    def _start_api(self):
+        port = int(self.config.get("api_port", 8765))
+        server = ApiServer(self._server_key(), port, self)
+        server.pause_requested.connect(self.queue_manager.pause_all)
+        server.resume_requested.connect(self.queue_manager.resume_all)
+        server.add_requested.connect(lambda data: self.import_nzb(data, label="API NZB"))
+        if server.start():
+            self.api_server = server
+            self._log(f"Local API listening on 127.0.0.1:{server.port}.")
+        else:
+            self._log(f"Could not start the local API on port {port} (already in use?).")
+
+    def _check_rss(self):
+        feeds = [
+            feed for feed in self.config.get("rss_feeds") or []
+            if feed.get("enabled", True) and feed.get("url")
+        ]
+        if not feeds:
+            return
+        if self._rss_job is not None and self._rss_job.isRunning():
+            return
+        self._rss_job = RssCheckJob(feeds, self)
+        self._rss_job.log.connect(self._log)
+        self._rss_job.matched.connect(self._rss_matches)
+        self._rss_job.finished.connect(self._rss_job_finished)
+        self._log(f"Checking {len(feeds)} RSS feed(s)…")
+        self._rss_job.start()
+
+    def _rss_job_finished(self):
+        self._rss_job = None
+
+    def _rss_matches(self, matches):
+        if matches:
+            self._rss_pending.extend(matches)
+            self._process_rss_pending()
+
+    def _process_rss_pending(self):
+        if self._rss_fetch_job is not None or not self._rss_pending:
+            return
+        item = self._rss_pending.pop(0)
+        client = NewznabClient(item.get("feed", "RSS"), "http://127.0.0.1", "")
+        self._rss_fetch_job = IndexerFetchJob(client, item["nzb_url"], self)
+        self._rss_fetch_job.succeeded.connect(
+            lambda data, current=item: self._rss_nzb_ready(current, data)
+        )
+        self._rss_fetch_job.failed.connect(
+            lambda message, current=item: self._rss_nzb_failed(current, message)
+        )
+        self._rss_fetch_job.finished.connect(self._rss_fetch_finished)
+        self._rss_fetch_job.start()
+
+    def _rss_nzb_ready(self, item, data):
+        added = self.import_nzb(data, label=item.get("title") or "RSS NZB")
+        mark_rss_seen(item["nzb_url"], item.get("title", ""))
+        self._log(f"RSS: {item.get('title') or item['nzb_url']} ({added} file(s) queued).")
+
+    def _rss_nzb_failed(self, item, message):
+        self._log(f"RSS download failed for {item.get('title') or item['nzb_url']}: {message}")
+
+    def _rss_fetch_finished(self):
+        self._rss_fetch_job = None
+        self._process_rss_pending()
+
+    def _run_auto_rules(self):
+        if self._auto_scanning or not self.config.get("auto_rules"):
+            return
+        self._auto_scanning = True
+        try:
+            files = scan_auto_downloads(self.config, self._server_key())
+        finally:
+            self._auto_scanning = False
+        if not files:
+            return
+        by_group = {}
+        for file in files:
+            by_group.setdefault(file["group"], []).append(file)
+        for group, group_files in by_group.items():
+            added = self.queue_manager.enqueue(
+                group_files, group, self._download_dir(group)
+            )
+            if added:
+                self._log(f"Auto-download: queued {added} file(s) from {group}.")
+
+    def _queue_idle(self):
+        action = finish_action(self.config)
+        if not action:
+            return
+        self._log(f"The queue is empty; finish action: {action}.")
+        if action == "quit":
+            self.close()
+            return
+        command = ["systemctl", "suspend" if action == "suspend" else "poweroff"]
+        try:
+            subprocess.Popen(command)
+        except OSError as exc:
+            self._log(f"Could not run {' '.join(command)}: {exc}")
+
     def _build_history_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -2065,6 +2193,9 @@ class MainWindow(QMainWindow):
         export_action = QAction("Export selected as NZB…", self)
         export_action.triggered.connect(self._export_nzb)
         file_menu.addAction(export_action)
+        rss_action = QAction("Check RSS feeds now", self)
+        rss_action.triggered.connect(self._check_rss)
+        file_menu.addAction(rss_action)
         file_menu.addSeparator()
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(self.close)
@@ -2138,6 +2269,7 @@ class MainWindow(QMainWindow):
             )
             self.queue_manager.set_config(self.config)
             self._bandwidth_tick()
+            self._restart_automation()
             self._load_group_cache()
 
     def _load_group_cache(self):
@@ -2154,6 +2286,13 @@ class MainWindow(QMainWindow):
         self.cached_groups, self.updated = load_groups(key)
         self.subscribed_groups = load_subscriptions(key)
         self._refresh_group_models()
+        patterns = split_words(self.config.get("auto_subscribe_pattern", ""))
+        if patterns and self.cached_groups:
+            added = auto_subscribe(key, patterns)
+            if added:
+                self._log(f"Auto-subscribed to {len(added)} group(s) matching the pattern.")
+                self.subscribed_groups = load_subscriptions(key)
+                self._refresh_group_models()
         if self.cached_groups:
             self.status_label.setText(f"{len(self.cached_groups):,} groups cached · list refreshed {self.updated or 'unknown'}")
             self._log(
@@ -2214,6 +2353,15 @@ class MainWindow(QMainWindow):
                 return
         self._bandwidth_timer.stop()
         self._watch_timer.stop()
+        self._rss_timer.stop()
+        self._auto_timer.stop()
+        if self.api_server is not None:
+            self.api_server.stop()
+            self.api_server = None
+        for job in (self._rss_job, self._rss_fetch_job):
+            if job and job.isRunning() and not job.wait(10000):
+                event.ignore()
+                return
         self._flush_usage()
         self._save_config()
         super().closeEvent(event)

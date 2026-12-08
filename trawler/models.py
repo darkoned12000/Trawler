@@ -197,6 +197,17 @@ class SubscriptionModel(QAbstractTableModel):
         self._sort_rows()
         self.layoutChanged.emit()
 
+FILE_TYPE_FILTERS = [
+    ("", "Any type"),
+    ("video", "Video"),
+    ("audio", "Audio"),
+    ("image", "Image"),
+    ("archive", "Archive / PAR2"),
+    ("nzb", "NZB"),
+    ("other", "Other"),
+]
+
+
 class PostNode:
     """A row in the posts tree: a file, a collection, or a threaded text post."""
     __slots__ = (

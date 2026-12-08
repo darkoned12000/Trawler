@@ -227,16 +227,16 @@ Known small items from Phase 0:
 - ✅ IPv6 and proxy support (SOCKS5/HTTP) for restricted networks
 - ✅ Alternative port suggestions when the default is blocked (443, 5563, 119) – error hints plus a "Scan common ports" button
 
-## Phase 6 — Automation ⬜
+## Phase 6 — Automation 🚧
 
-- ⬜ **RSS feeds** from indexers with rules (include/exclude words, size, category) → auto-queue matches
-- ⬜ Download scheduler (time windows, days of the week)
-- ⬜ Auto-subscribe to new groups matching a pattern
-- ⬜ Auto-download from subscribed groups by filter rule (e.g. file type + minimum completion)
-- ⬜ Command-line interface: `usenet-client add file.nzb`, `status`, `pause`, `resume`
+- ✅ **RSS feeds** from indexers with rules (include/exclude words, size, category) → auto-queue matches
+- ✅ Download scheduler (time windows, days of the week)
+- ✅ Auto-subscribe to new groups matching a pattern
+- ✅ Auto-download from subscribed groups by filter rule (e.g. file type + minimum completion)
+- ✅ Command-line interface: `python -m trawler add file.nzb`, `status`, `pause`, `resume`
 - 💡 Scriptable CLI search flags: `usenet search "linux iso" --min-size 1G --add`
-- ⬜ Local API / D-Bus interface for scripting and integration with other apps
-- ⬜ Shut down, suspend, or quit when the queue finishes (optional)
+- 🚧 Local API / D-Bus interface for scripting and integration with other apps (local HTTP API done; D-Bus not implemented)
+- ✅ Shut down, suspend, or quit when the queue finishes (optional)
 - 💡 Optional headless/daemon mode with a minimal web UI for remote machines
 - 💡 Sonarr/Radarr-style integration hooks
 
@@ -326,6 +326,9 @@ trawler/
   pool.py        # thread-safe NNTP connection pool (limit, reuse, reconnect)
   queue.py       # persistent download queue manager (scheduling, pause/resume)
   bandwidth.py   # global rate limiter, day/night schedule and usage meter
+  automation.py  # RSS rules, download windows, auto-subscribe/auto-download
+  api.py         # local HTTP API for scripting
+  cli.py         # command-line client for the API
   nzb.py         # NZB parsing, writing, merging and building from headers
   postproc.py    # PAR2 verify/repair, deobfuscation, extraction and cleanup
   indexers.py    # Newznab client (search results, NZB retrieval)

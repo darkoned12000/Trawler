@@ -38,6 +38,9 @@ niceties. Items still open are tracked in [`roadmap.md`](roadmap.md).
 - Multiple Usenet servers with priorities, automatic fallback for missing parts,
   per-server statistics and fill reports; optional HTTP/SOCKS5 proxies and IPv6.
 - Availability sampling (`STAT`) with a health indicator per post.
+- Automation: RSS feeds with include/exclude/size/category rules, a download
+  time window, auto-subscribe and auto-download patterns, a local API/CLI and
+  optional quit/suspend/shutdown when the queue finishes.
 - Grouped browsing: multipart parts become one row per file, related files are
   gathered into expandable collections.
 - Threaded text-group view with a plain-text article preview pane.
@@ -250,6 +253,36 @@ warns when the cached group range is unknown.
 - Progress and a **Cancel** button appear in the status bar; per-part messages
   go to the activity console.
 
+### Automation
+
+Everything here is in **Settings → Automation**:
+- **RSS feeds** – add feed URLs with include/exclude words, min/max size and a
+  category. Matching NZBs are fetched and queued automatically (seen items are
+  remembered). Use **File → Check RSS feeds now** to try it immediately.
+- **Download schedule** – restrict downloads to a time window on chosen days.
+  The queue waits outside the window and starts when it opens.
+- **Auto-subscribe** – a glob pattern (e.g. `alt.binaries.*linux*`) applied to
+  the cached group list.
+- **Auto-download rules** – scan subscribed groups for new posts matching a
+  group pattern, file type, size, age and minimum completion.
+- **When the queue finishes** – do nothing, quit, suspend or shut down.
+- **Local API** – an optional JSON API on `127.0.0.1` (off by default) used by
+  the command line.
+
+### Command line
+
+With the app running and the local API enabled:
+
+```sh
+python -m trawler status      # queue summary
+python -m trawler pause       # pause the queue
+python -m trawler resume      # resume it
+python -m trawler add file.nzb
+```
+
+Running `python -m trawler` (or `python3 usenet_groups.py`) with no command
+still opens the GUI.
+
 ### Activity console
 
 Below the subscription buttons in the left panel. It records subscriptions,
@@ -414,6 +447,9 @@ NewsReader/
 │   ├── pool.py              # thread-safe NNTP connection pool
 │   ├── queue.py             # persistent download queue manager
 │   ├── bandwidth.py         # rate limiter, day/night schedule, usage meter
+│   ├── automation.py        # RSS rules, download windows, auto-subscribe/download
+│   ├── api.py               # local HTTP API for scripting
+│   ├── cli.py               # command-line client for the API
 │   ├── nzb.py               # NZB parsing, writing, merging and export
 │   ├── postproc.py          # PAR2 repair, deobfuscation, extraction, cleanup
 │   ├── indexers.py          # Newznab client (search results, NZB retrieval)
@@ -451,6 +487,8 @@ NewsReader/
 | Post-processing | `trawler/postproc.py` – `PostProcessJob`, `par2_embedded_files`, `primary_archives`, `extract_command` |
 | Indexers | `trawler/indexers.py` – `NewznabClient`, `merge_results` |
 | Bandwidth | `trawler/bandwidth.py` – `RateLimiter`, `effective_limit_kb`, `UsageMeter` |
+| Automation | `trawler/automation.py` – `download_window`, `item_matches_rules`, `scan_auto_downloads` |
+| Scripting | `trawler/api.py` – `ApiServer`; `trawler/cli.py` – `run` |
 | Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob`, `DownloadJob` |
 | Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel`, `QueueModel` |
 | UI | `trawler/ui.py` – `MainWindow`; `trawler/dialogs.py` – the dialogs |
@@ -486,6 +524,7 @@ NewsReader/
 - The posts view loads the newest 20,000 matching headers; narrow with filters
   for older ones.
 - Packaging (desktop entry, AppImage, Flatpak, deb/rpm) is not set up yet.
+- Scripting is HTTP-based; a D-Bus interface is not implemented yet.
 
 ---
 

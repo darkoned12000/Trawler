@@ -27,8 +27,10 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as app_config
+from .automation import WEEKDAYS
+from .indexers import CATEGORIES as INDEXER_CATEGORIES
 from .jobs import PortScanJob, ServerJob
-from .models import GroupModel
+from .models import FILE_TYPE_FILTERS, GroupModel
 from .postproc import find_tool
 
 class ServerSettingsDialog(QDialog):
@@ -308,6 +310,8 @@ class ServerSettingsDialog(QDialog):
         note = QLabel("Theme changes apply immediately when you save these settings.")
         note.setWordWrap(True)
         appearance_form.addRow(note)
+        self._add_section("RSS Feeds", self._build_rss_page())
+        self._add_section("Automation", self._build_automation_page())
         self._add_section("Appearance", appearance_page)
         self.section_list.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.section_list.setCurrentRow(0)
@@ -338,6 +342,324 @@ class ServerSettingsDialog(QDialog):
     def _schedule_toggled(self, checked):
         for widget in (self.day_limit_kb, self.night_limit_kb, self.night_start, self.night_end):
             widget.setEnabled(checked)
+
+    def _build_rss_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(QLabel("<b>RSS feeds</b>"))
+        self.rss_list = QListWidget()
+        self.rss_list.setMaximumHeight(110)
+        layout.addWidget(self.rss_list)
+        feed_form = QFormLayout()
+        self.rss_name = QLineEdit()
+        self.rss_url = QLineEdit()
+        self.rss_url.setPlaceholderText("https://indexer.example.com/rss?...")
+        self.rss_include = QLineEdit()
+        self.rss_include.setPlaceholderText("all words must appear")
+        self.rss_exclude = QLineEdit()
+        self.rss_exclude.setPlaceholderText("any word hides it")
+        self.rss_min_size = QSpinBox()
+        self.rss_min_size.setRange(0, 10_000_000)
+        self.rss_min_size.setSuffix(" MB")
+        self.rss_min_size.setSpecialValueText("Any")
+        self.rss_max_size = QSpinBox()
+        self.rss_max_size.setRange(0, 10_000_000)
+        self.rss_max_size.setSuffix(" MB")
+        self.rss_max_size.setSpecialValueText("Any")
+        self.rss_category = QComboBox()
+        for value, label in INDEXER_CATEGORIES:
+            self.rss_category.addItem(label, value)
+        self.rss_enabled = QCheckBox("Enabled")
+        feed_form.addRow("Name", self.rss_name)
+        feed_form.addRow("URL", self.rss_url)
+        feed_form.addRow("Include", self.rss_include)
+        feed_form.addRow("Exclude", self.rss_exclude)
+        feed_form.addRow("Min size", self.rss_min_size)
+        feed_form.addRow("Max size", self.rss_max_size)
+        feed_form.addRow("Category", self.rss_category)
+        feed_form.addRow("", self.rss_enabled)
+        layout.addLayout(feed_form)
+        feed_actions = QHBoxLayout()
+        self.rss_add = QPushButton("Add feed")
+        self.rss_remove = QPushButton("Remove feed")
+        self.rss_apply = QPushButton("Apply feed")
+        self.rss_poll = QSpinBox()
+        self.rss_poll.setRange(1, 1440)
+        self.rss_poll.setValue(int(self.config.get("rss_poll_minutes", 30)))
+        self.rss_poll.setSuffix(" min")
+        for widget in (self.rss_add, self.rss_remove, self.rss_apply):
+            feed_actions.addWidget(widget)
+        feed_actions.addSpacing(12)
+        feed_actions.addWidget(QLabel("Poll every"))
+        feed_actions.addWidget(self.rss_poll)
+        feed_actions.addStretch(1)
+        layout.addLayout(feed_actions)
+        note = QLabel(
+            "Matching NZBs are fetched and queued automatically; seen items are skipped. "
+            "Use File → Check RSS feeds now to run it immediately."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("mutedHint")
+        layout.addWidget(note)
+        layout.addStretch(1)
+
+        self.rss_entries = [dict(entry) for entry in self.config.get("rss_feeds", [])]
+        self._refresh_rss_list()
+        self.rss_list.currentRowChanged.connect(self._show_rss_entry)
+        self.rss_add.clicked.connect(self._add_rss_entry)
+        self.rss_remove.clicked.connect(self._remove_rss_entry)
+        self.rss_apply.clicked.connect(self._apply_rss_entry)
+        self.rss_list.setCurrentRow(0)
+        return page
+
+    def _build_automation_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        layout.addWidget(QLabel("<b>Download schedule</b>"))
+        schedule_form = QFormLayout()
+        self.schedule_downloads = QCheckBox("Only download during a time window")
+        self.schedule_downloads.setChecked(bool(self.config.get("download_schedule_enabled", False)))
+        self.download_start = QTimeEdit()
+        self.download_start.setDisplayFormat("HH:mm")
+        self.download_start.setTime(QTime.fromString(self.config.get("download_start", "00:00"), "HH:mm"))
+        self.download_end = QTimeEdit()
+        self.download_end.setDisplayFormat("HH:mm")
+        self.download_end.setTime(QTime.fromString(self.config.get("download_end", "23:59"), "HH:mm"))
+        self.day_boxes = []
+        days_row = QHBoxLayout()
+        saved_days = {int(day) for day in self.config.get("download_days") or []}
+        for number, name in enumerate(WEEKDAYS):
+            box = QCheckBox(name)
+            box.setChecked(number in saved_days)
+            self.day_boxes.append(box)
+            days_row.addWidget(box)
+        schedule_form.addRow("", self.schedule_downloads)
+        schedule_form.addRow("From", self.download_start)
+        schedule_form.addRow("Until", self.download_end)
+        schedule_form.addRow("Days", days_row)
+        layout.addLayout(schedule_form)
+
+        layout.addWidget(QLabel("<b>Auto-subscribe and auto-download</b>"))
+        auto_form = QFormLayout()
+        self.auto_subscribe = QLineEdit(self.config.get("auto_subscribe_pattern", ""))
+        self.auto_subscribe.setPlaceholderText("alt.binaries.*linux*")
+        self.auto_rule_list = QListWidget()
+        self.auto_rule_list.setMaximumHeight(80)
+        self.auto_rule_group = QLineEdit()
+        self.auto_rule_group.setPlaceholderText("*")
+        self.auto_rule_type = QComboBox()
+        for value, label in FILE_TYPE_FILTERS:
+            self.auto_rule_type.addItem(label, value)
+        self.auto_rule_min = QSpinBox()
+        self.auto_rule_min.setRange(0, 10_000_000)
+        self.auto_rule_min.setSuffix(" MB")
+        self.auto_rule_min.setSpecialValueText("Any")
+        self.auto_rule_max = QSpinBox()
+        self.auto_rule_max.setRange(0, 10_000_000)
+        self.auto_rule_max.setSuffix(" MB")
+        self.auto_rule_max.setSpecialValueText("Any")
+        self.auto_rule_age = QSpinBox()
+        self.auto_rule_age.setRange(0, 36500)
+        self.auto_rule_age.setSuffix(" days")
+        self.auto_rule_age.setSpecialValueText("Any")
+        self.auto_rule_completion = QSpinBox()
+        self.auto_rule_completion.setRange(0, 100)
+        self.auto_rule_completion.setSuffix(" %")
+        self.auto_rule_completion.setSpecialValueText("Any")
+        self.auto_rule_enabled = QCheckBox("Enabled")
+        auto_form.addRow("Auto-subscribe pattern", self.auto_subscribe)
+        auto_form.addRow("Rules", self.auto_rule_list)
+        auto_form.addRow("Group pattern", self.auto_rule_group)
+        auto_form.addRow("File type", self.auto_rule_type)
+        auto_form.addRow("Min size", self.auto_rule_min)
+        auto_form.addRow("Max size", self.auto_rule_max)
+        auto_form.addRow("Max age", self.auto_rule_age)
+        auto_form.addRow("Min completion", self.auto_rule_completion)
+        auto_form.addRow("", self.auto_rule_enabled)
+        layout.addLayout(auto_form)
+        rule_actions = QHBoxLayout()
+        self.auto_rule_add = QPushButton("Add rule")
+        self.auto_rule_remove = QPushButton("Remove rule")
+        self.auto_rule_apply = QPushButton("Apply rule")
+        self.auto_poll = QSpinBox()
+        self.auto_poll.setRange(1, 1440)
+        self.auto_poll.setValue(int(self.config.get("auto_poll_minutes", 10)))
+        self.auto_poll.setSuffix(" min")
+        for widget in (self.auto_rule_add, self.auto_rule_remove, self.auto_rule_apply):
+            rule_actions.addWidget(widget)
+        rule_actions.addSpacing(12)
+        rule_actions.addWidget(QLabel("Check every"))
+        rule_actions.addWidget(self.auto_poll)
+        rule_actions.addStretch(1)
+        layout.addLayout(rule_actions)
+
+        layout.addWidget(QLabel("<b>Finishing and scripting</b>"))
+        finish_form = QFormLayout()
+        self.finish_action = QComboBox()
+        for value, label in (
+            ("", "Do nothing"), ("quit", "Quit Trawler"),
+            ("suspend", "Suspend the computer"), ("shutdown", "Shut down the computer"),
+        ):
+            self.finish_action.addItem(label, value)
+        finish_index = self.finish_action.findData(self.config.get("queue_finish_action", ""))
+        self.finish_action.setCurrentIndex(max(0, finish_index))
+        self.api_enabled = QCheckBox("Enable the local API (for the command line)")
+        self.api_enabled.setChecked(bool(self.config.get("api_enabled", False)))
+        self.api_port = QSpinBox()
+        self.api_port.setRange(1024, 65535)
+        self.api_port.setValue(int(self.config.get("api_port", 8765)))
+        finish_form.addRow("When the queue finishes", self.finish_action)
+        finish_form.addRow("", self.api_enabled)
+        finish_form.addRow("API port", self.api_port)
+        api_note = QLabel("The API listens on 127.0.0.1 only; use `python -m trawler status` to talk to it.")
+        api_note.setWordWrap(True)
+        api_note.setObjectName("mutedHint")
+        finish_form.addRow(api_note)
+        layout.addLayout(finish_form)
+        layout.addStretch(1)
+
+        self.auto_entries = [dict(entry) for entry in self.config.get("auto_rules", [])]
+        self._refresh_auto_rules()
+        self.auto_rule_list.currentRowChanged.connect(self._show_auto_rule)
+        self.auto_rule_add.clicked.connect(self._add_auto_rule)
+        self.auto_rule_remove.clicked.connect(self._remove_auto_rule)
+        self.auto_rule_apply.clicked.connect(self._apply_auto_rule)
+        self.auto_rule_list.setCurrentRow(0)
+        return page
+
+    def _refresh_rss_list(self):
+        self.rss_list.blockSignals(True)
+        self.rss_list.clear()
+        for entry in self.rss_entries:
+            label = entry.get("name") or entry.get("url") or "New feed"
+            if not entry.get("enabled", True):
+                label += " (disabled)"
+            self.rss_list.addItem(label)
+        self.rss_list.blockSignals(False)
+
+    def _show_rss_entry(self, row):
+        if row < 0 or row >= len(self.rss_entries):
+            return
+        entry = self.rss_entries[row]
+        widgets = (
+            self.rss_name, self.rss_url, self.rss_include, self.rss_exclude,
+            self.rss_min_size, self.rss_max_size, self.rss_category, self.rss_enabled,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.rss_name.setText(entry.get("name", ""))
+        self.rss_url.setText(entry.get("url", ""))
+        self.rss_include.setText(" ".join(entry.get("include") or []))
+        self.rss_exclude.setText(" ".join(entry.get("exclude") or []))
+        self.rss_min_size.setValue(int(entry.get("min_size_mb", 0)))
+        self.rss_max_size.setValue(int(entry.get("max_size_mb", 0)))
+        self.rss_category.setCurrentIndex(max(0, self.rss_category.findData(entry.get("category", ""))))
+        self.rss_enabled.setChecked(bool(entry.get("enabled", True)))
+        for widget in widgets:
+            widget.blockSignals(False)
+
+    def _commit_rss_entry(self):
+        row = self.rss_list.currentRow()
+        if row < 0 or row >= len(self.rss_entries):
+            return
+        self.rss_entries[row].update({
+            "name": self.rss_name.text().strip(),
+            "url": self.rss_url.text().strip(),
+            "include": self.rss_include.text().split(),
+            "exclude": self.rss_exclude.text().split(),
+            "min_size_mb": self.rss_min_size.value(),
+            "max_size_mb": self.rss_max_size.value(),
+            "category": self.rss_category.currentData() or "",
+            "enabled": self.rss_enabled.isChecked(),
+        })
+
+    def _apply_rss_entry(self):
+        self._commit_rss_entry()
+        self._refresh_rss_list()
+
+    def _add_rss_entry(self):
+        self._commit_rss_entry()
+        self.rss_entries.append({
+            "name": "New feed", "url": "", "include": [], "exclude": [],
+            "min_size_mb": 0, "max_size_mb": 0, "category": "", "enabled": True,
+        })
+        self._refresh_rss_list()
+        self.rss_list.setCurrentRow(len(self.rss_entries) - 1)
+
+    def _remove_rss_entry(self):
+        row = self.rss_list.currentRow()
+        if row < 0 or len(self.rss_entries) <= 1:
+            return
+        del self.rss_entries[row]
+        self._refresh_rss_list()
+        self.rss_list.setCurrentRow(min(row, len(self.rss_entries) - 1))
+
+    def _refresh_auto_rules(self):
+        self.auto_rule_list.blockSignals(True)
+        self.auto_rule_list.clear()
+        for rule in self.auto_entries:
+            label = f"{rule.get('group_pattern') or '*'} · {rule.get('file_type') or 'any type'}"
+            if not rule.get("enabled", True):
+                label += " (disabled)"
+            self.auto_rule_list.addItem(label)
+        self.auto_rule_list.blockSignals(False)
+
+    def _show_auto_rule(self, row):
+        if row < 0 or row >= len(self.auto_entries):
+            return
+        rule = self.auto_entries[row]
+        widgets = (
+            self.auto_rule_group, self.auto_rule_type, self.auto_rule_min,
+            self.auto_rule_max, self.auto_rule_age, self.auto_rule_completion,
+            self.auto_rule_enabled,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.auto_rule_group.setText(rule.get("group_pattern", ""))
+        self.auto_rule_type.setCurrentIndex(max(0, self.auto_rule_type.findData(rule.get("file_type", ""))))
+        self.auto_rule_min.setValue(int(rule.get("min_size_mb", 0)))
+        self.auto_rule_max.setValue(int(rule.get("max_size_mb", 0)))
+        self.auto_rule_age.setValue(int(rule.get("max_age_days", 0)))
+        self.auto_rule_completion.setValue(int(rule.get("min_completion", 0)))
+        self.auto_rule_enabled.setChecked(bool(rule.get("enabled", True)))
+        for widget in widgets:
+            widget.blockSignals(False)
+
+    def _commit_auto_rule(self):
+        row = self.auto_rule_list.currentRow()
+        if row < 0 or row >= len(self.auto_entries):
+            return
+        self.auto_entries[row].update({
+            "group_pattern": self.auto_rule_group.text().strip() or "*",
+            "file_type": self.auto_rule_type.currentData() or "",
+            "min_size_mb": self.auto_rule_min.value(),
+            "max_size_mb": self.auto_rule_max.value(),
+            "max_age_days": self.auto_rule_age.value(),
+            "min_completion": self.auto_rule_completion.value(),
+            "enabled": self.auto_rule_enabled.isChecked(),
+        })
+
+    def _apply_auto_rule(self):
+        self._commit_auto_rule()
+        self._refresh_auto_rules()
+
+    def _add_auto_rule(self):
+        self._commit_auto_rule()
+        self.auto_entries.append({
+            "group_pattern": "*", "file_type": "", "min_size_mb": 0,
+            "max_size_mb": 0, "max_age_days": 0, "min_completion": 0, "enabled": True,
+        })
+        self._refresh_auto_rules()
+        self.auto_rule_list.setCurrentRow(len(self.auto_entries) - 1)
+
+    def _remove_auto_rule(self):
+        row = self.auto_rule_list.currentRow()
+        if row < 0 or len(self.auto_entries) <= 1:
+            return
+        del self.auto_entries[row]
+        self._refresh_auto_rules()
+        self.auto_rule_list.setCurrentRow(min(row, len(self.auto_entries) - 1))
 
     def _add_section(self, title, page):
         self.section_list.addItem(title)
@@ -586,6 +908,20 @@ class ServerSettingsDialog(QDialog):
             "archive_passwords": self.archive_passwords.text().strip(),
             "postprocess_script": self.postprocess_script.text().strip(),
             "indexers": [dict(entry) for entry in self.indexer_entries],
+            "rss_feeds": [dict(entry) for entry in self.rss_entries],
+            "rss_poll_minutes": self.rss_poll.value(),
+            "download_schedule_enabled": self.schedule_downloads.isChecked(),
+            "download_start": self.download_start.time().toString("HH:mm"),
+            "download_end": self.download_end.time().toString("HH:mm"),
+            "download_days": [
+                day for day, box in enumerate(self.day_boxes) if box.isChecked()
+            ],
+            "auto_subscribe_pattern": self.auto_subscribe.text().strip(),
+            "auto_rules": [dict(entry) for entry in self.auto_entries],
+            "auto_poll_minutes": self.auto_poll.value(),
+            "queue_finish_action": self.finish_action.currentData() or "",
+            "api_enabled": self.api_enabled.isChecked(),
+            "api_port": self.api_port.value(),
         }
 
     def _run_job(self, mode):

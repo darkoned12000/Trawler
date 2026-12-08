@@ -41,6 +41,72 @@ class IndexerError(Exception):
     """A user-displayable indexer error."""
 
 
+def fetch_url(url, timeout=30):
+    """Fetch an HTTP(S) URL (shared by Newznab searches and RSS feeds)."""
+    request = urllib.request.Request(url, headers={"User-Agent": "Trawler"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        raise IndexerError(f"HTTP {exc.code}") from None
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise IndexerError(f"could not connect ({reason})") from None
+
+
+def parse_feed(data, indexer_name=""):
+    """Parse an RSS/Newznab XML document into result dicts."""
+
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        prefix = f"{indexer_name}: " if indexer_name else ""
+        raise IndexerError(f"{prefix}invalid XML from the feed") from None
+    for node in root.iter():
+        if _tag(node) == "error":
+            description = node.get("description") or (node.text or "unknown error")
+            prefix = f"{indexer_name}: " if indexer_name else ""
+            raise IndexerError(f"{prefix}{description}")
+    results = []
+    for item in root.iter():
+        if _tag(item) != "item":
+            continue
+        result = {
+            "title": "", "size": 0, "pubdate": "", "timestamp": 0,
+            "group": "", "nzb_url": "", "category": "", "indexer": indexer_name,
+        }
+        for child in item:
+            tag = _tag(child)
+            if tag == "title":
+                result["title"] = (child.text or "").strip()
+            elif tag == "pubDate":
+                result["pubdate"] = (child.text or "").strip()
+            elif tag == "enclosure" and child.get("url"):
+                result["nzb_url"] = child.get("url")
+            elif tag == "link" and not result["nzb_url"]:
+                result["nzb_url"] = (child.text or "").strip()
+            elif tag == "category" and child.text and not result["category"]:
+                result["category"] = child.text.strip()
+            elif tag == "attr":
+                name, value = child.get("name"), child.get("value")
+                if name == "size":
+                    result["size"] = int(value or 0)
+                elif name == "group":
+                    result["group"] = value or ""
+                elif name == "category":
+                    result["category"] = value or result["category"]
+        if not result["title"] or not result["nzb_url"]:
+            continue
+        if result["pubdate"]:
+            try:
+                parsed = parsedate_to_datetime(result["pubdate"])
+                result["timestamp"] = int(parsed.timestamp()) if parsed else 0
+            except (TypeError, ValueError, OverflowError):
+                result["timestamp"] = 0
+        results.append(result)
+    return results
+
+
 def _tag(element):
     return element.tag.rsplit("}", 1)[-1]
 
@@ -59,15 +125,10 @@ class NewznabClient:
         return f"{self.url}/api?" + urllib.parse.urlencode(query)
 
     def _fetch(self, url):
-        request = urllib.request.Request(url, headers={"User-Agent": "Trawler"})
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            raise IndexerError(f"{self.name}: HTTP {exc.code}") from None
-        except (urllib.error.URLError, OSError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise IndexerError(f"{self.name}: could not connect ({reason})") from None
+            return fetch_url(url, self.timeout)
+        except IndexerError as exc:
+            raise IndexerError(f"{self.name}: {exc}") from None
 
     def search(self, query, category="", limit=50):
         params = {"t": "search", "limit": str(limit)}
@@ -78,52 +139,7 @@ class NewznabClient:
         return self._parse(self._fetch(self._api_url(params)))
 
     def _parse(self, data):
-        try:
-            root = ET.fromstring(data)
-        except ET.ParseError:
-            raise IndexerError(f"{self.name}: the indexer returned invalid XML") from None
-        for node in root.iter():
-            if _tag(node) == "error":
-                description = node.get("description") or (node.text or "unknown error")
-                raise IndexerError(f"{self.name}: {description}")
-        results = []
-        for item in root.iter():
-            if _tag(item) != "item":
-                continue
-            result = {
-                "title": "", "size": 0, "pubdate": "", "timestamp": 0,
-                "group": "", "nzb_url": "", "category": "", "indexer": self.name,
-            }
-            for child in item:
-                tag = _tag(child)
-                if tag == "title":
-                    result["title"] = (child.text or "").strip()
-                elif tag == "pubDate":
-                    result["pubdate"] = (child.text or "").strip()
-                elif tag == "enclosure" and child.get("url"):
-                    result["nzb_url"] = child.get("url")
-                elif tag == "link" and not result["nzb_url"]:
-                    result["nzb_url"] = (child.text or "").strip()
-                elif tag == "category" and child.text and not result["category"]:
-                    result["category"] = child.text.strip()
-                elif tag == "attr":
-                    name, value = child.get("name"), child.get("value")
-                    if name == "size":
-                        result["size"] = int(value or 0)
-                    elif name == "group":
-                        result["group"] = value or ""
-                    elif name == "category":
-                        result["category"] = value or result["category"]
-            if not result["title"] or not result["nzb_url"]:
-                continue
-            if result["pubdate"]:
-                try:
-                    parsed = parsedate_to_datetime(result["pubdate"])
-                    result["timestamp"] = int(parsed.timestamp()) if parsed else 0
-                except (TypeError, ValueError, OverflowError):
-                    result["timestamp"] = 0
-            results.append(result)
-        return results
+        return parse_feed(data, self.name)
 
     def get_nzb(self, url):
         if not url:

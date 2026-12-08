@@ -38,6 +38,18 @@ DEFAULT_CONFIG = {
     "category_folder": "",
     "archive_passwords": "",
     "postprocess_script": "",
+    "api_enabled": False,
+    "api_port": 8765,
+    "rss_feeds": [],
+    "rss_poll_minutes": 30,
+    "download_schedule_enabled": False,
+    "download_start": "00:00",
+    "download_end": "23:59",
+    "download_days": [],
+    "auto_subscribe_pattern": "",
+    "auto_rules": [],
+    "auto_poll_minutes": 10,
+    "queue_finish_action": "",
     "theme": "system",
 }
 

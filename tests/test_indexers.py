@@ -96,6 +96,15 @@ class IndexerTests(unittest.TestCase):
         merged = indexers.merge_results(a, b)
         self.assertEqual([item["title"] for item in merged], ["X", "Y"])
 
+    def test_parse_feed_is_shared(self):
+        results = indexers.parse_feed(RSS, "Offline")
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["indexer"], "Offline")
+
+    def test_fetch_url(self):
+        data = indexers.fetch_url(f"http://127.0.0.1:{self.port}/api")
+        self.assertIn(b"Some.Release", data)
+
 
 if __name__ == "__main__":
     unittest.main()

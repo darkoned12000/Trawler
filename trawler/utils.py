@@ -95,3 +95,25 @@ def unique_path(directory, name):
         path = directory / f"{stem} ({counter}){suffix}"
         counter += 1
     return path
+
+
+def clock_minutes(value):
+    """Minutes since midnight for a datetime/time or an 'HH:MM' string."""
+    if hasattr(value, "hour"):
+        return value.hour * 60 + value.minute
+    hour, minute = str(value).split(":")[:2]
+    return int(hour) * 60 + int(minute)
+
+
+def in_time_window(now, start, end):
+    """Whether now is inside start-end (either may be a time or 'HH:MM').
+
+    Handles windows that cross midnight (e.g. 22:00-06:00).
+    """
+    current = clock_minutes(now)
+    begin, finish = clock_minutes(start), clock_minutes(end)
+    if begin == finish:
+        return True
+    if begin < finish:
+        return begin <= current < finish
+    return current >= begin or current < finish

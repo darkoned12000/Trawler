@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import config, db
+from .automation import download_window
 from .jobs import DownloadJob
 from .utils import human_size, safe_filename, unique_path
 
@@ -22,6 +23,7 @@ class QueueManager(QObject):
     values_changed = Signal()                # progress / speed / ETA
     speeds_changed = Signal(float, float)    # item speed, global speed
     batch_finished = Signal(str)             # every item of this enqueue batch is done
+    queue_idle = Signal()                    # nothing left to download
     server_activity = Signal(str, str)        # server label, status text
     log = Signal(str)
 
@@ -141,6 +143,8 @@ class QueueManager(QObject):
     # -- scheduling --------------------------------------------------------
     def _maybe_start(self):
         if self.job is not None or self._paused_all:
+            return
+        if not download_window(self.config):
             return
         item = next((candidate for candidate in self.items if candidate["status"] == "queued"), None)
         if item is None:
@@ -272,6 +276,8 @@ class QueueManager(QObject):
         if batch and db.queue_batch_pending(self.server, batch) == 0:
             self.batch_finished.emit(batch)
         self._maybe_start()
+        if not any(item["status"] in ("queued", "downloading") for item in self.items):
+            self.queue_idle.emit()
 
     # -- item outcomes -----------------------------------------------------
     def _complete(self, item):
@@ -443,3 +449,5 @@ class QueueManager(QObject):
         self.speed_history = (self.speed_history + [speed])[-120:]
         self.speeds_changed.emit(speed, speed)
         self.values_changed.emit()
+        if self.job is None and not self._paused_all:
+            self._maybe_start()

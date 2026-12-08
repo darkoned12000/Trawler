@@ -534,6 +534,27 @@ class ServerSettingsDialogTests(QtTestCase):
         dialog._remove_server()
         self.assertEqual(len(dialog.get_config()["servers"]), 1)
 
+    def test_automation_settings(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "rss_feeds": [{
+                "name": "Feed", "url": "http://x/rss", "include": ["linux"],
+                "exclude": [], "min_size_mb": 1, "max_size_mb": 0,
+                "category": "", "enabled": True,
+            }],
+            "auto_rules": [{
+                "group_pattern": "alt.*", "file_type": "video", "min_size_mb": 2,
+                "max_size_mb": 0, "max_age_days": 3, "min_completion": 50,
+                "enabled": True,
+            }],
+            "download_schedule_enabled": True,
+            "download_start": "01:00", "download_end": "05:00",
+        }, "system")
+        saved = dialog.get_config()
+        self.assertEqual(saved["rss_feeds"][0]["url"], "http://x/rss")
+        self.assertEqual(saved["auto_rules"][0]["file_type"], "video")
+        self.assertTrue(saved["download_schedule_enabled"])
+        self.assertEqual(saved["download_start"], "01:00")
+
 
 class HeaderFetchDialogTests(QtTestCase):
     def test_safe_defaults(self):

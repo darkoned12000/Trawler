@@ -215,5 +215,25 @@ class ServerStatsTests(DatabaseTestCase):
         self.assertAlmostEqual(stats[key]["seconds"], 2.0)
 
 
+class AutomationStateTests(DatabaseTestCase):
+    def test_rss_seen(self):
+        url = "http://indexer/a.nzb"
+        self.assertFalse(db.is_rss_seen(url))
+        db.mark_rss_seen(url, "Title")
+        self.assertTrue(db.is_rss_seen(url))
+
+    def test_auto_subscribe(self):
+        db.save_groups(self.key, [
+            ("alt.binaries.linux.iso", 1, "", "y", 1, 1),
+            ("alt.binaries.linux.tools", 1, "", "y", 1, 1),
+            ("alt.binaries.movies", 1, "", "y", 1, 1),
+        ])
+        added = db.auto_subscribe(self.key, ["alt.binaries.*linux*"])
+        self.assertEqual(sorted(added), ["alt.binaries.linux.iso", "alt.binaries.linux.tools"])
+        self.assertEqual(db.auto_subscribe(self.key, ["alt.binaries.*linux*"]), [])
+        names = {row[0] for row in db.load_subscriptions(self.key)}
+        self.assertEqual(names, {"alt.binaries.linux.iso", "alt.binaries.linux.tools"})
+
+
 if __name__ == "__main__":
     unittest.main()

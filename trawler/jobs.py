@@ -15,12 +15,14 @@ from .db import (
     db_connect,
     rebuild_search_index,
     save_groups,
+    is_rss_seen,
     save_header_chunk,
     server_key,
     update_group_range,
 )
+from .automation import item_matches_rules
 from .config import primary_server, server_label
-from .indexers import IndexerError, NewznabClient, merge_results
+from .indexers import IndexerError, NewznabClient, fetch_url, merge_results, parse_feed
 from .nntp import ArticleNotFound, NNTPClient, NNTPError
 from .pool import ConnectionPool
 from .utils import human_size, safe_filename, unique_path
@@ -717,3 +719,37 @@ class PortScanJob(QThread):
             except OSError as exc:
                 self.result.emit(port, False, exc.strerror or str(exc))
         self.finished_ok.emit(reachable)
+
+
+class RssCheckJob(QThread):
+    """Fetches RSS/Newznab feeds and applies each feed's rules."""
+    matched = Signal(list)   # result dicts with a 'feed' entry
+    log = Signal(str)
+    finished_ok = Signal()
+
+    def __init__(self, feeds, parent=None):
+        super().__init__(parent)
+        self.feeds = feeds
+
+    def run(self):
+        matches = []
+        for feed in self.feeds:
+            if not feed.get("enabled", True) or not feed.get("url"):
+                continue
+            name = feed.get("name") or feed["url"]
+            try:
+                items = parse_feed(fetch_url(feed["url"]), name)
+            except IndexerError as exc:
+                self.log.emit(f"RSS {name}: {exc}")
+                continue
+            new = 0
+            for item in items:
+                if not item_matches_rules(item, feed):
+                    continue
+                if is_rss_seen(item["nzb_url"]):
+                    continue
+                matches.append({**item, "feed": name})
+                new += 1
+            self.log.emit(f"RSS {name}: {new} new match(es) of {len(items)} item(s).")
+        self.matched.emit(matches)
+        self.finished_ok.emit()

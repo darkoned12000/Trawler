@@ -36,6 +36,8 @@ required.
 | `test_postproc.py` | Split-archive ranking, primary volume choice, extract command building, PAR2 verify/repair, PAR2 metadata renaming, archive extraction and password retries |
 | `test_search.py` | FTS5 header search, group/size filters, exclusions, query building, index rebuild, saved searches |
 | `test_indexers.py` | Newznab client against a fake HTTP indexer: result parsing, API errors, NZB fetch, deduplication |
+| `test_automation.py` | Download windows, RSS rules and the RSS job (fake feed server, seen items), auto-download scanning |
+| `test_api.py` | Local HTTP API (`/status`, `/pause`, `/resume`, `/add`, 404) and the CLI client against it |
 | `test_bandwidth.py` | Token-bucket rate limiter, usage meter, day/night schedule windows and effective limit selection |
 | `test_nntp.py` | `GROUP`, `OVER` → `XOVER` → `HDR` fallback, friendly errors, malformed overview lines |
 | `test_header_job.py` | Background header download: caching, resume point, retention clamping, cancel, "last N days" |

@@ -1,4 +1,5 @@
 """SQLite storage: group lists, subscriptions and cached headers."""
+import fnmatch
 import re
 import sqlite3
 import time
@@ -105,6 +106,10 @@ def db_connect():
         "CREATE TABLE IF NOT EXISTS server_stats ("
         "server TEXT PRIMARY KEY, articles INTEGER DEFAULT 0, failures INTEGER DEFAULT 0, "
         "bytes INTEGER DEFAULT 0, seconds REAL DEFAULT 0)"
+    )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS rss_seen (url TEXT PRIMARY KEY, title TEXT DEFAULT '', "
+        "seen TEXT DEFAULT '')"
     )
     return con
 
@@ -772,3 +777,48 @@ def load_server_stats(server=None):
         row[0]: {"articles": row[1], "failures": row[2], "bytes": row[3], "seconds": row[4]}
         for row in rows
     }
+
+
+# --------------------------------------------------------------------------
+# Automation state
+# --------------------------------------------------------------------------
+def is_rss_seen(url):
+    con = db_connect()
+    row = con.execute("SELECT 1 FROM rss_seen WHERE url = ?", (url,)).fetchone()
+    con.close()
+    return row is not None
+
+
+def mark_rss_seen(url, title=""):
+    con = db_connect()
+    with con:
+        con.execute(
+            "INSERT OR REPLACE INTO rss_seen(url, title, seen) VALUES (?, ?, ?)",
+            (url, title, datetime.now().strftime("%Y-%m-%d %H:%M")),
+        )
+    con.close()
+
+
+def auto_subscribe(key, patterns):
+    """Subscribe to cached groups matching glob patterns; returns the new names."""
+    values = [pattern for pattern in patterns if pattern]
+    if not values:
+        return []
+    con = db_connect()
+    with con:
+        existing = {
+            row[0] for row in con.execute(
+                "SELECT name FROM subscriptions WHERE server = ?", (key,)
+            )
+        }
+        matches = [
+            row[0] for row in con.execute("SELECT name FROM groups WHERE server = ?", (key,))
+            if any(fnmatch.fnmatch(row[0], pattern) for pattern in values)
+        ]
+        added = [name for name in matches if name not in existing]
+        con.executemany(
+            "INSERT OR IGNORE INTO subscriptions(server, name) VALUES (?, ?)",
+            [(key, name) for name in added],
+        )
+    con.close()
+    return added
