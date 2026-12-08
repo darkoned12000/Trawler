@@ -10,7 +10,16 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from . import codec
-from .db import db_connect, rebuild_search_index, save_groups, save_header_chunk, server_key, update_group_range
+from .db import (
+    add_server_stats,
+    db_connect,
+    rebuild_search_index,
+    save_groups,
+    save_header_chunk,
+    server_key,
+    update_group_range,
+)
+from .config import primary_server, server_label
 from .indexers import IndexerError, NewznabClient, merge_results
 from .nntp import ArticleNotFound, NNTPClient, NNTPError
 from .pool import ConnectionPool
@@ -28,7 +37,7 @@ class ServerJob(QThread):
 
     def run(self):
         cfg = self.cfg
-        client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"])
+        client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"], proxy=cfg.get("proxy"))
         try:
             self.progress.emit(f"Connecting to {cfg['host']}:{cfg['port']}...")
             client.connect()
@@ -104,7 +113,7 @@ class HeaderFetchJob(QThread):
     def run(self):
         cfg = self.cfg
         key = server_key(cfg["host"], cfg["port"])
-        client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"])
+        client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"], proxy=cfg.get("proxy"))
         self._client = client
         try:
             self.progress.emit(0, 0, f"Connecting to {cfg['host']}:{cfg['port']}...")
@@ -222,7 +231,7 @@ class ArticleFetchJob(QThread):
 
     def run(self):
         cfg = self.cfg
-        client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"])
+        client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"], proxy=cfg.get("proxy"))
         self._client = client
         try:
             self.progress.emit("Connecting to fetch the article…")
@@ -243,13 +252,85 @@ class ArticleFetchJob(QThread):
             client.quit()
 
 
+class AvailabilityJob(QThread):
+    """Samples articles with STAT to estimate how complete a post is."""
+    progress = Signal(int, int, str)      # checked, total, message
+    finished_ok = Signal(int, int, list)  # available, checked, missing message-IDs
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(self, cfg, message_ids, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.message_ids = list(message_ids)
+        self._client = None
+        self._stop = False
+
+    def cancel(self):
+        self._stop = True
+        client = self._client
+        if client and client.sock:
+            try:
+                client.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def run(self):
+        primary = primary_server(self.cfg)
+        client = NNTPClient(
+            primary.get("host", ""), int(primary.get("port", 563)),
+            primary.get("ssl", True), proxy=primary.get("proxy"),
+        )
+        self._client = client
+        available = 0
+        missing = []
+        checked = 0
+        try:
+            client.connect()
+            client.login(primary.get("username", ""), primary.get("password", ""))
+            for number, message_id in enumerate(self.message_ids, 1):
+                if self._stop:
+                    break
+                try:
+                    found = client.stat(message_id)
+                except NNTPError:
+                    found = False
+                checked = number
+                if found:
+                    available += 1
+                else:
+                    missing.append(message_id)
+                self.progress.emit(
+                    number, len(self.message_ids),
+                    f"Checked {number}/{len(self.message_ids)} parts…",
+                )
+        except NNTPError as exc:
+            if self._stop:
+                self.cancelled.emit("Availability check cancelled.")
+            else:
+                self.failed.emit(str(exc))
+            return
+        finally:
+            client.quit()
+        if self._stop:
+            self.cancelled.emit("Availability check cancelled.")
+            return
+        self.finished_ok.emit(available, checked, missing)
+
+
 class DownloadJob(QThread):
-    """Download files part by part over a pool of parallel connections."""
+    """Download files part by part over pools of parallel connections.
+
+    Several servers can be configured; parts the primary server no longer has
+    are retried on the backup/fill servers in priority order.
+    """
     progress = Signal(int, int, str)   # parts done, parts total, message
     bytes_progress = Signal(int)      # wire bytes fetched in this run
     part_done = Signal(int, int)       # article number, decoded bytes written
     part_missing = Signal(int)         # article number the server no longer has
     disk_low = Signal(int)             # free bytes left on the target filesystem
+    fill_report = Signal(str, str)     # server label, message-ID it supplied
+    server_status = Signal(str, str)   # server label, status text
     log = Signal(str)
     succeeded = Signal(str)
     failed = Signal(str)
@@ -258,19 +339,73 @@ class DownloadJob(QThread):
     def __init__(self, cfg, files, download_dir, parent=None, min_free_bytes=200 * 1024 * 1024):
         super().__init__(parent)
         self.cfg = cfg
-        self.files = files  # [{"name", "path"?, "parts": [...], "expected_parts", "skip_articles"?}]
+        self.files = files
         self.download_dir = Path(download_dir)
         self.min_free_bytes = min_free_bytes
-        self._pool = None
+        self.servers = self._server_list(cfg)
+        self._pools = {}
+        self._pools_lock = threading.Lock()
+        self._stats = {index: {"articles": 0, "failures": 0, "bytes": 0, "seconds": 0.0}
+                       for index in range(len(self.servers))}
+        self._stats_lock = threading.Lock()
+        self._announced = set()
         self._stop = False
         self._bytes_read = 0
         self._bytes_lock = threading.Lock()
         self._last_bytes_emit = 0.0
 
+    @staticmethod
+    def _server_list(cfg):
+        entries = cfg.get("servers") or [{
+            "name": cfg.get("host", ""),
+            "host": cfg.get("host", ""),
+            "port": cfg.get("port", 563),
+            "ssl": cfg.get("ssl", True),
+            "username": cfg.get("username", ""),
+            "password": cfg.get("password", ""),
+            "connections": cfg.get("connections", 4),
+            "priority": 0,
+            "enabled": True,
+        }]
+        entries = [entry for entry in entries if entry.get("enabled", True) and entry.get("host")]
+        return sorted(entries, key=lambda entry: int(entry.get("priority", 0)))
+
+    def _pool_for(self, index):
+        with self._pools_lock:
+            if index not in self._pools:
+                server = self.servers[index]
+                self._pools[index] = ConnectionPool(
+                    server,
+                    max(1, int(server.get("connections", 4))),
+                    log=self.log.emit,
+                    on_bytes=self._on_bytes,
+                )
+            return self._pools[index]
+
+    def _record(self, index, articles=0, failures=0, nbytes=0, seconds=0.0):
+        with self._stats_lock:
+            stats = self._stats[index]
+            stats["articles"] += articles
+            stats["failures"] += failures
+            stats["bytes"] += nbytes
+            stats["seconds"] += seconds
+
+    def _persist_stats(self):
+        for index, server in enumerate(self.servers):
+            stats = self._stats.get(index)
+            if not stats or not any(stats.values()):
+                continue
+            add_server_stats(
+                server_key(server["host"], server["port"]),
+                articles=stats["articles"], failures=stats["failures"],
+                nbytes=stats["bytes"], seconds=stats["seconds"],
+            )
+
     def cancel(self):
         self._stop = True
-        pool = self._pool
-        if pool is not None:
+        with self._pools_lock:
+            pools = list(self._pools.values())
+        for pool in pools:
             pool.abort()
 
     def _on_bytes(self, nbytes):
@@ -285,10 +420,10 @@ class DownloadJob(QThread):
         self.bytes_progress.emit(total)
 
     def run(self):
-        cfg = self.cfg
-        limit = max(1, int(cfg.get("connections", 4)))
-        pool = ConnectionPool(cfg, limit, log=self.log.emit, on_bytes=self._on_bytes)
-        self._pool = pool
+        if not self.servers:
+            self.failed.emit("No Usenet server is configured.")
+            return
+        limit = max(1, int(self.servers[0].get("connections", 4)))
         try:
             self.download_dir.mkdir(parents=True, exist_ok=True)
             total = sum(
@@ -301,7 +436,7 @@ class DownloadJob(QThread):
                 for item in self.files:
                     if self._stop:
                         break
-                    summary, done = self._download_file(pool, executor, item, done, total)
+                    summary, done = self._download_file(executor, item, done, total)
                     summaries.append(summary)
             if self._stop:
                 self.cancelled.emit("Download cancelled. Partial files were kept.")
@@ -320,25 +455,53 @@ class DownloadJob(QThread):
         except Exception as e:  # keep the UI alive no matter what
             self.failed.emit(f"Unexpected error: {e}")
         finally:
-            pool.close()
-            self._pool = None
+            with self._pools_lock:
+                pools = list(self._pools.values())
+            for pool in pools:
+                pool.close()
+            for index, server in enumerate(self.servers):
+                self.server_status.emit(server_label(server), "idle")
+            self._persist_stats()
 
-    def _fetch_part(self, pool, message_id):
-        client = pool.acquire()
-        try:
-            headers, body = client.article_raw(message_id)
-        except NNTPError as exc:
-            # A missing article leaves the connection healthy; anything else
-            # (dropped socket, protocol error) is discarded instead of reused.
-            pool.release(client, broken=not isinstance(exc, ArticleNotFound), error=exc)
-            raise
-        except Exception:
-            pool.release(client, broken=True)
-            raise
-        pool.release(client)
-        return headers, body
+    def _fetch_part(self, message_id):
+        last_error = None
+        for index, server in enumerate(self.servers):
+            label = server_label(server)
+            pool = self._pool_for(index)
+            client = pool.acquire()
+            started = time.monotonic()
+            try:
+                headers, body = client.article_raw(message_id)
+            except ArticleNotFound as exc:
+                pool.release(client, error=exc)
+                self._record(index, failures=1, seconds=time.monotonic() - started)
+                self.server_status.emit(label, "article missing")
+                last_error = exc
+                if index + 1 < len(self.servers):
+                    self.log.emit(
+                        f"Part missing on {label}; trying {server_label(self.servers[index + 1])}…"
+                    )
+                continue
+            except NNTPError as exc:
+                pool.release(client, broken=True, error=exc)
+                self._record(index, failures=1, seconds=time.monotonic() - started)
+                self.server_status.emit(label, "connection error")
+                last_error = exc
+                continue
+            except Exception:
+                pool.release(client, broken=True)
+                raise
+            pool.release(client)
+            self._record(index, articles=1, nbytes=len(body), seconds=time.monotonic() - started)
+            if index and label not in self._announced:
+                self._announced.add(label)
+                self.fill_report.emit(label, message_id)
+            return headers, body
+        if last_error is not None:
+            raise last_error
+        raise NNTPError("No server could fetch the article.")
 
-    def _download_file(self, pool, executor, item, done, total):
+    def _download_file(self, executor, item, done, total):
         name = safe_filename(item["name"])
         path = Path(item["path"]) if item.get("path") else unique_path(self.download_dir, name)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -361,7 +524,7 @@ class DownloadJob(QThread):
 
         with open(path, "r+b" if not created else "wb") as handle:
             pending = [
-                (executor.submit(self._fetch_part, pool, part["message_id"]), part)
+                (executor.submit(self._fetch_part, part["message_id"]), part)
                 for part in parts
             ]
             # Results are consumed in part order (fetches still run in
@@ -529,3 +692,28 @@ class IndexerFetchJob(QThread):
             self.succeeded.emit(self.client.get_nzb(self.url))
         except IndexerError as exc:
             self.failed.emit(str(exc))
+
+
+class PortScanJob(QThread):
+    """Tries the usual NNTP ports on a host to help when one is blocked."""
+    result = Signal(int, bool, str)   # port, reachable, message
+    finished_ok = Signal(list)        # reachable ports
+
+    COMMON_PORTS = (119, 563, 443, 5563)
+
+    def __init__(self, host, ports=None, timeout=5, parent=None):
+        super().__init__(parent)
+        self.host = host
+        self.ports = list(ports or self.COMMON_PORTS)
+        self.timeout = timeout
+
+    def run(self):
+        reachable = []
+        for port in self.ports:
+            try:
+                with socket.create_connection((self.host, port), timeout=self.timeout):
+                    reachable.append(port)
+                    self.result.emit(port, True, "open")
+            except OSError as exc:
+                self.result.emit(port, False, exc.strerror or str(exc))
+        self.finished_ok.emit(reachable)

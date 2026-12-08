@@ -85,7 +85,7 @@ class PostTreeModelTests(QtTestCase):
         self.assertEqual(model.rowCount(parent_index), 3)
         child_index = model.index(0, 0, parent_index)
         self.assertIs(model.parent(child_index).internalPointer(), collection)
-        self.assertEqual(model.columnCount(), 7)
+        self.assertEqual(model.columnCount(), 8)
         self.assertFalse(model.parent(parent_index).isValid())
 
     def test_sorting_by_size(self):
@@ -154,6 +154,14 @@ class QueueModelTests(QtTestCase):
         mime = model.mimeData([model.index(0, 0)])
         self.assertTrue(model.dropMimeData(mime, Qt.MoveAction, 3, 0, QModelIndex()))
         self.assertEqual(received, [(0, 2)])
+
+    def test_health_column(self):
+        roots = models.build_post_nodes([header(1, "Post")], "alt.test")
+        model = models.PostTreeModel()
+        model.set_roots(roots)
+        self.assertEqual(model.data(model.index(0, 7)), "")
+        roots[0].health_value = 80
+        self.assertEqual(model.data(model.index(0, 7)), "80%")
 
 
 if __name__ == "__main__":

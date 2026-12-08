@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import db
+from . import config, db
 from .jobs import DownloadJob
 from .utils import human_size, safe_filename, unique_path
 
@@ -22,6 +22,7 @@ class QueueManager(QObject):
     values_changed = Signal()                # progress / speed / ETA
     speeds_changed = Signal(float, float)    # item speed, global speed
     batch_finished = Signal(str)             # every item of this enqueue batch is done
+    server_activity = Signal(str, str)        # server label, status text
     log = Signal(str)
 
     def __init__(self, config, parent=None):
@@ -42,7 +43,8 @@ class QueueManager(QObject):
 
     # -- lifecycle ---------------------------------------------------------
     def _server_key(self):
-        return db.server_key(self.config.get("host", ""), int(self.config.get("port", 563)))
+        primary = config.primary_server(self.config)
+        return db.server_key(primary.get("host", ""), int(primary.get("port", 563)))
 
     def set_config(self, config):
         self.config = config
@@ -186,6 +188,8 @@ class QueueManager(QObject):
                                min_free_bytes=MIN_FREE_BYTES)
         self.job.progress.connect(self._on_progress)
         self.job.bytes_progress.connect(self._on_bytes_progress)
+        self.job.server_status.connect(self.server_activity)
+        self.job.fill_report.connect(self._on_fill_report)
         self.job.part_done.connect(self._on_part_done)
         self.job.part_missing.connect(self._on_part_missing)
         self.job.disk_low.connect(self._on_disk_low)
@@ -200,6 +204,11 @@ class QueueManager(QObject):
     # -- job signals -------------------------------------------------------
     def _on_progress(self, done, total, message):
         self.log.emit(message)
+
+    def _on_fill_report(self, server, message_id):
+        item = self._active_item()
+        name = item["name"] if item else message_id
+        self.log.emit(f"{name}: a missing part was filled from {server}.")
 
     def _on_bytes_progress(self, nbytes):
         item = self._active_item()

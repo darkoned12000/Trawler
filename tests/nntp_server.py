@@ -152,6 +152,13 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
             key = field.lower()
             lines = [f"{n} {articles[n].get(key, '')}" for n in sorted(articles) if start <= n <= end]
             return "225 headers follow", lines
+        if command == "STAT":
+            wanted = arg.strip()
+            for article in articles.values():
+                known = article["message-id"].strip()
+                if wanted == known or wanted.strip("<>") == known.strip("<>"):
+                    return f"223 0 {known}", None
+            return "430 no such article", None
         if command == "ARTICLE":
             if delay:
                 time.sleep(delay)
@@ -186,11 +193,12 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
 
 
 class FakeNNTPServer(threading.Thread):
-    def __init__(self, handler, greetings=None):
+    def __init__(self, handler, greetings=None, host="127.0.0.1"):
         super().__init__(daemon=True)
         self.handler = handler
-        self._socket = socket.socket()
-        self._socket.bind(("127.0.0.1", 0))
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        self._socket = socket.socket(family, socket.SOCK_STREAM)
+        self._socket.bind((host, 0))
         self._socket.listen()
         self._socket.settimeout(0.2)
         self.port = self._socket.getsockname()[1]
@@ -269,3 +277,104 @@ class FakeNNTPServer(threading.Thread):
 
     def __exit__(self, *exc_info):
         self.stop()
+
+
+class FakeProxy(threading.Thread):
+    """Minimal HTTP CONNECT / SOCKS5 proxy that tunnels to a fixed target."""
+
+    def __init__(self, kind, target_host, target_port):
+        super().__init__(daemon=True)
+        self.kind = kind
+        self.target = (target_host, target_port)
+        self._socket = socket.socket()
+        self._socket.bind(("127.0.0.1", 0))
+        self._socket.listen()
+        self._socket.settimeout(0.2)
+        self.port = self._socket.getsockname()[1]
+        self._running = True
+
+    def run(self):
+        while self._running:
+            try:
+                client, _ = self._socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+
+    def _serve(self, client):
+        try:
+            upstream = socket.create_connection(self.target)
+        except OSError:
+            client.close()
+            return
+        try:
+            if self.kind == "http":
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = client.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                if not data.startswith(b"CONNECT"):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
+                client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            else:
+                _version, count = client.recv(2)
+                client.recv(count)
+                client.sendall(b"\x05\x00")
+                request = client.recv(4)
+                atyp = request[3]
+                if atyp == 1:
+                    client.recv(4)
+                elif atyp == 4:
+                    client.recv(16)
+                elif atyp == 3:
+                    length = client.recv(1)[0]
+                    client.recv(length)
+                client.recv(2)
+                client.sendall(
+                    b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + (0).to_bytes(2, "big")
+                )
+            self._relay(client, upstream)
+        except OSError:
+            pass
+        finally:
+            client.close()
+            upstream.close()
+
+    def _relay(self, left, right):
+        threads = [
+            threading.Thread(target=self._pipe, args=(left, right), daemon=True),
+            threading.Thread(target=self._pipe, args=(right, left), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    def _pipe(self, source, destination):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                destination.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                destination.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def stop(self):
+        self._running = False
+        try:
+            self._socket.close()
+        except OSError:
+            pass
+        if self.is_alive():
+            self.join(timeout=2)

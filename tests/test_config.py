@@ -72,5 +72,27 @@ class LegacyMigrationTests(DatabaseTestCase):
         self.assertTrue(legacy.exists())
 
 
+class ServerListTests(unittest.TestCase):
+    def test_legacy_config_becomes_one_server(self):
+        entries = config.server_entries({"host": "news.example.com", "port": 563, "connections": 8})
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["host"], "news.example.com")
+        self.assertEqual(entries[0]["connections"], 8)
+        self.assertEqual(entries[0]["priority"], 0)
+
+    def test_primary_is_the_lowest_priority_enabled_server(self):
+        cfg = {"servers": [
+            {"name": "Fill", "host": "fill", "port": 563, "priority": 2, "enabled": True},
+            {"name": "Main", "host": "main", "port": 563, "priority": 0, "enabled": True},
+            {"name": "Off", "host": "off", "port": 563, "priority": 0, "enabled": False},
+        ]}
+        self.assertEqual(config.primary_server(cfg)["name"], "Main")
+        self.assertEqual([s["name"] for s in config.enabled_servers(cfg)], ["Main", "Fill"])
+
+    def test_server_label(self):
+        self.assertEqual(config.server_label({"name": "Main"}), "Main")
+        self.assertEqual(config.server_label({"host": "h", "port": 119}), "h:119")
+
+
 if __name__ == "__main__":
     unittest.main()

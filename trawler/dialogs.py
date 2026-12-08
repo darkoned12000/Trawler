@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QTableView,
@@ -24,7 +26,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .jobs import ServerJob
+from . import config as app_config
+from .jobs import PortScanJob, ServerJob
 from .models import GroupModel
 from .postproc import find_tool
 
@@ -34,10 +37,11 @@ class ServerSettingsDialog(QDialog):
     def __init__(self, config, theme, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Preferences")
-        self.setMinimumSize(820, 560)
-        self.resize(920, 660)
+        self.setMinimumSize(900, 700)
+        self.resize(1000, 820)
         self.config = dict(config)
         self.job = None
+        self.port_job = None
         root = QVBoxLayout(self)
         body = QHBoxLayout()
         self.section_list = QListWidget()
@@ -46,50 +50,94 @@ class ServerSettingsDialog(QDialog):
             "QListWidget::item { padding: 10px 8px; }"
         )
         self.stack = QStackedWidget()
+        self._pages = []
         body.addWidget(self.section_list)
         body.addWidget(self.stack, 1)
         root.addLayout(body, 1)
 
         server_page = QWidget()
-        form = QFormLayout(server_page)
-        self.host = QLineEdit(self.config.get("host", ""))
+        server_layout = QVBoxLayout(server_page)
+        self.server_list = QListWidget()
+        self.server_list.setMaximumHeight(120)
+        server_layout.addWidget(self.server_list)
+        server_buttons = QHBoxLayout()
+        self.server_add_btn = QPushButton("Add server")
+        self.server_remove_btn = QPushButton("Remove server")
+        self.server_apply_btn = QPushButton("Apply changes")
+        server_buttons.addWidget(self.server_add_btn)
+        server_buttons.addWidget(self.server_remove_btn)
+        server_buttons.addWidget(self.server_apply_btn)
+        server_buttons.addStretch(1)
+        server_layout.addLayout(server_buttons)
+
+        form = QFormLayout()
+        self.server_name = QLineEdit()
+        self.server_name.setPlaceholderText("Primary")
+        self.host = QLineEdit()
         self.host.setPlaceholderText("news.yourprovider.com")
         self.port = QSpinBox()
         self.port.setRange(1, 65535)
-        self.port.setValue(int(self.config.get("port", 563)))
         self.use_ssl = QCheckBox("Use SSL/TLS")
-        self.use_ssl.setChecked(bool(self.config.get("ssl", True)))
         self.connections = QSpinBox()
         self.connections.setRange(1, 16)
-        self.connections.setValue(int(self.config.get("connections", 4)))
         self.connections.setSuffix(" connections")
-        self.username = QLineEdit(self.config.get("username", ""))
-        self.password = QLineEdit(self.config.get("password", ""))
+        self.username = QLineEdit()
+        self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.Password)
         self.remember_password = QCheckBox("Remember password on this computer")
         self.remember_password.setChecked(bool(self.config.get("remember_password", True)))
+        self.priority = QSpinBox()
+        self.priority.setRange(0, 99)
+        self.priority.setToolTip("0 is the primary server; higher numbers are backup/fill servers")
+        self.server_enabled = QCheckBox("Enabled")
+        self.proxy_type = QComboBox()
+        self.proxy_type.addItem("No proxy", "")
+        self.proxy_type.addItem("HTTP proxy", "http")
+        self.proxy_type.addItem("SOCKS5 proxy", "socks5")
+        self.proxy_host = QLineEdit()
+        self.proxy_host.setPlaceholderText("proxy.example.com")
+        self.proxy_port = QSpinBox()
+        self.proxy_port.setRange(1, 65535)
+        self.proxy_port.setValue(8080)
+        self.proxy_username = QLineEdit()
+        self.proxy_password = QLineEdit()
+        self.proxy_password.setEchoMode(QLineEdit.Password)
         password_note = QLabel(
-            "Stored in the config file (permissions 0600) until system-keyring support arrives."
+            "Stored in the config file (0600) until keyring support arrives."
         )
         password_note.setWordWrap(True)
         password_note.setObjectName("mutedHint")
+        password_note.setMinimumHeight(password_note.fontMetrics().lineSpacing() * 2)
         self.test_btn = QPushButton("Test connection")
         self.fetch_btn = QPushButton("Download group list")
+        self.port_scan_btn = QPushButton("Scan common ports")
         self.server_status = QLabel("Configure your provider connection.")
         self.server_status.setWordWrap(True)
+        form.addRow("Name", self.server_name)
         form.addRow("Server address", self.host)
         form.addRow("Port", self.port)
         form.addRow("", self.use_ssl)
-        form.addRow("Parallel connections", self.connections)
         form.addRow("Username", self.username)
         form.addRow("Password", self.password)
         form.addRow("", self.remember_password)
         form.addRow("", password_note)
+        form.addRow("Parallel connections", self.connections)
+        form.addRow("Priority", self.priority)
+        form.addRow("", self.server_enabled)
+        form.addRow("Proxy", self.proxy_type)
+        form.addRow("Proxy address", self.proxy_host)
+        form.addRow("Proxy port", self.proxy_port)
+        form.addRow("Proxy user", self.proxy_username)
+        form.addRow("Proxy password", self.proxy_password)
+        server_layout.addLayout(form)
         actions = QHBoxLayout()
         actions.addWidget(self.test_btn)
         actions.addWidget(self.fetch_btn)
-        form.addRow("", actions)
-        form.addRow("Status", self.server_status)
+        actions.addWidget(self.port_scan_btn)
+        server_layout.addLayout(actions)
+        server_layout.addWidget(self.server_status)
+        self.server_entries = []
+        self._load_servers(self.config)
         self._add_section("Server", server_page)
 
         downloads_page = QWidget()
@@ -263,8 +311,8 @@ class ServerSettingsDialog(QDialog):
         self._add_section("Appearance", appearance_page)
         self.section_list.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.section_list.setCurrentRow(0)
-        for index in range(self.stack.count()):
-            page_layout = self.stack.widget(index).layout()
+        for page in self._pages:
+            page_layout = page.layout()
             if page_layout is not None:
                 page_layout.setContentsMargins(20, 20, 20, 20)
                 page_layout.setSpacing(10)
@@ -275,7 +323,13 @@ class ServerSettingsDialog(QDialog):
         root.addWidget(buttons)
         self.test_btn.clicked.connect(lambda: self._run_job("test"))
         self.fetch_btn.clicked.connect(lambda: self._run_job("groups"))
+        self.port_scan_btn.clicked.connect(self._scan_ports)
         self.use_ssl.toggled.connect(self._ssl_toggled)
+        self.server_list.currentRowChanged.connect(self._show_server)
+        self.server_add_btn.clicked.connect(self._add_server)
+        self.server_remove_btn.clicked.connect(self._remove_server)
+        self.server_apply_btn.clicked.connect(self._apply_server)
+        self.proxy_type.currentIndexChanged.connect(self._proxy_toggled)
         self.speed_limit_enabled.toggled.connect(self.speed_limit_kb.setEnabled)
         self.speed_limit_kb.setEnabled(self.speed_limit_enabled.isChecked())
         self.schedule_enabled.toggled.connect(self._schedule_toggled)
@@ -287,10 +341,160 @@ class ServerSettingsDialog(QDialog):
 
     def _add_section(self, title, page):
         self.section_list.addItem(title)
-        self.stack.addWidget(page)
+        # Scroll rather than squeeze the form when a section is taller than
+        # the dialog (long server forms, small screens).
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(page)
+        self.stack.addWidget(scroll)
+        self._pages.append(page)
 
     def select_section(self, index):
         self.section_list.setCurrentRow(index)
+
+    # -- server list -------------------------------------------------------
+    def _load_servers(self, config):
+        self.server_entries = [dict(entry) for entry in app_config.server_entries(config)]
+        self.server_list.blockSignals(True)
+        self.server_list.clear()
+        for entry in self.server_entries:
+            self.server_list.addItem(self._server_row_label(entry))
+        self.server_list.blockSignals(False)
+        self.server_list.setCurrentRow(0)
+        self._show_server(0)
+
+    def _server_row_label(self, entry):
+        label = entry.get("name") or entry.get("host") or "New server"
+        notes = []
+        if int(entry.get("priority", 0)) == 0:
+            notes.append("primary")
+        if not entry.get("enabled", True):
+            notes.append("disabled")
+        if notes:
+            label += f"  ({', '.join(notes)})"
+        return label
+
+    def _show_server(self, row):
+        if row < 0 or row >= len(self.server_entries):
+            return
+        entry = self.server_entries[row]
+        widgets = (
+            self.server_name, self.host, self.port, self.use_ssl, self.username,
+            self.password, self.connections, self.priority, self.server_enabled,
+            self.proxy_type, self.proxy_host, self.proxy_port,
+            self.proxy_username, self.proxy_password,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.server_name.setText(entry.get("name", ""))
+        self.host.setText(entry.get("host", ""))
+        self.port.setValue(int(entry.get("port", 563)))
+        self.use_ssl.setChecked(bool(entry.get("ssl", True)))
+        self.username.setText(entry.get("username", ""))
+        self.password.setText(entry.get("password", ""))
+        self.connections.setValue(int(entry.get("connections", 4)))
+        self.priority.setValue(int(entry.get("priority", 0)))
+        self.server_enabled.setChecked(bool(entry.get("enabled", True)))
+        proxy = entry.get("proxy") or {}
+        index = self.proxy_type.findData(proxy.get("type", ""))
+        self.proxy_type.setCurrentIndex(max(0, index))
+        self.proxy_host.setText(proxy.get("host", ""))
+        self.proxy_port.setValue(int(proxy.get("port", 8080)))
+        self.proxy_username.setText(proxy.get("username", ""))
+        self.proxy_password.setText(proxy.get("password", ""))
+        for widget in widgets:
+            widget.blockSignals(False)
+        self._proxy_toggled()
+
+    def _proxy_toggled(self, *_):
+        enabled = bool(self.proxy_type.currentData())
+        for widget in (self.proxy_host, self.proxy_port, self.proxy_username, self.proxy_password):
+            widget.setEnabled(enabled)
+
+    def _current_proxy(self):
+        kind = self.proxy_type.currentData() or ""
+        if not kind:
+            return {}
+        return {
+            "type": kind,
+            "host": self.proxy_host.text().strip(),
+            "port": self.proxy_port.value(),
+            "username": self.proxy_username.text().strip(),
+            "password": self.proxy_password.text(),
+        }
+
+    def _commit_server(self):
+        row = self.server_list.currentRow()
+        if row < 0 or row >= len(self.server_entries):
+            return
+        self.server_entries[row].update({
+            "name": self.server_name.text().strip(),
+            "host": self.host.text().strip(),
+            "port": self.port.value(),
+            "ssl": self.use_ssl.isChecked(),
+            "username": self.username.text().strip(),
+            "password": self.password.text(),
+            "connections": self.connections.value(),
+            "priority": self.priority.value(),
+            "enabled": self.server_enabled.isChecked(),
+            "proxy": self._current_proxy(),
+        })
+
+    def _refresh_server_row(self):
+        row = self.server_list.currentRow()
+        if 0 <= row < self.server_list.count():
+            self.server_list.item(row).setText(self._server_row_label(self.server_entries[row]))
+
+    def _apply_server(self):
+        self._commit_server()
+        self._refresh_server_row()
+        self._show_server(self.server_list.currentRow())
+
+    def _add_server(self):
+        self._commit_server()
+        self.server_entries.append({
+            "name": "New server", "host": "", "port": 563, "ssl": True,
+            "username": "", "password": "", "connections": 4,
+            "priority": len(self.server_entries), "enabled": True, "proxy": {},
+        })
+        self._load_servers({"servers": self.server_entries})
+        self.server_list.setCurrentRow(len(self.server_entries) - 1)
+        self._show_server(len(self.server_entries) - 1)
+
+    def _remove_server(self):
+        row = self.server_list.currentRow()
+        if row < 0 or len(self.server_entries) <= 1:
+            return
+        del self.server_entries[row]
+        self._load_servers({"servers": self.server_entries})
+
+    def _scan_ports(self):
+        host = self.host.text().strip()
+        if not host:
+            QMessageBox.warning(self, "Missing server", "Enter your server address first.")
+            return
+        if getattr(self, "port_job", None) is not None and self.port_job.isRunning():
+            return
+        self.port_scan_btn.setEnabled(False)
+        self.server_status.setText(f"Scanning common ports on {host}…")
+        self.port_job = PortScanJob(host, parent=self)
+        self.port_job.result.connect(
+            lambda port, ok, message: self.activity.emit(
+                f"Port {port}: " + ("open" if ok else f"closed ({message})")
+            )
+        )
+        self.port_job.finished_ok.connect(self._ports_scanned)
+        self.port_job.start()
+
+    def _ports_scanned(self, reachable):
+        self.port_scan_btn.setEnabled(True)
+        if reachable:
+            self.server_status.setText(
+                "Open ports: " + ", ".join(str(port) for port in reachable)
+            )
+        else:
+            self.server_status.setText("None of the common NNTP ports responded.")
 
     def _ssl_toggled(self, checked):
         if checked and self.port.value() == 119:
@@ -346,15 +550,26 @@ class ServerSettingsDialog(QDialog):
             self.indexer_list.addItem(f"{entry['name']} | {entry['url']}")
 
     def get_config(self):
+        self._commit_server()
+        servers = [dict(entry) for entry in self.server_entries]
+        enabled = [
+            entry for entry in servers if entry.get("enabled", True) and entry.get("host")
+        ]
+        primary = min(
+            enabled, key=lambda entry: int(entry.get("priority", 0)),
+            default=servers[0] if servers else {},
+        )
         return {
-            "host": self.host.text().strip(),
-            "port": self.port.value(),
-            "ssl": self.use_ssl.isChecked(),
-            "username": self.username.text().strip(),
-            "password": self.password.text(),
+            "servers": servers,
+            "host": primary.get("host", ""),
+            "port": primary.get("port", 563),
+            "ssl": primary.get("ssl", True),
+            "username": primary.get("username", ""),
+            "password": primary.get("password", ""),
+            "connections": primary.get("connections", 4),
+            "proxy": primary.get("proxy") or {},
             "remember_password": self.remember_password.isChecked(),
             "download_dir": self.download_dir.text().strip(),
-            "connections": self.connections.value(),
             "speed_limit_enabled": self.speed_limit_enabled.isChecked(),
             "speed_limit_kb": self.speed_limit_kb.value(),
             "schedule_enabled": self.schedule_enabled.isChecked(),
@@ -374,7 +589,14 @@ class ServerSettingsDialog(QDialog):
         }
 
     def _run_job(self, mode):
-        cfg = self.get_config()
+        cfg = {
+            "host": self.host.text().strip(),
+            "port": self.port.value(),
+            "ssl": self.use_ssl.isChecked(),
+            "username": self.username.text().strip(),
+            "password": self.password.text(),
+            "proxy": self._current_proxy(),
+        }
         if not cfg["host"]:
             QMessageBox.warning(self, "Missing server", "Enter your server address first.")
             return

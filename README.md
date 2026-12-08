@@ -10,11 +10,10 @@ The long-term plan (binary downloads, NZB, PAR2, extraction, search, queueing)
 lives in [`roadmap.md`](roadmap.md). It is the source of truth for what is
 planned versus what exists.
 
-**Current state:** Phases 0–3 are implemented (connect, browse, download with a
-queue, NZB/PAR2/extraction) and Phase 4 is implemented except an optional
-provider search service: full-text local search, regex/smart modes, saved
-searches, category browsing and Newznab indexers. Items still open are tracked
-in [`roadmap.md`](roadmap.md).
+**Current state:** Phases 0–5 are implemented (connect, browse, download with
+a queue, NZB/PAR2/extraction, search and multi-server reliability) except a few
+optional entries: a provider search service and some metadata/post-processing
+niceties. Items still open are tracked in [`roadmap.md`](roadmap.md).
 
 ---
 
@@ -36,6 +35,9 @@ in [`roadmap.md`](roadmap.md).
   RAR/ZIP/7z extraction with password list, cleanup and category folder.
 - Full-text local search over every cached header, saved searches with new-result
   badges, and Newznab indexer support (search by text or category, fetch NZBs).
+- Multiple Usenet servers with priorities, automatic fallback for missing parts,
+  per-server statistics and fill reports; optional HTTP/SOCKS5 proxies and IPv6.
+- Availability sampling (`STAT`) with a health indicator per post.
 - Grouped browsing: multipart parts become one row per file, related files are
   gathered into expandable collections.
 - Threaded text-group view with a plain-text article preview pane.
@@ -103,6 +105,8 @@ QT_QPA_PLATFORM=offscreen python3 -m trawler
    - **Use SSL/TLS** – keep checked unless your provider says otherwise
    - **Username / Password** – your Usenet account credentials (they can differ
      from your provider's website login)
+   - Use **Add server** for backup/fill servers and set their **Priority**
+     (0 is the primary; higher numbers are used later).
 3. Click **Test connection**. A clear error message is shown if something is
    wrong (see [Troubleshooting](#troubleshooting)).
 4. Click **Download group list** and wait for it to finish. The list is saved
@@ -214,6 +218,13 @@ warns when the cached group range is unknown.
   provider reports a connection limit.
 - Disk space is checked before an item starts and while it downloads; the item
   is paused if the disk gets dangerously full.
+- Backup servers: configure several servers under **Settings → Server** (priority
+  0 is primary). Parts missing on the primary are retried on the backups in
+  order, and the activity console reports which server filled them.
+- Right-click a post → **Check availability (sample)** uses `STAT` on up to ten
+  parts and fills the **Health** column with the sampled percentage.
+- The **Servers** panel in the Downloads tab shows each server's status and the
+  accumulated articles, failures, data and average speed.
 - A speed limit can be set in the Downloads tab (quick toggle) or in
   **Settings → Preferences → Bandwidth**, where you can also configure day/night
   limits and a monthly data quota. Quota usage only produces warnings, it does
@@ -277,7 +288,7 @@ Useful when debugging (read-only is safest while the app is running):
 sqlite3 ~/.local/share/trawler/groups.db
 
 -- tables: groups, meta, subscriptions, group_state, headers, headers_fts,
---         queue, queue_parts, saved_searches, bandwidth_usage, settings
+--         queue, queue_parts, saved_searches, bandwidth_usage, server_stats, settings
 SELECT name, count, high, low FROM groups WHERE server = 'news.example.com:563' LIMIT 20;
 SELECT name, folder, favorite FROM subscriptions;
 SELECT name, last_seen, last_fetched FROM group_state;
@@ -443,7 +454,7 @@ NewsReader/
 | Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob`, `DownloadJob` |
 | Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel`, `QueueModel` |
 | UI | `trawler/ui.py` – `MainWindow`; `trawler/dialogs.py` – the dialogs |
-| Config | `trawler/config.py` – `load_config`, `save_config`, `migrate_legacy_paths` |
+| Config | `trawler/config.py` – `load_config`, `save_config`, `migrate_legacy_paths`, `server_entries`, `primary_server`, `server_label` |
 
 ---
 
@@ -460,6 +471,8 @@ NewsReader/
   credentials.
 - Code style is plain Python with Qt naming where Qt requires it
   (`rowCount`, `headerData`, …), 4-space indentation and no type hints so far.
+- The server list lives in `config["servers"]`; the legacy top-level
+  `host`/`port`/… keys mirror the primary server for compatibility.
 
 ---
 
@@ -467,7 +480,6 @@ NewsReader/
 
 - Some post-processing pieces wait on later work: extra PAR2 recovery volumes are not fetched on demand, NZB-embedded passwords are not passed to extraction yet, and cover-art metadata needs an online provider.
 - No posting/replying.
-- One server at a time (multi-server support is Phase 5).
 - Passwords are stored in the config file, not the keyring.
 - Header completion is based on locally cached parts, not server-side
   availability checks.

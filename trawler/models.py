@@ -202,6 +202,7 @@ class PostNode:
     __slots__ = (
         "kind", "parent", "children", "parts", "name", "author", "group",
         "declared_total", "collection_key", "collection_total", "row", "payload",
+        "health_value",
     )
 
     def __init__(self, kind, name="", author="", group=""):
@@ -217,6 +218,7 @@ class PostNode:
         self.collection_total = 0
         self.row = 0
         self.payload = None
+        self.health_value = -1  # sampled availability %, -1 = not checked
 
     @property
     def cached_parts(self):
@@ -294,6 +296,14 @@ class PostNode:
     @property
     def reply_count(self):
         return sum(1 + child.reply_count for child in self.children)
+
+    @property
+    def health(self):
+        """Sampled availability (0-100), averaged over a collection's files."""
+        if self.kind == "collection":
+            values = [child.health for child in self.children if child.health >= 0]
+            return round(sum(values) / len(values)) if values else -1
+        return self.health_value
 
 def build_post_nodes(headers, group_name=""):
     """Turn flat header dicts into collection/file nodes."""
@@ -423,8 +433,8 @@ def filter_thread_nodes(nodes, hide_seen=False):
 
 class PostTreeModel(QAbstractItemModel):
     """Tree of upload collections/files, or threaded text posts."""
-    HEADERS = ["Subject / file", "Poster", "Date", "Size", "Parts", "Complete", "Group"]
-    THREAD_HEADERS = ["Subject", "Poster", "Date", "Size", "Replies", "", "Group"]
+    HEADERS = ["Subject / file", "Poster", "Date", "Size", "Parts", "Complete", "Group", "Health"]
+    THREAD_HEADERS = ["Subject", "Poster", "Date", "Size", "Replies", "", "Group", "Health"]
 
     def __init__(self):
         super().__init__()
@@ -545,6 +555,8 @@ class PostTreeModel(QAbstractItemModel):
             return "" if self._threaded else f"{node.completion}%"
         if column == 6:
             return node.group
+        if column == 7:
+            return f"{node.health}%" if node.health >= 0 else ""
         return ""
 
     def _tooltip(self, node):

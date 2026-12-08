@@ -3,9 +3,11 @@ import base64
 import unittest
 from pathlib import Path
 
-from trawler import codec, jobs
+from trawler import codec, db, jobs
 from tests.base import QtTestCase, process_until
-from tests.nntp_server import FakeNNTPServer, handler_for, uu_encode, yenc_encode, yenc_multipart
+from tests.nntp_server import (
+    FakeNNTPServer, handler_for, sample_articles, uu_encode, yenc_encode, yenc_multipart,
+)
 
 
 def article(message_id, body_bytes, subject="post", encoding="8bit"):
@@ -130,6 +132,80 @@ class DownloadJobTests(QtTestCase):
         self.assertIn("ok", result, result)
         self.assertEqual((Path(self._tmp.name) / "evil.bin").read_bytes(), data)
         self.assertFalse((Path(self._tmp.name).parent / "evil.bin").exists())
+
+    def test_fallback_to_backup_server(self):
+        data = b"y" * 600
+        primary_articles, parts = self.make_multipart(data, chunk=200)
+        backup_articles = dict(primary_articles)
+        del primary_articles[2]  # the primary server lost one part
+        primary = FakeNNTPServer(handler_for(primary_articles))
+        backup = FakeNNTPServer(handler_for(backup_articles))
+        primary.start()
+        backup.start()
+        try:
+            cfg = {"servers": [
+                {"name": "Primary", "host": "127.0.0.1", "port": primary.port,
+                 "ssl": False, "connections": 2, "priority": 0, "enabled": True},
+                {"name": "Backup", "host": "127.0.0.1", "port": backup.port,
+                 "ssl": False, "connections": 2, "priority": 1, "enabled": True},
+            ]}
+            job = jobs.DownloadJob(
+                cfg,
+                [{"name": "filled.bin", "parts": parts, "expected_parts": 3}],
+                self._tmp.name,
+            )
+            fills = []
+            job.fill_report.connect(lambda server, mid: fills.append((server, mid)))
+            result = self.run_job(job)
+        finally:
+            primary.stop()
+            backup.stop()
+        self.assertIn("ok", result, result)
+        self.assertEqual((Path(self._tmp.name) / "filled.bin").read_bytes(), data)
+        self.assertEqual(fills[0][0], "Backup")
+        stats = db.load_server_stats()
+        self.assertEqual(stats[db.server_key("127.0.0.1", backup.port)]["articles"], 1)
+        self.assertGreaterEqual(stats[db.server_key("127.0.0.1", primary.port)]["failures"], 1)
+
+
+class AvailabilityJobTests(QtTestCase):
+    def test_samples_parts(self):
+        with FakeNNTPServer(handler_for(sample_articles(3))) as server:
+            cfg = {
+                "host": "127.0.0.1", "port": server.port, "ssl": False,
+                "username": "", "password": "",
+            }
+            job = jobs.AvailabilityJob(
+                cfg, ["<msg1@example.com>", "<gone@example.com>", "<msg2@example.com>"]
+            )
+            result = {}
+            job.finished_ok.connect(
+                lambda available, checked, missing: result.setdefault(
+                    "ok", (available, checked, missing)
+                )
+            )
+            job.failed.connect(lambda message: result.setdefault("fail", message))
+            job.start()
+            self.assertTrue(process_until(self.app, job.isFinished))
+            self.app.processEvents()
+            job.wait()
+        self.assertEqual(result["ok"][0], 2)
+        self.assertEqual(result["ok"][1], 3)
+        self.assertEqual(result["ok"][2], ["<gone@example.com>"])
+
+
+class PortScanJobTests(QtTestCase):
+    def test_reports_open_ports(self):
+        with FakeNNTPServer(handler_for(sample_articles(1))) as server:
+            job = jobs.PortScanJob("127.0.0.1", ports=[server.port, 1], timeout=1)
+            results = []
+            job.result.connect(lambda port, ok, message: results.append((port, ok)))
+            job.start()
+            self.assertTrue(process_until(self.app, job.isFinished))
+            self.app.processEvents()
+            job.wait()
+        self.assertIn((server.port, True), results)
+        self.assertIn((1, False), results)
 
 
 if __name__ == "__main__":

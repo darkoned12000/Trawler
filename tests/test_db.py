@@ -203,5 +203,17 @@ class BandwidthUsageTests(DatabaseTestCase):
         self.assertEqual(db.load_bandwidth_usage("2027-01"), 999)
 
 
+class ServerStatsTests(DatabaseTestCase):
+    def test_accumulates(self):
+        key = "news.example.com:563"
+        db.add_server_stats(key, articles=2, nbytes=300, seconds=1.5)
+        db.add_server_stats(key, articles=1, failures=2, nbytes=100, seconds=0.5)
+        stats = db.load_server_stats(key)
+        self.assertEqual(stats[key]["articles"], 3)
+        self.assertEqual(stats[key]["failures"], 2)
+        self.assertEqual(stats[key]["bytes"], 400)
+        self.assertAlmostEqual(stats[key]["seconds"], 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

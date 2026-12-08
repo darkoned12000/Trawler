@@ -2,7 +2,7 @@
 import unittest
 
 from trawler import nntp
-from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles
+from tests.nntp_server import FakeNNTPServer, FakeProxy, handler_for, sample_articles
 
 
 class HeaderProtocolTests(unittest.TestCase):
@@ -107,6 +107,57 @@ class HeaderProtocolTests(unittest.TestCase):
             with self.subTest(command=bad):
                 with self.assertRaises(nntp.NNTPError):
                     client.command(bad)
+
+    def test_stat_reports_presence(self):
+        with FakeNNTPServer(handler_for(sample_articles(2))) as server:
+            client = self.connect(server)
+            try:
+                self.assertTrue(client.stat("<msg1@example.com>"))
+                self.assertFalse(client.stat("<gone@example.com>"))
+            finally:
+                client.quit()
+
+    def _through_proxy(self, kind):
+        with FakeNNTPServer(handler_for(sample_articles(2))) as server:
+            proxy = FakeProxy(kind, "127.0.0.1", server.port)
+            proxy.start()
+            try:
+                client = nntp.NNTPClient(
+                    "127.0.0.1", server.port, False,
+                    proxy={"type": kind, "host": "127.0.0.1", "port": proxy.port},
+                )
+                client.connect()
+                client.login("", "")
+                try:
+                    count, low, high = client.group("alt.test")
+                    mode, rows = client.fetch_overview(1, 2)
+                finally:
+                    client.quit()
+            finally:
+                proxy.stop()
+        self.assertEqual((count, low, high), (2, 1, 2))
+        self.assertEqual([row["article"] for row in rows], [1, 2])
+
+    def test_http_proxy(self):
+        self._through_proxy("http")
+
+    def test_socks5_proxy(self):
+        self._through_proxy("socks5")
+
+    def test_ipv6_server(self):
+        try:
+            server = FakeNNTPServer(handler_for(sample_articles(1)), host="::1")
+        except OSError:
+            self.skipTest("IPv6 loopback is not available")
+        with server:
+            client = nntp.NNTPClient("::1", server.port, False)
+            client.connect()
+            client.login("", "")
+            try:
+                count, low, high = client.group("alt.test")
+            finally:
+                client.quit()
+        self.assertEqual((count, low, high), (1, 1, 1))
 
 
 if __name__ == "__main__":

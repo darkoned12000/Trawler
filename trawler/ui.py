@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -29,6 +30,8 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTabWidget,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QToolButton,
     QTreeView,
     QVBoxLayout,
@@ -46,6 +49,7 @@ from .db import (
     load_group_state,
     load_groups,
     load_searches,
+    load_server_stats,
     load_subscriptions,
     mark_subscription_seen,
     purge_group_headers,
@@ -67,6 +71,7 @@ from .dialogs import GroupDirectoryDialog, HeaderFetchDialog, ServerSettingsDial
 from .indexers import CATEGORIES as INDEXER_CATEGORIES, NewznabClient
 from .jobs import (
     ArticleFetchJob,
+    AvailabilityJob,
     HeaderFetchJob,
     IndexerFetchJob,
     IndexerSearchJob,
@@ -101,12 +106,11 @@ FILE_TYPE_FILTERS = [
 POST_LOAD_LIMIT = 20000
 POST_LOAD_STEP = 50000
 
-# Keep message boxes and small dialogs readable instead of letting Qt shrink
-# them to their minimum content size.
+# Keep message boxes and small dialogs readable without stretching short
+# messages across the screen.
 BASE_STYLE = (
-    "QMessageBox { min-width: 560px; }"
-    "QMessageBox QLabel { min-width: 500px; }"
-    "QInputDialog { min-width: 520px; }"
+    "QMessageBox { min-width: 400px; }"
+    "QInputDialog { min-width: 420px; }"
 )
 
 class SpeedGraph(QWidget):
@@ -155,6 +159,7 @@ class MainWindow(QMainWindow):
         self.search_index_job = None
         self.indexer_job = None
         self.indexer_fetch_job = None
+        self.availability_job = None
         self.indexer_results = []
         self.indexer_results_query = ""
         self.article_cache = {}
@@ -392,7 +397,7 @@ class MainWindow(QMainWindow):
         self.post_tree.setAlternatingRowColors(True)
         self.post_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self._setup_columns(
-            self.post_tree, "posts", [380, 170, 140, 90, 90, 80, 150]
+            self.post_tree, "posts", [380, 170, 140, 90, 90, 80, 150, 70]
         )
         self.post_tree.hide()
         middle.addWidget(self.post_tree, 1)
@@ -565,7 +570,8 @@ class MainWindow(QMainWindow):
         self.all_groups_table.setColumnHidden(column, not visible)
 
     def _server_key(self):
-        return server_key(self.config.get("host", ""), int(self.config.get("port", 563)))
+        primary = config.primary_server(self.config)
+        return server_key(primary.get("host", ""), int(primary.get("port", 563)))
 
     def _filter_group_tables(self, *_):
         query = self.group_search.text()
@@ -1356,6 +1362,7 @@ class MainWindow(QMainWindow):
                 f"Newest post: {date_with_age(*node.newest_pair)}<br>"
                 f"Size: {human_size(node.size)}<br>"
                 f"Parts cached: {node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
+                f"{self._health_line(node)}"
                 f"PAR2: {par2_text}</p>"
                 f"<ul>{file_items}</ul>"
             )
@@ -1379,6 +1386,7 @@ class MainWindow(QMainWindow):
                 f"Newest post: {date_with_age(*node.newest_pair)}<br>"
                 f"Size: {human_size(node.size)}<br>"
                 f"Parts cached: {node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
+                f"{self._health_line(node)}"
                 f"Articles: {span}</p>"
             )
 
@@ -1407,6 +1415,9 @@ class MainWindow(QMainWindow):
         download.triggered.connect(lambda: self._start_download(node))
         export = menu.addAction("Export as NZB…")
         export.triggered.connect(lambda: self._export_nzb(node))
+        if any(part.get("message_id") for part in node.all_parts):
+            check = menu.addAction("Check availability (sample)")
+            check.triggered.connect(lambda: self._check_availability(node))
         menu.addSeparator()
         expand = menu.addAction("Expand all")
         expand.triggered.connect(self.post_tree.expandAll)
@@ -1720,6 +1731,46 @@ class MainWindow(QMainWindow):
     def _postprocess_done(self):
         self.postprocess_job = None
 
+    def _health_line(self, node):
+        return f"Health: {node.health}% (sampled)<br>" if node.health >= 0 else ""
+
+    def _sample_parts(self, message_ids, count):
+        if len(message_ids) <= count:
+            return message_ids
+        step = len(message_ids) / count
+        return [message_ids[int(index * step)] for index in range(count)]
+
+    def _check_availability(self, node):
+        if self.availability_job is not None and self.availability_job.isRunning():
+            self._log("An availability check is already running.")
+            return
+        message_ids = [
+            normalize_message_id(part["message_id"])
+            for part in node.all_parts if part.get("message_id")
+        ]
+        if not message_ids:
+            self._log("No message-IDs to check for this post.")
+            return
+        sample = self._sample_parts(message_ids, 10)
+        self._log(f"Checking availability of {len(sample)} sampled part(s)…")
+        self.availability_job = AvailabilityJob(dict(self.config), sample, self)
+        self.availability_job.progress.connect(
+            lambda done, total, message: self.status_label.setText(message)
+        )
+        self.availability_job.finished_ok.connect(
+            lambda available, checked, missing: self._availability_done(node, available, checked)
+        )
+        self.availability_job.failed.connect(self._log)
+        self.availability_job.cancelled.connect(self._log)
+        self.availability_job.start()
+
+    def _availability_done(self, node, available, checked):
+        percent = round(100 * available / checked) if checked else 0
+        self._log(f"Availability: {available}/{checked} sampled parts found ({percent}%).")
+        node.health_value = percent
+        self.post_model.refresh_node(node)
+        self._show_node_details(node)
+
     def _build_downloads_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -1787,6 +1838,20 @@ class MainWindow(QMainWindow):
 
         self.speed_graph = SpeedGraph()
         layout.addWidget(self.speed_graph)
+
+        servers_box = QGroupBox("Servers")
+        servers_layout = QVBoxLayout(servers_box)
+        self.server_table = QTableWidget(0, 6)
+        self.server_table.setHorizontalHeaderLabels(
+            ["Server", "Status", "Articles", "Failures", "Data", "Avg speed"]
+        )
+        self.server_table.verticalHeader().hide()
+        self.server_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.server_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.server_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        servers_layout.addWidget(self.server_table)
+        layout.addWidget(servers_box)
+        self.server_statuses = {}
         self.tabs.addTab(page, "Downloads")
 
         self.queue_pause_btn.clicked.connect(self.queue_manager.pause_all)
@@ -1804,9 +1869,38 @@ class MainWindow(QMainWindow):
         self.queue_manager.speeds_changed.connect(self._queue_speed_changed)
         self.queue_manager.batch_finished.connect(self._batch_finished)
         self.queue_manager.log.connect(self._log)
+        self.queue_manager.server_activity.connect(self._server_activity)
         self.limit_check.toggled.connect(self._limit_changed)
         self.limit_spin.valueChanged.connect(self._limit_changed)
         self._refresh_queue_view()
+        self._refresh_server_table()
+
+    def _server_activity(self, label, status):
+        self.server_statuses[label] = status
+        if status not in ("idle", "in use"):
+            self._log(f"Server {label}: {status}")
+        self._refresh_server_table()
+
+    def _refresh_server_table(self):
+        entries = config.server_entries(self.config)
+        stats = load_server_stats()
+        self.server_table.setRowCount(len(entries))
+        for row, entry in enumerate(entries):
+            label = config.server_label(entry)
+            key = server_key(entry.get("host", ""), int(entry.get("port", 563)))
+            data = stats.get(key, {})
+            seconds = data.get("seconds") or 0
+            speed = (data.get("bytes", 0) / seconds) if seconds else 0
+            values = [
+                label,
+                self.server_statuses.get(label, "idle"),
+                f"{data.get('articles', 0):,}",
+                f"{data.get('failures', 0):,}",
+                human_size(data.get("bytes", 0)),
+                f"{speed / 1024:,.1f} KB/s" if speed else "—",
+            ]
+            for column, value in enumerate(values):
+                self.server_table.setItem(row, column, QTableWidgetItem(value))
 
     def _selected_queue_item(self):
         indexes = self.queue_table.selectionModel().selectedRows()
@@ -1844,6 +1938,8 @@ class MainWindow(QMainWindow):
     def _refresh_queue_view(self):
         self.queue_model.set_items(self.queue_manager.items)
         self._refresh_queue_strip()
+        if hasattr(self, "server_table"):
+            self._refresh_server_table()
 
     def _refresh_queue_values(self):
         self.queue_model.refresh()
@@ -2045,7 +2141,8 @@ class MainWindow(QMainWindow):
             self._load_group_cache()
 
     def _load_group_cache(self):
-        host = self.config.get("host", "").strip()
+        primary = config.primary_server(self.config)
+        host = primary.get("host", "").strip()
         if not host:
             self.cached_groups = []
             self.subscribed_groups = []
@@ -2053,7 +2150,7 @@ class MainWindow(QMainWindow):
             self._refresh_group_models()
             self.status_label.setText("Set up your Usenet server in Settings to get started.")
             return
-        key = server_key(host, int(self.config.get("port", 563)))
+        key = server_key(host, int(primary.get("port", 563)))
         self.cached_groups, self.updated = load_groups(key)
         self.subscribed_groups = load_subscriptions(key)
         self._refresh_group_models()
@@ -2073,12 +2170,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Server not configured", "Open Settings → Server and enter your provider details first.")
             self.open_settings()
             return
-        rows, updated = load_groups(server_key(self.config["host"], int(self.config["port"])))
+        rows, updated = load_groups(self._server_key())
         if not rows:
             self._log("No cached group list; download it from Settings → Server.")
             QMessageBox.information(self, "No group list", "Open Settings → Server and choose Download group list first.")
             self.open_settings()
-            rows, updated = load_groups(server_key(self.config["host"], int(self.config["port"])))
+            rows, updated = load_groups(self._server_key())
         GroupDirectoryDialog(rows, updated, self).exec()
 
     def toggle_queue(self):
@@ -2098,6 +2195,11 @@ class MainWindow(QMainWindow):
         if self.search_index_job and self.search_index_job.isRunning():
             self.search_index_job.cancel()
             if not self.search_index_job.wait(10000):
+                event.ignore()
+                return
+        if self.availability_job and self.availability_job.isRunning():
+            self.availability_job.cancel()
+            if not self.availability_job.wait(10000):
                 event.ignore()
                 return
         for job in (self.indexer_job, self.indexer_fetch_job):

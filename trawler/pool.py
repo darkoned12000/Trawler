@@ -133,7 +133,7 @@ class ConnectionPool:
             attempts += 1
             client = NNTPClient(
                 self.cfg["host"], self.cfg["port"], self.cfg.get("ssl", True),
-                on_bytes=self._on_bytes,
+                on_bytes=self._on_bytes, proxy=self.cfg.get("proxy"),
             )
             try:
                 client.connect()

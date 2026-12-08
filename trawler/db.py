@@ -101,6 +101,11 @@ def db_connect():
         "CREATE TABLE IF NOT EXISTS bandwidth_usage "
         "(month TEXT PRIMARY KEY, bytes INTEGER DEFAULT 0)"
     )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS server_stats ("
+        "server TEXT PRIMARY KEY, articles INTEGER DEFAULT 0, failures INTEGER DEFAULT 0, "
+        "bytes INTEGER DEFAULT 0, seconds REAL DEFAULT 0)"
+    )
     return con
 
 def save_groups(key, rows):
@@ -731,3 +736,39 @@ def search_headers_regex(key, pattern, limit, group_name="", min_size=0,
     con.close()
     matched = [row for row in rows if regex.search(row[1] or "")]
     return matched[:limit], len(matched)
+
+
+# --------------------------------------------------------------------------
+# Per-server statistics
+# --------------------------------------------------------------------------
+def add_server_stats(server, articles=0, failures=0, nbytes=0, seconds=0.0):
+    con = db_connect()
+    with con:
+        con.execute(
+            "INSERT INTO server_stats(server, articles, failures, bytes, seconds) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(server) DO UPDATE SET articles = articles + excluded.articles, "
+            "failures = failures + excluded.failures, bytes = bytes + excluded.bytes, "
+            "seconds = seconds + excluded.seconds",
+            (server, articles, failures, nbytes, seconds),
+        )
+    con.close()
+
+
+def load_server_stats(server=None):
+    """{server: {articles, failures, bytes, seconds}} (all servers when None)."""
+    con = db_connect()
+    if server is None:
+        rows = con.execute(
+            "SELECT server, articles, failures, bytes, seconds FROM server_stats"
+        ).fetchall()
+    else:
+        rows = con.execute(
+            "SELECT server, articles, failures, bytes, seconds FROM server_stats WHERE server = ?",
+            (server,),
+        ).fetchall()
+    con.close()
+    return {
+        row[0]: {"articles": row[1], "failures": row[2], "bytes": row[3], "seconds": row[4]}
+        for row in rows
+    }

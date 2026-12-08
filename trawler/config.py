@@ -90,3 +90,54 @@ def migrate_legacy_paths():
             # Never risk a partial copy: leave the old data where it is.
             pass
     return moved
+
+
+# --------------------------------------------------------------------------
+# Server list helpers
+#
+# `servers` is the source of truth once the Preferences dialog has been saved.
+# The older top-level host/port/... fields still mirror the primary server so
+# older code and configs keep working.
+# --------------------------------------------------------------------------
+DEFAULT_CONNECTIONS = 4
+
+
+def legacy_server(config):
+    return {
+        "name": config.get("host") or "Primary",
+        "host": config.get("host", ""),
+        "port": int(config.get("port", 563)),
+        "ssl": bool(config.get("ssl", True)),
+        "username": config.get("username", ""),
+        "password": config.get("password", ""),
+        "connections": int(config.get("connections", DEFAULT_CONNECTIONS)),
+        "priority": 0,
+        "enabled": True,
+        "proxy": dict(config.get("proxy") or {}),
+    }
+
+
+def server_entries(config):
+    """All configured servers (the legacy single server if none are stored)."""
+    entries = config.get("servers") or []
+    return [dict(entry) for entry in entries] if entries else [legacy_server(config)]
+
+
+def enabled_servers(config):
+    """Enabled servers with a host, primary first (priority 0 is primary)."""
+    entries = [
+        entry for entry in server_entries(config)
+        if entry.get("enabled", True) and entry.get("host")
+    ]
+    return sorted(entries, key=lambda entry: int(entry.get("priority", 0)))
+
+
+def primary_server(config):
+    """The server used for browsing groups and fetching headers."""
+    entries = enabled_servers(config)
+    return entries[0] if entries else legacy_server(config)
+
+
+def server_label(server):
+    server = server or {}
+    return server.get("name") or f"{server.get('host', '')}:{server.get('port', 563)}"

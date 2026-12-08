@@ -272,6 +272,23 @@ class MainWindowTests(QtTestCase):
         )
         dialog.close()
 
+    def test_sample_parts(self):
+        ids = [f"<{number}>" for number in range(100)]
+        sample = self.win._sample_parts(ids, 10)
+        self.assertEqual(len(sample), 10)
+        self.assertEqual(sample[0], "<0>")
+        self.assertEqual(sample[-1], "<90>")
+        self.assertEqual(self.win._sample_parts(["<a>"], 10), ["<a>"])
+
+
+    def test_server_table_shows_stats(self):
+        db.add_server_stats(self.key, articles=3, failures=1, nbytes=2048, seconds=2)
+        self.win._refresh_server_table()
+        self.assertEqual(self.win.server_table.rowCount(), 1)
+        self.assertEqual(self.win.server_table.item(0, 2).text(), "3")
+        self.assertEqual(self.win.server_table.item(0, 3).text(), "1")
+        self.assertEqual(self.win.server_table.item(0, 4).text(), "2.0 KB")
+
     def test_column_widths_are_interactive_and_remembered(self):
         header = self.win.post_tree.header()
         for column in range(self.win.post_model.columnCount()):
@@ -496,6 +513,26 @@ class ServerSettingsDialogTests(QtTestCase):
         entries = dialog.get_config()["indexers"]
         self.assertEqual(len(entries), 2)
         self.assertEqual(entries[1]["name"], "B")
+
+    def test_server_list_editing(self):
+        dialog = dialogs.ServerSettingsDialog({"host": "one.example", "port": 563}, "system")
+        self.assertEqual(len(dialog.get_config()["servers"]), 1)
+        dialog._add_server()
+        dialog.server_list.setCurrentRow(1)
+        dialog.host.setText("two.example")
+        dialog.port.setValue(119)
+        dialog._apply_server()
+        servers = dialog.get_config()["servers"]
+        self.assertEqual(len(servers), 2)
+        self.assertEqual(servers[1]["host"], "two.example")
+        self.assertEqual(servers[1]["port"], 119)
+        dialog.server_list.setCurrentRow(0)
+        self.assertEqual(dialog.get_config()["host"], "one.example")
+        dialog.priority.setValue(5)
+        dialog._apply_server()
+        self.assertEqual(dialog.get_config()["host"], "two.example")
+        dialog._remove_server()
+        self.assertEqual(len(dialog.get_config()["servers"]), 1)
 
 
 class HeaderFetchDialogTests(QtTestCase):

@@ -49,13 +49,84 @@ def parse_overview_line(line):
         return None
     return header_record(article, fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7])
 
+def _recv_exact(sock, count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise NNTPError("The proxy closed the connection unexpectedly.")
+        data += chunk
+    return data
+
+
+def _proxy_tunnel(sock, proxy, host, port):
+    """Open a CONNECT tunnel through an HTTP or SOCKS5 proxy."""
+    kind = (proxy.get("type") or "").lower()
+    username = proxy.get("username") or ""
+    password = proxy.get("password") or ""
+    if kind == "http":
+        lines = [f"CONNECT {host}:{port} HTTP/1.1", f"Host: {host}:{port}"]
+        if username:
+            token = base64.b64encode(f"{username}:{password}".encode()).decode()
+            lines.append(f"Proxy-Authorization: Basic {token}")
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        response = b""
+        while b"\r\n\r\n" not in response:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            response += chunk
+        status = response.split(b"\r\n", 1)[0].decode("utf-8", "replace")
+        if " 200" not in status:
+            raise NNTPError(f"The HTTP proxy refused the connection ({status}).")
+        return
+    if kind != "socks5":
+        raise NNTPError("Unknown proxy type.")
+
+    if username:
+        sock.sendall(b"\x05\x02\x00\x02")
+    else:
+        sock.sendall(b"\x05\x01\x00")
+    _version, method = _recv_exact(sock, 2)
+    if method == 0x02:
+        user = username.encode()
+        secret = password.encode()
+        sock.sendall(b"\x01" + bytes([len(user)]) + user + bytes([len(secret)]) + secret)
+        _version, status = _recv_exact(sock, 2)
+        if status != 0:
+            raise NNTPError("The SOCKS5 proxy rejected the username or password.")
+    elif method != 0x00:
+        raise NNTPError("The SOCKS5 proxy does not accept the offered authentication.")
+
+    try:
+        address = b"\x01" + socket.inet_pton(socket.AF_INET, host)
+    except OSError:
+        try:
+            address = b"\x04" + socket.inet_pton(socket.AF_INET6, host)
+        except OSError:
+            encoded = host.encode()
+            address = b"\x03" + bytes([len(encoded)]) + encoded
+    sock.sendall(b"\x05\x01\x00" + address + int(port).to_bytes(2, "big"))
+    _version, status, _reserved, address_type = _recv_exact(sock, 4)
+    if status != 0:
+        raise NNTPError(f"The SOCKS5 proxy could not reach {host}:{port} (code {status}).")
+    if address_type == 1:
+        _recv_exact(sock, 4 + 2)
+    elif address_type == 4:
+        _recv_exact(sock, 16 + 2)
+    elif address_type == 3:
+        length = _recv_exact(sock, 1)[0]
+        _recv_exact(sock, length + 2)
+
+
 class NNTPClient:
-    def __init__(self, host, port, use_ssl, timeout=30, on_bytes=None):
+    def __init__(self, host, port, use_ssl, timeout=30, on_bytes=None, proxy=None):
         self.host = host
         self.port = port
         self.use_ssl = use_ssl
         self.timeout = timeout
         self.on_bytes = on_bytes
+        self.proxy = proxy or {}
         self.sock = None
         self.rfile = None
         self.greeting = ""
@@ -63,25 +134,44 @@ class NNTPClient:
     # -- connection --------------------------------------------------------
     def connect(self):
         host, port = self.host, self.port
+        proxy = self.proxy or {}
+        proxy_kind = (proxy.get("type") or "").lower()
+        if proxy_kind:
+            connect_host = proxy.get("host") or host
+            connect_port = int(proxy.get("port") or 0)
+            target = f"the proxy {connect_host}:{connect_port}"
+        else:
+            connect_host, connect_port = host, port
+            target = f"{host}:{port}"
         try:
-            raw = socket.create_connection((host, port), timeout=self.timeout)
+            raw = socket.create_connection((connect_host, connect_port), timeout=self.timeout)
         except socket.gaierror:
             raise NNTPError(
-                f"Could not find a server called '{host}'. "
+                f"Could not find a server called '{connect_host}'. "
                 "Check the spelling of the server address and your internet connection."
             ) from None
         except ConnectionRefusedError:
             raise NNTPError(
-                f"{host}:{port} refused the connection. Check the port number "
+                f"{target} refused the connection. Check the port number "
                 "(usually 563 or 443 for SSL, 119 for unencrypted)."
             ) from None
         except TimeoutError:
             raise NNTPError(
-                f"Timed out connecting to {host}:{port}. A firewall may be blocking "
+                f"Timed out connecting to {target}. A firewall may be blocking "
                 "that port. Try another port from your provider (e.g. 443 or 5563 for SSL)."
             ) from None
         except OSError as e:
-            raise NNTPError(f"Could not connect to {host}:{port}: {e.strerror or e}") from None
+            raise NNTPError(f"Could not connect to {target}: {e.strerror or e}") from None
+
+        if proxy_kind:
+            try:
+                _proxy_tunnel(raw, proxy, host, port)
+            except NNTPError:
+                raw.close()
+                raise
+            except OSError as exc:
+                raw.close()
+                raise NNTPError(f"The proxy connection failed: {exc}") from None
 
         if self.use_ssl:
             ctx = ssl.create_default_context()
@@ -294,6 +384,15 @@ class NNTPClient:
         return rows
 
     # -- full articles -----------------------------------------------------
+    def stat(self, message_id):
+        """True when the server still has the article, False when it is gone."""
+        code, text = self.command(f"STAT {message_id}")
+        if code == 223:
+            return True
+        if code == 430:
+            return False
+        raise NNTPError(f"The server refused the article check: {text}")
+
     def article_raw(self, message_id):
         """Fetch one article as (headers, raw body bytes).
 

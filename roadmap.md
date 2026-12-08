@@ -213,21 +213,19 @@ Known small items from Phase 0:
 
 ---
 
-## Phase 5 — Multiple servers and reliability ⬜
+## Phase 5 — Multiple servers and reliability ✅
 
-- ⬜ Multiple servers with priority levels (primary + backup/fill servers)
-- ⬜ Automatic fallback: retry missing articles on lower-priority servers (including block/unlimited servers)
-- ⬜ Per-server connection limit, SSL setting, enable/disable, and name
-- ⬜ Per-server statistics: articles downloaded, failures, data used, average speed
-- 💡 Fill report: show which backup server supplied each missing article
+- ✅ Multiple servers with priority levels (primary + backup/fill servers)
+- ✅ Automatic fallback: retry missing articles on lower-priority servers (including block/unlimited servers)
+- ✅ Per-server connection limit, SSL setting, enable/disable, and name
+- ✅ Per-server statistics: articles downloaded, failures, data used, average speed
+- ✅ Fill report: show which backup server supplied each missing article
 - 💡 Provider benchmark: one-click speed, retention depth and completeness test per provider
-- ⬜ Retention test: check whether a post is still available before queuing it (`STAT` sampling)
-- ⬜ "Health" indicator in the header list based on article availability
-- ⬜ Server connection status panel with a live log
-- ⬜ IPv6 and proxy support (SOCKS5/HTTP) for restricted networks
-- ⬜ Alternative port suggestions when the default is blocked (443, 5563, 119)
-
----
+- ✅ Retention test: check whether a post is still available before queuing it (`STAT` sampling)
+- ✅ "Health" indicator in the header list based on article availability
+- ✅ Server connection status panel with a live log
+- ✅ IPv6 and proxy support (SOCKS5/HTTP) for restricted networks
+- ✅ Alternative port suggestions when the default is blocked (443, 5563, 119) – error hints plus a "Scan common ports" button
 
 ## Phase 6 — Automation ⬜
 
