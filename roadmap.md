@@ -121,7 +121,7 @@ Known small items from Phase 0:
 
 ---
 
-## Phase 2 — Download engine 🚧
+## Phase 2 — Download engine ✅
 
 **Milestone:** select a post, click Download, get the file on disk.
 
@@ -134,28 +134,28 @@ Known small items from Phase 0:
 - ✅ Handle missing articles (`430 No such article`) without aborting the whole download
 
 ### 2.2 Connection management
-- ⬜ Connection pool with configurable limit per server (default conservative, e.g. 4)
-- ⬜ Async I/O (`asyncio`) or per-connection threads; reuse authenticated connections
-- ⬜ Automatic reconnect with exponential backoff
-- ⬜ Detect and respect provider limits ("too many connections" errors)
-- ⬜ Keepalive / idle timeout handling
+- ✅ Connection pool with configurable limit per server (default conservative, e.g. 4)
+- ✅ Async I/O (`asyncio`) or per-connection threads; reuse authenticated connections (per-connection threads with a shared pool)
+- ✅ Automatic reconnect with exponential backoff
+- ✅ Detect and respect provider limits ("too many connections" errors)
+- ✅ Keepalive / idle timeout handling
 
 ### 2.3 Download queue
-- ⬜ Queue list: name, size, progress, speed, ETA, status, server
-- ⬜ Pause / resume (per item and global)
-- ⬜ Priority (high / normal / low / force) and drag-to-reorder
-- ⬜ Remove, retry, and "re-download missing parts only"
-- ⬜ Persist queue in SQLite; resume after restart or crash
-- ⬜ Temp/incomplete folder separate from the final destination
-- 🚧 Configurable default download folder; per-group override (folder setting done, override pending)
-- ⬜ Disk space check before and during downloading; auto-pause if disk is nearly full
-- ⬜ Global and per-item speed display; overall speed graph
+- ✅ Queue list: name, size, progress, speed, ETA, status, server
+- ✅ Pause / resume (per item and global)
+- ✅ Priority (high / normal / low / force) and drag-to-reorder
+- ✅ Remove, retry (only missing parts are fetched again), and "re-download missing parts only"
+- ✅ Persist queue in SQLite; resume after restart or crash
+- ✅ Temp/incomplete folder separate from the final destination
+- ✅ Configurable default download folder; per-group override
+- ✅ Disk space check before and during downloading; auto-pause if disk is nearly full
+- ✅ Global and per-item speed display; overall speed graph
 - 💡 Dry run: estimate total size, download time and quota use before starting
 
 ### 2.4 Bandwidth control
-- ⬜ Global speed limit (KB/s or MB/s) with quick toggle
-- ⬜ Scheduled limits (e.g. full speed at night, throttled during the day)
-- ⬜ Monthly data quota tracking with warnings
+- ✅ Global speed limit (KB/s or MB/s) with quick toggle
+- ✅ Scheduled limits (e.g. full speed at night, throttled during the day)
+- ✅ Monthly data quota tracking with warnings
 
 ---
 
@@ -325,7 +325,10 @@ trawler/
   db.py          # all SQLite access: schema, groups, subscriptions, headers
   parsing.py     # subject / collection / file-type parsing and search helpers
   codec.py       # yEnc, uuencode and MIME base64 decoders
-  models.py      # GroupModel, SubscriptionModel, PostNode, PostTreeModel
+  pool.py        # thread-safe NNTP connection pool (limit, reuse, reconnect)
+  queue.py       # persistent download queue manager (scheduling, pause/resume)
+  bandwidth.py   # global rate limiter, day/night schedule and usage meter
+  models.py      # GroupModel, SubscriptionModel, PostNode, PostTreeModel, QueueModel
   jobs.py        # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
   dialogs.py     # ServerSettingsDialog, GroupDirectoryDialog, HeaderFetchDialog
   ui.py          # MainWindow (split further as the UI grows)
@@ -409,7 +412,7 @@ A Usenet client is a legitimate, general-purpose tool, like a web browser or an 
 | 0 | Phase 0 (done) | Connect, list and search groups |
 | 1 | UI foundation (initial slice of Phase 7) | Main window, Browse/Downloads/History tabs, theme support and three-panel Browse shell; preserve existing Phase 0 behavior |
 | 2 | Phase 1.1–1.4 | Subscribe, browse headers, grouped multipart posts, post details and text threads |
-| 3 | Phase 2.1–2.3 | Download selected files or collections with yEnc and a persistent queue |
+| 3 | Phase 2.1–2.4 | Download with yEnc, connection pool, persistent queue and bandwidth control |
 | 4 | Phase 3.1–3.3 | NZB import, PAR2 repair, auto-extract |
 | 5 | Phase 5 (partial) | Backup servers and reliability |
 | 6 | Phase 4 | Search and indexers |
@@ -437,7 +440,7 @@ custom design, dark and light themes, Browse/Downloads/History tabs, and a
 right-side post-details panel.
 
 - ✅ App name and icon: **Trawler**, logo at `assets/Trawler_Logo.jpeg` (candidates considered: Newsstand, Usenaut, Postmark, Threadline, Paperboy, Spool, Nibble, Trawler)
-- Async (`asyncio` + `qasync`) vs. threaded connection workers
+- Async (`asyncio` + `qasync`) vs. threaded connection workers (2.2 currently implements the threaded pool)
 - Native extension for yEnc (C/Rust) vs. pure Python with optimizations
 - Whether to rewrite in another language/toolkit later (Rust + Qt/Tauri) if performance demands it
 - Default connection count and speed limits

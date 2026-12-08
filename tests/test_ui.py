@@ -4,11 +4,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from trawler import config, db, dialogs, nntp, ui
+from trawler import bandwidth, config, db, dialogs, nntp, ui
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox
 from tests.base import QtTestCase, process_until
-from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles
+from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles, yenc_multipart
 
 
 class MainWindowTests(QtTestCase):
@@ -113,6 +113,45 @@ class MainWindowTests(QtTestCase):
             self.assertEqual(self.win.post_model.rowCount(), 5)
             self.assertTrue(self.win.load_more_btn.isHidden())
 
+    def test_download_enqueues_and_completes(self):
+        data = bytes(range(256)) * 3
+        articles, parts = yenc_multipart(data)
+        server = FakeNNTPServer(handler_for(articles))
+        server.start()
+        try:
+            self.win.config.update({
+                "host": "127.0.0.1", "port": server.port, "ssl": False,
+                "connections": 2,
+                "download_dir": str(Path(self._tmp.name) / "dl"),
+            })
+            self.win.queue_manager.set_config(self.win.config)
+            key = db.server_key("127.0.0.1", server.port)
+            db.save_groups(key, [("alt.ui", len(parts), "", "y", len(parts), 1)])
+            db.save_header_chunk(key, "alt.ui", [
+                nntp.header_record(
+                    part["article"],
+                    f'"movie.bin" yEnc ({part["number"]}/{len(parts)})',
+                    "a@b", "Mon, 07 Dec 2026 10:00:00 +0000",
+                    part["message_id"], "", part["bytes"], 1,
+                )
+                for part in parts
+            ], len(parts))
+            self.win._load_group_cache()
+            self.win._show_group("alt.ui")
+            node = self.win.post_model.roots()[0]
+            self.win._start_download(node)
+            self.assertEqual(self.win.queue_model.rowCount(), 1)
+            self.assertTrue(
+                process_until(
+                    self.app,
+                    lambda: self.win.queue_manager.items[0]["status"] == "completed",
+                ),
+                self.win.queue_manager.items,
+            )
+            self.assertEqual((Path(self._tmp.name) / "dl" / "movie.bin").read_bytes(), data)
+        finally:
+            server.stop()
+
     def test_group_search_is_remembered_per_tab(self):
         db.save_groups(self.key, [
             ("alt.ui", 4, "", "y", 10, 1),
@@ -144,6 +183,25 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win._download_dir(), Path.home() / "Downloads" / "Trawler")
         self.win.config["download_dir"] = str(Path(self._tmp.name) / "incoming")
         self.assertEqual(self.win._download_dir(), Path(self._tmp.name) / "incoming")
+
+    def test_speed_limit_controls_apply_immediately(self):
+        self.assertFalse(self.win.limit_spin.isEnabled())
+        self.win.limit_check.setChecked(True)
+        self.assertTrue(self.win.limit_spin.isEnabled())
+        self.win.limit_spin.setValue(100)
+        self.assertEqual(bandwidth.limiter.rate, 100 * 1024)
+        self.assertIn("100 KB/s", self.win.bandwidth_label.text())
+        self.win.limit_check.setChecked(False)
+        self.assertFalse(self.win.limit_spin.isEnabled())
+        self.assertEqual(bandwidth.limiter.rate, 0)
+
+    def test_quota_label_and_warning(self):
+        self.win.config["monthly_quota_gb"] = 1
+        db.add_bandwidth_usage(self.win._current_month(), 900 * 1024 ** 2)
+        self.win._apply_bandwidth_policy()
+        self.assertIn("900.0 MB of 1 GB", self.win.quota_label.text())
+        self.assertIn("(88%)", self.win.quota_label.text())
+        self.assertIn("quota warning", self.win.log_box.toPlainText())
 
     def test_activity_log_records_actions(self):
         self.win._subscribe_name("alt.ui")
@@ -262,6 +320,23 @@ class ServerSettingsDialogTests(QtTestCase):
         self.assertEqual(dialog.get_config()["download_dir"], "/tmp/incoming")
         dialog.download_dir.setText("/tmp/other")
         self.assertEqual(dialog.get_config()["download_dir"], "/tmp/other")
+
+    def test_connection_limit_setting(self):
+        dialog = dialogs.ServerSettingsDialog({"connections": 7}, "system")
+        self.assertEqual(dialog.connections.value(), 7)
+        self.assertEqual(dialog.get_config()["connections"], 7)
+
+    def test_bandwidth_settings(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "speed_limit_enabled": True, "speed_limit_kb": 800,
+            "schedule_enabled": True, "day_limit_kb": 1500, "night_limit_kb": 4000,
+            "night_start": "23:30", "night_end": "06:15", "monthly_quota_gb": 50,
+        }, "system")
+        self.assertEqual(dialog.speed_limit_kb.value(), 800)
+        saved = dialog.get_config()
+        self.assertEqual(saved["day_limit_kb"], 1500)
+        self.assertEqual(saved["night_start"], "23:30")
+        self.assertEqual(saved["monthly_quota_gb"], 50)
 
 
 class HeaderFetchDialogTests(QtTestCase):

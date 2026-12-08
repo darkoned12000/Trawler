@@ -3,13 +3,15 @@ import html
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QFont, QGuiApplication
+from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtGui import QAction, QFont, QGuiApplication, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -33,9 +35,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import config
+from . import bandwidth, config
 from .db import (
+    add_bandwidth_usage,
     count_group_headers,
+    load_bandwidth_usage,
     load_group_headers,
     load_group_info,
     load_group_state,
@@ -50,10 +54,11 @@ from .db import (
     set_subscription_folder,
 )
 from .dialogs import GroupDirectoryDialog, HeaderFetchDialog, ServerSettingsDialog
-from .jobs import ArticleFetchJob, DownloadJob, HeaderFetchJob
+from .jobs import ArticleFetchJob, HeaderFetchJob
 from .models import (
     GroupModel,
     PostTreeModel,
+    QueueModel,
     SubscriptionModel,
     build_post_nodes,
     build_thread_nodes,
@@ -61,7 +66,8 @@ from .models import (
     filter_thread_nodes,
 )
 from .parsing import parse_subject
-from .utils import date_with_age, human_size, normalize_message_id
+from .queue import PRIORITY_LEVELS, QueueManager
+from .utils import date_with_age, format_duration, human_size, normalize_message_id
 
 FILE_TYPE_FILTERS = [
     ("", "Any type"),
@@ -76,6 +82,39 @@ FILE_TYPE_FILTERS = [
 POST_LOAD_LIMIT = 20000
 POST_LOAD_STEP = 50000
 
+class SpeedGraph(QWidget):
+    """Small filled line graph of recent download speed samples."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._values = []
+        self.setMinimumHeight(70)
+
+    def set_values(self, values):
+        self._values = list(values)[-120:]
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), self.palette().base())
+        values = self._values
+        if len(values) < 2:
+            return
+        peak = max(values) or 1.0
+        width, height = self.width(), self.height()
+        step = width / (len(values) - 1)
+        points = [
+            QPointF(index * step, height - (value / peak) * (height - 6))
+            for index, value in enumerate(values)
+        ]
+        area = QPolygonF([QPointF(0, height)] + points + [QPointF(width, height)])
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self.palette().highlight())
+        painter.drawPolygon(area)
+        painter.setPen(QPen(self.palette().highlight().color().darker(130), 1))
+        painter.drawPolyline(QPolygonF(points))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -84,7 +123,6 @@ class MainWindow(QMainWindow):
         self.job = None
         self.header_job = None
         self.article_job = None
-        self.download_job = None
         self.article_cache = {}
         self.pending_article = None
         self.preview_message_id = None
@@ -95,6 +133,11 @@ class MainWindow(QMainWindow):
         self.updated = None
         self.config = self._load_config()
         self.theme_name = self.config.get("theme", "system")
+        self.queue_manager = QueueManager(self.config, self)
+        self._quota_warned = set()
+        self._bandwidth_timer = QTimer(self)
+        self._bandwidth_timer.setInterval(30_000)
+        self._bandwidth_timer.timeout.connect(self._bandwidth_tick)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -106,6 +149,9 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._apply_theme(self.theme_name)
         self._load_group_cache()
+        self.queue_manager.start()
+        self._bandwidth_tick()
+        self._bandwidth_timer.start()
 
     def _build_browse_tab(self):
         page = QWidget()
@@ -357,6 +403,10 @@ class MainWindow(QMainWindow):
         self.queue_summary = QLabel("Your active downloads will appear here.")
         self.queue_summary.setObjectName("mutedHint")
         queue_layout.addWidget(self.queue_summary)
+        self.queue_progress = QProgressBar()
+        self.queue_progress.setTextVisible(False)
+        self.queue_progress.hide()
+        queue_layout.addWidget(self.queue_progress)
         self.queue_panel.hide()
         outer.addWidget(self.queue_panel)
 
@@ -598,6 +648,25 @@ class MainWindow(QMainWindow):
         if ok and folder.strip():
             self._set_folder(name, folder.strip())
 
+    def _choose_group_download_dir(self, name):
+        folder = QFileDialog.getExistingDirectory(
+            self, f"Download folder for {name}", str(self._download_dir(name))
+        )
+        if folder:
+            self._set_group_download_dir(name, folder)
+
+    def _set_group_download_dir(self, name, folder):
+        overrides = self.config.setdefault("group_download_dirs", {})
+        if folder:
+            overrides[name] = folder
+        else:
+            overrides.pop(name, None)
+        self._save_config()
+        self._log(
+            f"Download folder for {name}: {folder}." if folder
+            else f"Download folder for {name} reset to the default."
+        )
+
     def _toggle_favorite(self, entry):
         favorite = not entry["favorite"]
         set_subscription_favorite(self._server_key(), entry["name"], favorite)
@@ -660,6 +729,12 @@ class MainWindow(QMainWindow):
             if entry["folder"]:
                 remove_folder = folder_menu.addAction("Remove from folder")
                 remove_folder.triggered.connect(lambda: self._set_folder(entry["name"], ""))
+            menu.addSeparator()
+            set_download_dir = menu.addAction("Set download folder…")
+            set_download_dir.triggered.connect(lambda: self._choose_group_download_dir(entry["name"]))
+            if entry["name"] in self.config.get("group_download_dirs", {}):
+                clear_download_dir = menu.addAction("Use default download folder")
+                clear_download_dir.triggered.connect(lambda: self._set_group_download_dir(entry["name"], ""))
             menu.addSeparator()
             mark_read = menu.addAction("Mark all as read")
             mark_read.triggered.connect(lambda: self._mark_seen(entry["name"]))
@@ -1075,24 +1150,27 @@ class MainWindow(QMainWindow):
         self._update_busy_ui()
 
     def _update_busy_ui(self):
-        busy = any(
-            job and job.isRunning() for job in (self.header_job, self.download_job)
-        )
-        if not busy:
+        if not (self.header_job and self.header_job.isRunning()):
             self.progress.hide()
             self.cancel_btn.hide()
 
     def _cancel_active_job(self):
-        for job, label in ((self.header_job, "header download"), (self.download_job, "download")):
-            if job and job.isRunning():
-                job.cancel()
-                self.cancel_btn.setEnabled(False)
-                self.status_label.setText(f"Cancelling {label}…")
-                self._log(f"Cancelling {label}…")
-                return
+        if self.header_job and self.header_job.isRunning():
+            self.header_job.cancel()
+            self.cancel_btn.setEnabled(False)
+            self.status_label.setText("Cancelling header download…")
+            self._log("Cancelling header download…")
+            return
+        active = self.queue_manager.active_item()
+        if active is not None:
+            self.queue_manager.pause_item(active["id"])
+            self.status_label.setText(f"Paused {active['name']}")
 
     # -- downloading -------------------------------------------------------
-    def _download_dir(self):
+    def _download_dir(self, group=None):
+        overrides = self.config.get("group_download_dirs", {})
+        if group and overrides.get(group):
+            return Path(overrides[group])
         configured = self.config.get("download_dir")
         return Path(configured) if configured else Path.home() / "Downloads" / "Trawler"
 
@@ -1110,6 +1188,7 @@ class MainWindow(QMainWindow):
                     "article": part["article"],
                     "subject": part["subject"],
                     "number": parse_subject(part["subject"])["part"],
+                    "bytes": part["bytes"],
                 })
             if parts:
                 files.append({
@@ -1124,12 +1203,6 @@ class MainWindow(QMainWindow):
             self._start_download(self.detail_node)
 
     def _start_download(self, node):
-        if self.download_job and self.download_job.isRunning():
-            QMessageBox.information(
-                self, "Download running",
-                "Wait for the current download to finish, or cancel it first.",
-            )
-            return
         files = self._download_files_for(node)
         if not files:
             QMessageBox.information(
@@ -1137,60 +1210,237 @@ class MainWindow(QMainWindow):
                 "The selected post has no message-IDs to fetch.",
             )
             return
-        directory = self._download_dir()
-        self.download_job = DownloadJob(dict(self.config), files, directory, self)
-        self.download_job.progress.connect(self._download_progress)
-        self.download_job.succeeded.connect(self._download_succeeded)
-        self.download_job.failed.connect(self._download_failed)
-        self.download_job.cancelled.connect(self._download_cancelled)
-        self.download_job.finished.connect(self._download_job_finished)
-        self.progress.setRange(0, 0)
-        self.progress.show()
-        self.cancel_btn.setEnabled(True)
-        self.cancel_btn.show()
-        self._log(f"Downloading {len(files)} file(s) to {directory}…")
-        self.status_label.setText(f"Downloading to {directory}…")
-        self.download_job.start()
+        directory = self._download_dir(self.current_group)
+        added = self.queue_manager.enqueue(files, self.current_group, directory)
+        if added:
+            self.queue_panel.show()
+            self.toggle_queue_btn.setText("Hide queue")
+            self._set_status(f"Queued {added} file(s) to {directory}", timeout=8000)
 
-    def _download_progress(self, done, total, message):
-        if total:
-            self.progress.setRange(0, total)
-            self.progress.setValue(done)
-        else:
-            self.progress.setRange(0, 0)
+    def _set_status(self, message, timeout=0):
         self.status_label.setText(message)
-        self._log(message)
+        if timeout:
+            QTimer.singleShot(timeout, lambda: self._clear_status(message))
 
-    def _download_succeeded(self, message):
-        self.status_label.setText("Download finished")
-        self._log("Download finished.")
-        for line in message.splitlines():
-            self._log(line)
+    def _clear_status(self, message):
+        if self.status_label.text() == message:
+            self.status_label.setText("Ready")
 
-    def _download_failed(self, message):
-        self.status_label.setText(message)
-        self._log(f"Download error: {message}")
-        QMessageBox.critical(self, "Download failed", message)
-
-    def _download_cancelled(self, message):
-        self.status_label.setText(message)
-        self._log(message)
-
-    def _download_job_finished(self):
-        self.download_job = None
-        self._update_busy_ui()
-
+    # -- queue view --------------------------------------------------------
     def _build_downloads_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
+        heading_row = QHBoxLayout()
         heading = QLabel("Downloads")
         heading.setStyleSheet("font-size: 18px; font-weight: 600;")
-        layout.addWidget(heading)
-        self.downloads_empty = QLabel("Nothing is downloading yet.\n\nWhen you queue files from Browse, active jobs and their progress will be shown here.")
-        self.downloads_empty.setAlignment(Qt.AlignCenter)
-        self.downloads_empty.setObjectName("emptyState")
-        layout.addWidget(self.downloads_empty, 1)
+        self.global_speed_label = QLabel("Idle")
+        heading_row.addWidget(heading)
+        heading_row.addStretch(1)
+        heading_row.addWidget(self.global_speed_label)
+        layout.addLayout(heading_row)
+
+        actions = QHBoxLayout()
+        self.queue_pause_btn = QPushButton("Pause all")
+        self.queue_resume_btn = QPushButton("Resume all")
+        self.queue_retry_btn = QPushButton("Retry")
+        self.queue_remove_btn = QPushButton("Remove")
+        self.queue_priority = QComboBox()
+        for label, value in PRIORITY_LEVELS:
+            self.queue_priority.addItem(label.capitalize(), value)
+        self.queue_up_btn = QToolButton()
+        self.queue_up_btn.setText("Up")
+        self.queue_down_btn = QToolButton()
+        self.queue_down_btn.setText("Down")
+        self.queue_clear_btn = QPushButton("Clear finished")
+        for widget in (
+            self.queue_pause_btn, self.queue_resume_btn, self.queue_retry_btn,
+            self.queue_remove_btn, self.queue_priority, self.queue_up_btn,
+            self.queue_down_btn, self.queue_clear_btn,
+        ):
+            actions.addWidget(widget)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+
+        limit_row = QHBoxLayout()
+        self.limit_check = QCheckBox("Speed limit")
+        self.limit_check.setChecked(bool(self.config.get("speed_limit_enabled", False)))
+        self.limit_spin = QSpinBox()
+        self.limit_spin.setRange(0, 10_000_000)
+        self.limit_spin.setValue(int(self.config.get("speed_limit_kb", 0)))
+        self.limit_spin.setSuffix(" KB/s")
+        self.limit_spin.setSpecialValueText("Unlimited")
+        self.bandwidth_label = QLabel("No speed limit")
+        self.quota_label = QLabel("")
+        limit_row.addWidget(self.limit_check)
+        limit_row.addWidget(self.limit_spin)
+        limit_row.addWidget(self.bandwidth_label)
+        limit_row.addStretch(1)
+        limit_row.addWidget(self.quota_label)
+        layout.addLayout(limit_row)
+
+        self.queue_model = QueueModel()
+        self.queue_table = QTableView()
+        self.queue_table.setModel(self.queue_model)
+        self.queue_table.setSelectionBehavior(QTableView.SelectRows)
+        self.queue_table.setSelectionMode(QTableView.SingleSelection)
+        self.queue_table.setEditTriggers(QTableView.NoEditTriggers)
+        self.queue_table.setAlternatingRowColors(True)
+        self.queue_table.verticalHeader().hide()
+        self.queue_table.setDragDropMode(QAbstractItemView.InternalMove)
+        self.queue_table.setDragDropOverwriteMode(False)
+        self.queue_table.setDropIndicatorShown(True)
+        self._setup_columns(self.queue_table, "queue", [280, 90, 150, 100, 80, 200, 160])
+        layout.addWidget(self.queue_table, 1)
+
+        self.speed_graph = SpeedGraph()
+        layout.addWidget(self.speed_graph)
         self.tabs.addTab(page, "Downloads")
+
+        self.queue_pause_btn.clicked.connect(self.queue_manager.pause_all)
+        self.queue_resume_btn.clicked.connect(self.queue_manager.resume_all)
+        self.queue_retry_btn.clicked.connect(self._retry_selected_queue_item)
+        self.queue_remove_btn.clicked.connect(self._remove_selected_queue_item)
+        self.queue_priority.currentIndexChanged.connect(self._priority_changed)
+        self.queue_up_btn.clicked.connect(lambda: self._move_selected_queue_item(-1))
+        self.queue_down_btn.clicked.connect(lambda: self._move_selected_queue_item(1))
+        self.queue_clear_btn.clicked.connect(self.queue_manager.clear_finished)
+        self.queue_table.doubleClicked.connect(self._toggle_selected_queue_item)
+        self.queue_model.rows_reordered.connect(self.queue_manager.move_item_to)
+        self.queue_manager.items_changed.connect(self._refresh_queue_view)
+        self.queue_manager.values_changed.connect(self._refresh_queue_values)
+        self.queue_manager.speeds_changed.connect(self._queue_speed_changed)
+        self.queue_manager.log.connect(self._log)
+        self.limit_check.toggled.connect(self._limit_changed)
+        self.limit_spin.valueChanged.connect(self._limit_changed)
+        self._refresh_queue_view()
+
+    def _selected_queue_item(self):
+        indexes = self.queue_table.selectionModel().selectedRows()
+        return self.queue_model.item_at(indexes[0].row()) if indexes else None
+
+    def _retry_selected_queue_item(self):
+        item = self._selected_queue_item()
+        if item is not None:
+            self.queue_manager.retry_item(item["id"])
+
+    def _remove_selected_queue_item(self):
+        item = self._selected_queue_item()
+        if item is not None:
+            self.queue_manager.remove_item(item["id"])
+
+    def _priority_changed(self, _index):
+        item = self._selected_queue_item()
+        if item is not None:
+            self.queue_manager.set_priority(item["id"], self.queue_priority.currentData())
+
+    def _move_selected_queue_item(self, delta):
+        item = self._selected_queue_item()
+        if item is not None:
+            self.queue_manager.move_item(item["id"], delta)
+
+    def _toggle_selected_queue_item(self, _index):
+        item = self._selected_queue_item()
+        if item is None:
+            return
+        if item["status"] == "downloading":
+            self.queue_manager.pause_item(item["id"])
+        elif item["status"] == "paused":
+            self.queue_manager.resume_item(item["id"])
+
+    def _refresh_queue_view(self):
+        self.queue_model.set_items(self.queue_manager.items)
+        self._refresh_queue_strip()
+
+    def _refresh_queue_values(self):
+        self.queue_model.refresh()
+        self._refresh_queue_strip()
+
+    def _queue_speed_changed(self, item_speed, global_speed):
+        self.global_speed_label.setText(
+            f"{global_speed / 1024:,.1f} KB/s" if global_speed > 0 else "Idle"
+        )
+        self.speed_graph.set_values(self.queue_manager.speed_history)
+
+    def _refresh_queue_strip(self):
+        items = self.queue_manager.items
+        active = self.queue_manager.active_item()
+        if not items:
+            self.queue_status.setText("No downloads queued")
+            self.queue_summary.setText("Your active downloads will appear here.")
+            self.queue_progress.hide()
+            return
+        speed = active["speed"] if active else 0.0
+        speed_text = f"{speed / 1024:,.1f} KB/s" if speed > 0 else "Idle"
+        queued = sum(1 for item in items if item["status"] == "queued")
+        self.queue_status.setText(f"{len(items)} item(s) · {queued} queued · {speed_text}")
+        if active is not None:
+            total_bytes = max(1, active["total_bytes"])
+            progress = active.get("progress_bytes", active["done_bytes"])
+            percent = min(100, round(100 * progress / total_bytes))
+            self.queue_summary.setText(
+                f"{active['name']} · {percent}% · ETA {format_duration(active['eta'])}"
+            )
+            self.queue_progress.setRange(0, total_bytes)
+            self.queue_progress.setValue(progress)
+            self.queue_progress.show()
+        else:
+            self.queue_summary.setText("Nothing is downloading right now.")
+            self.queue_progress.hide()
+
+    def _limit_changed(self, *_):
+        self.config["speed_limit_enabled"] = self.limit_check.isChecked()
+        self.config["speed_limit_kb"] = self.limit_spin.value()
+        self._apply_bandwidth_policy()
+
+    def _bandwidth_tick(self):
+        self._flush_usage()
+        self._apply_bandwidth_policy()
+
+    def _apply_bandwidth_policy(self):
+        limit_kb = bandwidth.effective_limit_kb(self.config)
+        bandwidth.limiter.set_rate(limit_kb * 1024)
+        if hasattr(self, "bandwidth_label"):
+            scheduled = bool(self.config.get("schedule_enabled", False))
+            if limit_kb:
+                self.bandwidth_label.setText(
+                    f"Limit {limit_kb:,} KB/s" + (" (scheduled)" if scheduled else "")
+                )
+            else:
+                self.bandwidth_label.setText("No speed limit")
+            for widget in (self.limit_check, self.limit_spin):
+                widget.blockSignals(True)
+            self.limit_check.setChecked(bool(self.config.get("speed_limit_enabled", False)))
+            self.limit_spin.setValue(int(self.config.get("speed_limit_kb", 0)))
+            self.limit_spin.setEnabled(self.limit_check.isChecked() and not scheduled)
+            for widget in (self.limit_check, self.limit_spin):
+                widget.blockSignals(False)
+        self._refresh_quota_label()
+
+    def _refresh_quota_label(self):
+        if not hasattr(self, "quota_label"):
+            return
+        used = load_bandwidth_usage(self._current_month()) + bandwidth.meter.peek()
+        quota_gb = float(self.config.get("monthly_quota_gb", 0) or 0)
+        if quota_gb <= 0:
+            self.quota_label.setText(f"{human_size(used)} this month")
+            return
+        quota = int(quota_gb * 1024 ** 3)
+        percent = min(999, round(100 * used / quota)) if quota else 0
+        self.quota_label.setText(f"{human_size(used)} of {quota_gb:g} GB this month ({percent}%)")
+        if percent >= 100 and "100" not in self._quota_warned:
+            self._quota_warned.add("100")
+            self._log(f"Monthly data quota reached: {human_size(used)} of {quota_gb:g} GB.")
+        elif percent >= 80 and "80" not in self._quota_warned:
+            self._quota_warned.add("80")
+            self._log(f"Monthly data quota warning: {human_size(used)} of {quota_gb:g} GB used.")
+
+    def _current_month(self):
+        return datetime.now().strftime("%Y-%m")
+
+    def _flush_usage(self):
+        pending = bandwidth.meter.take()
+        if pending:
+            add_bandwidth_usage(self._current_month(), pending)
 
     def _build_history_tab(self):
         page = QWidget()
@@ -1284,6 +1534,8 @@ class MainWindow(QMainWindow):
                 f"Settings saved for {self.config.get('host') or '(no server)'}:"
                 f"{self.config.get('port', 563)}."
             )
+            self.queue_manager.set_config(self.config)
+            self._bandwidth_tick()
             self._load_group_cache()
 
     def _load_group_cache(self):
@@ -1329,12 +1581,15 @@ class MainWindow(QMainWindow):
         self.toggle_queue_btn.setText("Hide queue" if visible else "Show queue")
 
     def closeEvent(self, event):
-        for job in (self.header_job, self.article_job, self.download_job):
+        for job in (self.header_job, self.article_job):
             if job and job.isRunning():
                 job.cancel()
                 if not job.wait(10000):
                     self.status_label.setText("Waiting for the download to stop…")
                     event.ignore()
                     return
+        self.queue_manager.shutdown()
+        self._bandwidth_timer.stop()
+        self._flush_usage()
         self._save_config()
         super().closeEvent(event)

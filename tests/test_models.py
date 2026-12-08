@@ -1,7 +1,7 @@
 """Qt item models: group lists, subscription sidebar and the posts tree."""
 import unittest
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QModelIndex, Qt
 from PySide6.QtGui import QColor, QFont
 
 from trawler import models
@@ -122,6 +122,38 @@ class PostTreeModelTests(QtTestCase):
     def test_incomplete_multipart_completion(self):
         roots = models.build_post_nodes([header(1, '"file.rar" yEnc (1/4)')], "alt.test")
         self.assertEqual(roots[0].completion, 25)
+
+
+class QueueModelTests(QtTestCase):
+    def item(self, name, **overrides):
+        item = {
+            "name": name, "total_bytes": 2048, "expected_parts": 4, "done_parts": 2,
+            "done_bytes": 1024, "progress_bytes": 1024,
+            "speed": 1024.0, "eta": 65, "status": "downloading", "missing_parts": 0,
+            "server": "srv:563", "error": "", "temp_path": "/tmp/x",
+        }
+        item.update(overrides)
+        return item
+
+    def test_columns(self):
+        model = models.QueueModel()
+        model.set_items([self.item("file.bin")])
+        self.assertEqual(model.data(model.index(0, 0)), "file.bin")
+        self.assertEqual(model.data(model.index(0, 1)), "2.0 KB")
+        self.assertEqual(model.data(model.index(0, 2)), "50% (2/4)")
+        self.assertIn("KB/s", model.data(model.index(0, 3)))
+        self.assertEqual(model.data(model.index(0, 4)), "1m 05s")
+        self.assertEqual(model.data(model.index(0, 5)), "Downloading")
+        self.assertEqual(model.data(model.index(0, 6)), "srv:563")
+
+    def test_dropping_a_row_reports_the_reorder(self):
+        model = models.QueueModel()
+        model.set_items([self.item("a"), self.item("b"), self.item("c")])
+        received = []
+        model.rows_reordered.connect(lambda source, target: received.append((source, target)))
+        mime = model.mimeData([model.index(0, 0)])
+        self.assertTrue(model.dropMimeData(mime, Qt.MoveAction, 3, 0, QModelIndex()))
+        self.assertEqual(received, [(0, 2)])
 
 
 if __name__ == "__main__":

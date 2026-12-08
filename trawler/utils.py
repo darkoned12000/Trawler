@@ -37,6 +37,17 @@ def date_with_age(raw, timestamp):
     age = human_age(timestamp)
     return f"{shown} · {age}" if age else shown
 
+
+def format_duration(seconds):
+    seconds = int(seconds or 0)
+    if seconds <= 0:
+        return "—"
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds // 3600}h {(seconds % 3600) // 60:02d}m"
+
 def human_size(size):
     try:
         size = float(size)

@@ -25,6 +25,11 @@ collection to disk. The download queue (2.2–2.4) is not built yet.
 - Subscriptions with folders and favorites, persisted per server.
 - Header retrieval with `OVER` → `XOVER` → `HDR` fallback, incremental updates,
   retention awareness, cancel and resume.
+- Multithreaded downloads over a reusable connection pool, with reconnect and
+  provider-limit handling.
+- Persistent download queue with pause/resume, priorities, drag-to-reorder,
+  retry of missing parts, disk-space guards and a live speed graph.
+- Global speed limit with a day/night schedule and monthly quota tracking.
 - Grouped browsing: multipart parts become one row per file, related files are
   gathered into expandable collections.
 - Threaded text-group view with a plain-text article preview pane.
@@ -160,16 +165,34 @@ warns when the cached group range is unknown.
 ### Downloading files
 
 - Select a post (or a collection) and press **Download** in the details panel,
-  or use right-click → **Download**.
+  or use right-click → **Download**. Files are added to the download queue.
+- The **Downloads** tab shows the queue (name, size, progress, speed, ETA,
+  status, server) with pause/resume (per item via double-click, or all), retry,
+  remove, priority and up/down ordering. Rows can also be dragged to reorder.
 - yEnc posts are reassembled from their parts using the offsets in the post
   itself; uuencoded and base64 posts are supported as fallbacks. Parts are
   verified with their CRC32 checksums, and the whole file is checked when the
   post includes a full-file checksum.
-- Missing parts do not abort the download: the file is kept with the gaps
-  reported in the activity console (PAR2 repair comes in Phase 3).
-- Files are written to `~/Downloads/Trawler` by default. Change it in
-  **Settings → Preferences → Downloads** (a folder picker is provided), or set
-  `download_dir` in the config file.
+- Missing parts do not abort the download: the item is marked failed and
+  **Retry** fetches only the parts that are still missing (PAR2 repair comes in
+  Phase 3).
+- Downloads run in a temp folder (`<download folder>/.incomplete/`) and are
+  moved to their final location only when complete.
+- Files go to `~/Downloads/Trawler` by default. Change it in
+  **Settings → Preferences → Downloads**, or override it per group via
+  right-click on a subscribed group → **Set download folder…**.
+- Parts are fetched over a pool of parallel connections (default 4, adjustable
+  under **Settings → Server → Parallel connections**). The pool reuses
+  authenticated connections, reconnects with backoff and backs off if your
+  provider reports a connection limit.
+- Disk space is checked before an item starts and while it downloads; the item
+  is paused if the disk gets dangerously full.
+- A speed limit can be set in the Downloads tab (quick toggle) or in
+  **Settings → Preferences → Bandwidth**, where you can also configure day/night
+  limits and a monthly data quota. Quota usage only produces warnings, it does
+  not stop downloads.
+- The collapsible **Download queue** strip at the bottom of Browse shows the
+  active item's progress; the activity console keeps the full log.
 - Progress and a **Cancel** button appear in the status bar; per-part messages
   go to the activity console.
 
@@ -333,10 +356,13 @@ NewsReader/
 │   ├── utils.py             # dates, sizes, message-IDs, LIKE escaping
 │   ├── parsing.py           # subject / collection / file-type parsing
 │   ├── codec.py             # yEnc, uuencode and MIME base64 decoders
+│   ├── pool.py              # thread-safe NNTP connection pool
+│   ├── queue.py             # persistent download queue manager
+│   ├── bandwidth.py         # rate limiter, day/night schedule, usage meter
 │   ├── nntp.py              # NNTPError, NNTPClient, overview parsing
 │   ├── db.py                # SQLite storage (groups, subscriptions, headers)
 │   ├── jobs.py              # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
-│   ├── models.py            # group/sidebar models and the posts tree
+│   ├── models.py            # group/sidebar/queue models and the posts tree
 │   ├── dialogs.py           # settings, group directory, header fetch dialogs
 │   └── ui.py                # MainWindow and the Browse workspace
 ├── assets/
@@ -358,8 +384,11 @@ NewsReader/
 | NNTP protocol | `trawler/nntp.py` – `NNTPClient`, `NNTPError`, `header_record`, `parse_overview_line` |
 | Subject parsing | `trawler/parsing.py` – `parse_subject`, `collection_base`, `file_category` |
 | Storage | `trawler/db.py` – `db_connect`, `save_groups`, `load_group_headers`, `save_header_chunk`, `purge_group_headers` |
+| Connections | `trawler/pool.py` – `ConnectionPool` |
+| Queue | `trawler/queue.py` – `QueueManager` |
+| Bandwidth | `trawler/bandwidth.py` – `RateLimiter`, `effective_limit_kb`, `UsageMeter` |
 | Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob`, `DownloadJob` |
-| Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel` |
+| Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel`, `QueueModel` |
 | UI | `trawler/ui.py` – `MainWindow`; `trawler/dialogs.py` – the dialogs |
 | Config | `trawler/config.py` – `load_config`, `save_config`, `migrate_legacy_paths` |
 
@@ -383,7 +412,6 @@ NewsReader/
 
 ## Known limitations
 
-- No download queue yet: one file or collection downloads at a time (Phase 2.2–2.3).
 - No NZB import/export, PAR2 verification, extraction or deobfuscation yet.
 - No posting/replying.
 - One server at a time (multi-server support is Phase 5).

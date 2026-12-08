@@ -1,7 +1,7 @@
 """Settings, group directory and header fetch dialogs."""
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QTime, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableView,
     QTabWidget,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -36,6 +37,7 @@ class ServerSettingsDialog(QDialog):
         self.job = None
         root = QVBoxLayout(self)
         tabs = QTabWidget()
+        self.tabs = tabs
 
         server_page = QWidget()
         form = QFormLayout(server_page)
@@ -46,6 +48,10 @@ class ServerSettingsDialog(QDialog):
         self.port.setValue(int(self.config.get("port", 563)))
         self.use_ssl = QCheckBox("Use SSL/TLS")
         self.use_ssl.setChecked(bool(self.config.get("ssl", True)))
+        self.connections = QSpinBox()
+        self.connections.setRange(1, 16)
+        self.connections.setValue(int(self.config.get("connections", 4)))
+        self.connections.setSuffix(" connections")
         self.username = QLineEdit(self.config.get("username", ""))
         self.password = QLineEdit(self.config.get("password", ""))
         self.password.setEchoMode(QLineEdit.Password)
@@ -63,6 +69,7 @@ class ServerSettingsDialog(QDialog):
         form.addRow("Server address", self.host)
         form.addRow("Port", self.port)
         form.addRow("", self.use_ssl)
+        form.addRow("Parallel connections", self.connections)
         form.addRow("Username", self.username)
         form.addRow("Password", self.password)
         form.addRow("", self.remember_password)
@@ -92,6 +99,56 @@ class ServerSettingsDialog(QDialog):
         tabs.addTab(downloads_page, "Downloads")
         self.download_browse.clicked.connect(self._choose_download_dir)
 
+        bandwidth_page = QWidget()
+        bandwidth_form = QFormLayout(bandwidth_page)
+        self.speed_limit_enabled = QCheckBox("Limit download speed")
+        self.speed_limit_enabled.setChecked(bool(self.config.get("speed_limit_enabled", False)))
+        self.speed_limit_kb = QSpinBox()
+        self.speed_limit_kb.setRange(0, 10_000_000)
+        self.speed_limit_kb.setValue(int(self.config.get("speed_limit_kb", 0)))
+        self.speed_limit_kb.setSuffix(" KB/s")
+        self.speed_limit_kb.setSpecialValueText("Unlimited")
+        bandwidth_form.addRow("", self.speed_limit_enabled)
+        bandwidth_form.addRow("Speed limit", self.speed_limit_kb)
+
+        self.schedule_enabled = QCheckBox("Use a day/night schedule")
+        self.schedule_enabled.setChecked(bool(self.config.get("schedule_enabled", False)))
+        self.day_limit_kb = QSpinBox()
+        self.day_limit_kb.setRange(0, 10_000_000)
+        self.day_limit_kb.setValue(int(self.config.get("day_limit_kb", 0)))
+        self.day_limit_kb.setSuffix(" KB/s")
+        self.day_limit_kb.setSpecialValueText("Unlimited")
+        self.night_limit_kb = QSpinBox()
+        self.night_limit_kb.setRange(0, 10_000_000)
+        self.night_limit_kb.setValue(int(self.config.get("night_limit_kb", 0)))
+        self.night_limit_kb.setSuffix(" KB/s")
+        self.night_limit_kb.setSpecialValueText("Unlimited")
+        self.night_start = QTimeEdit()
+        self.night_start.setDisplayFormat("HH:mm")
+        self.night_start.setTime(QTime.fromString(self.config.get("night_start", "01:00"), "HH:mm"))
+        self.night_end = QTimeEdit()
+        self.night_end.setDisplayFormat("HH:mm")
+        self.night_end.setTime(QTime.fromString(self.config.get("night_end", "07:00"), "HH:mm"))
+        bandwidth_form.addRow("", self.schedule_enabled)
+        bandwidth_form.addRow("Day limit", self.day_limit_kb)
+        bandwidth_form.addRow("Night limit", self.night_limit_kb)
+        bandwidth_form.addRow("Night starts", self.night_start)
+        bandwidth_form.addRow("Night ends", self.night_end)
+
+        self.monthly_quota_gb = QSpinBox()
+        self.monthly_quota_gb.setRange(0, 1_000_000)
+        self.monthly_quota_gb.setValue(int(self.config.get("monthly_quota_gb", 0)))
+        self.monthly_quota_gb.setSuffix(" GB")
+        self.monthly_quota_gb.setSpecialValueText("No quota")
+        bandwidth_form.addRow("Monthly quota", self.monthly_quota_gb)
+        quota_note = QLabel(
+            "The schedule overrides the plain speed limit while enabled. A quota of 0 "
+            "disables tracking; usage is counted per calendar month and only warns."
+        )
+        quota_note.setWordWrap(True)
+        bandwidth_form.addRow(quota_note)
+        tabs.addTab(bandwidth_page, "Bandwidth")
+
         appearance_page = QWidget()
         appearance_form = QFormLayout(appearance_page)
         self.theme = QComboBox()
@@ -114,6 +171,14 @@ class ServerSettingsDialog(QDialog):
         self.test_btn.clicked.connect(lambda: self._run_job("test"))
         self.fetch_btn.clicked.connect(lambda: self._run_job("groups"))
         self.use_ssl.toggled.connect(self._ssl_toggled)
+        self.speed_limit_enabled.toggled.connect(self.speed_limit_kb.setEnabled)
+        self.speed_limit_kb.setEnabled(self.speed_limit_enabled.isChecked())
+        self.schedule_enabled.toggled.connect(self._schedule_toggled)
+        self._schedule_toggled(self.schedule_enabled.isChecked())
+
+    def _schedule_toggled(self, checked):
+        for widget in (self.day_limit_kb, self.night_limit_kb, self.night_start, self.night_end):
+            widget.setEnabled(checked)
 
     def _ssl_toggled(self, checked):
         if checked and self.port.value() == 119:
@@ -137,6 +202,15 @@ class ServerSettingsDialog(QDialog):
             "password": self.password.text(),
             "remember_password": self.remember_password.isChecked(),
             "download_dir": self.download_dir.text().strip(),
+            "connections": self.connections.value(),
+            "speed_limit_enabled": self.speed_limit_enabled.isChecked(),
+            "speed_limit_kb": self.speed_limit_kb.value(),
+            "schedule_enabled": self.schedule_enabled.isChecked(),
+            "day_limit_kb": self.day_limit_kb.value(),
+            "night_limit_kb": self.night_limit_kb.value(),
+            "night_start": self.night_start.time().toString("HH:mm"),
+            "night_end": self.night_end.time().toString("HH:mm"),
+            "monthly_quota_gb": self.monthly_quota_gb.value(),
         }
 
     def _run_job(self, mode):

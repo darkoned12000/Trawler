@@ -27,6 +27,12 @@ required.
 |------|------|
 | `test_subjects.py` | Subject parsing (multipart / collection tags), base-name grouping, file categories, search query parsing |
 | `test_db.py` | SQLite schema migration from the Phase 0 layout, subscriptions/folders/favorites, high-water-mark counts, header cache, resume state, marks surviving re-fetch, SQL filters |
+| `test_config.py` | Config defaults, 0600 persistence, "don't remember password", legacy `usenet-groups` directory migration |
+| `test_codec.py` | yEnc single/multipart (escapes, offsets, CRC), uuencode, MIME base64 and raw fallbacks |
+| `test_download.py` | Download job: multipart yEnc reassembly, out-of-order/duplicate parts, missing parts, UU/base64 fallbacks, unsafe file names |
+| `test_pool.py` | Connection pool: limit enforcement, reuse, broken-connection replacement, "too many connections", idle keepalive probe |
+| `test_queue.py` | Queue manager: enqueue → complete, pause/resume, retry missing parts, crash recovery, priorities and reordering |
+| `test_bandwidth.py` | Token-bucket rate limiter, usage meter, day/night schedule windows and effective limit selection |
 | `test_nntp.py` | `GROUP`, `OVER` → `XOVER` → `HDR` fallback, friendly errors, malformed overview lines |
 | `test_header_job.py` | Background header download: caching, resume point, retention clamping, cancel, "last N days" |
 | `test_text.py` | `ARTICLE` fetching/decoding (quoted-printable, base64, charset), thread building (references, cycles), article job, threaded UI preview |

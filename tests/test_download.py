@@ -5,7 +5,7 @@ from pathlib import Path
 
 from trawler import codec, jobs
 from tests.base import QtTestCase, process_until
-from tests.nntp_server import FakeNNTPServer, handler_for, uu_encode, yenc_encode
+from tests.nntp_server import FakeNNTPServer, handler_for, uu_encode, yenc_encode, yenc_multipart
 
 
 def article(message_id, body_bytes, subject="post", encoding="8bit"):
@@ -42,26 +42,7 @@ class DownloadJobTests(QtTestCase):
 
     def make_multipart(self, data, chunk=300, name="movie.bin"):
         """Return (articles, parts) for a yEnc multipart upload."""
-        articles = {}
-        parts = []
-        total_parts = (len(data) + chunk - 1) // chunk
-        whole_crc = codec.crc32(data)
-        for number in range(1, total_parts + 1):
-            begin = (number - 1) * chunk
-            end = min(len(data), begin + chunk)
-            piece = data[begin:end]
-            message_id = f"<part{number}@test>"
-            articles[number] = article(
-                message_id,
-                yenc_encode(
-                    piece, name=name, size=len(data), part=number, total=total_parts,
-                    begin=begin + 1, end=end,
-                    whole_crc=whole_crc if number == total_parts else None,
-                ),
-                subject=f'"{name}" yEnc ({number}/{total_parts})',
-            )
-            parts.append({"message_id": message_id, "article": number, "number": number})
-        return articles, parts
+        return yenc_multipart(data, chunk, name)
 
     def test_multipart_yenc_is_reassembled(self):
         data = bytes(range(256)) * 8

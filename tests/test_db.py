@@ -149,5 +149,59 @@ class HeaderCacheTests(DatabaseTestCase):
         self.assertEqual(db.load_group_state(self.key, "alt.test"), (0, 0))
 
 
+class QueueStorageTests(DatabaseTestCase):
+    def test_queue_crud_and_aggregates(self):
+        parts = [(1, "<a>", 1, 100), (2, "<b>", 2, 200)]
+        queue_id = db.queue_insert(
+            self.key, "alt.test", "file.bin", "temp/file.bin", "/final", 2, 300, 1, 0, parts,
+        )
+        items = db.queue_items(self.key)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], queue_id)
+        self.assertEqual((items[0]["done_parts"], items[0]["done_bytes"]), (0, 0))
+
+        db.queue_set_part(queue_id, 1, "done")
+        item = db.queue_items(self.key)[0]
+        self.assertEqual((item["done_parts"], item["done_bytes"]), (1, 100))
+
+        db.queue_set_part(queue_id, 2, "missing")
+        self.assertEqual(db.queue_items(self.key)[0]["missing_parts"], 1)
+        db.queue_reset_parts(queue_id, "missing", "pending")
+        self.assertEqual(db.queue_items(self.key)[0]["missing_parts"], 0)
+
+        db.queue_update(queue_id, status="paused", error="why")
+        item = db.queue_items(self.key)[0]
+        self.assertEqual((item["status"], item["error"]), ("paused", "why"))
+
+        db.queue_delete(queue_id)
+        self.assertEqual(db.queue_items(self.key), [])
+
+    def test_positions_ordering_and_finished_cleanup(self):
+        ids = [
+            db.queue_insert(self.key, "g", name, "", "/final", 1, 1, 1, position, [(n, f"<{n}>", n, 1)])
+            for n, (name, position) in enumerate(
+                [("a", 0), ("b", 1), ("c", 2)], start=1
+            )
+        ]
+        self.assertEqual([item["name"] for item in db.queue_items(self.key)], ["a", "b", "c"])
+        db.queue_set_positions(self.key, [ids[2], ids[0], ids[1]])
+        self.assertEqual([item["name"] for item in db.queue_items(self.key)], ["c", "a", "b"])
+
+        db.queue_update(ids[0], status="completed")
+        db.queue_update(ids[1], status="failed")
+        self.assertEqual(db.queue_delete_finished(self.key), 2)
+        self.assertEqual([item["name"] for item in db.queue_items(self.key)], ["c"])
+
+
+class BandwidthUsageTests(DatabaseTestCase):
+    def test_usage_accumulates_per_month(self):
+        self.assertEqual(db.load_bandwidth_usage("2026-12"), 0)
+        db.add_bandwidth_usage("2026-12", 100)
+        db.add_bandwidth_usage("2026-12", 50)
+        db.add_bandwidth_usage("2027-01", 999)
+        self.assertEqual(db.load_bandwidth_usage("2026-12"), 150)
+        self.assertEqual(db.load_bandwidth_usage("2027-01"), 999)
+
+
 if __name__ == "__main__":
     unittest.main()

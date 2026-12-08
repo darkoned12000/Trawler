@@ -61,6 +61,38 @@ def uu_encode(data, name="file.bin"):
     return ("\n".join(lines) + "\n").encode()
 
 
+def yenc_multipart(data, chunk=300, name="movie.bin"):
+    """Return (articles, parts) for a multipart yEnc upload (download tests)."""
+    articles = {}
+    parts = []
+    total_parts = (len(data) + chunk - 1) // chunk
+    whole_crc = zlib.crc32(data) & 0xFFFFFFFF
+    for number in range(1, total_parts + 1):
+        begin = (number - 1) * chunk
+        end = min(len(data), begin + chunk)
+        piece = data[begin:end]
+        message_id = f"<part{number}@test>"
+        articles[number] = {
+            "subject": f'"{name}" yEnc ({number}/{total_parts})',
+            "from": "poster@example.com",
+            "date": "Mon, 07 Dec 2026 10:00:00 +0000",
+            "message-id": message_id,
+            "references": "",
+            "bytes": len(piece),
+            "lines": 1,
+            "body_bytes": yenc_encode(
+                piece, name=name, size=len(data), part=number, total=total_parts,
+                begin=begin + 1, end=end,
+                whole_crc=whole_crc if number == total_parts else None,
+            ),
+        }
+        parts.append({
+            "message_id": message_id, "article": number,
+            "number": number, "bytes": len(piece),
+        })
+    return articles, parts
+
+
 def sample_articles(count=5):
     return {
         number: {
@@ -152,7 +184,7 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
 
 
 class FakeNNTPServer(threading.Thread):
-    def __init__(self, handler):
+    def __init__(self, handler, greetings=None):
         super().__init__(daemon=True)
         self.handler = handler
         self._socket = socket.socket()
@@ -160,6 +192,15 @@ class FakeNNTPServer(threading.Thread):
         self._socket.listen()
         self.port = self._socket.getsockname()[1]
         self._running = True
+        self._greetings = list(greetings or [])
+        self._lock = threading.Lock()
+        self.commands = []
+
+    def _next_greeting(self):
+        with self._lock:
+            if self._greetings:
+                return self._greetings.pop(0)
+        return b"200 fake server ready"
 
     def run(self):
         while self._running:
@@ -167,18 +208,20 @@ class FakeNNTPServer(threading.Thread):
                 connection, _ = self._socket.accept()
             except OSError:
                 return
-            self._serve(connection)
+            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
 
     def _serve(self, connection):
         stream = connection.makefile("rwb")
         try:
-            stream.write(b"200 fake server ready\r\n")
+            stream.write(self._next_greeting() + b"\r\n")
             stream.flush()
             while True:
                 line = stream.readline()
                 if not line:
                     break
                 command = line.decode().strip()
+                with self._lock:
+                    self.commands.append(command)
                 if command.upper() == "QUIT":
                     stream.write(b"205 goodbye\r\n")
                     stream.flush()
@@ -195,7 +238,10 @@ class FakeNNTPServer(threading.Thread):
                     stream.write(b".\r\n")
                 stream.flush()
         finally:
-            connection.close()
+            try:
+                stream.close()
+            finally:
+                connection.close()
 
     def stop(self):
         self._running = False

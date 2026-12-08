@@ -4,7 +4,7 @@ import time
 import unittest
 from pathlib import Path
 
-from trawler import config, db
+from trawler import bandwidth, config, db
 
 _APP = None
 
@@ -33,6 +33,8 @@ class DatabaseTestCase(unittest.TestCase):
     """Points the application's storage at a throwaway directory per test."""
 
     def setUp(self):
+        bandwidth.limiter.set_rate(0)
+        bandwidth.meter.take()
         self._tmp = tempfile.TemporaryDirectory(prefix="usenet-tests-")
         self._saved_paths = (config.DATA_DIR, config.CONFIG_DIR, config.CONFIG_FILE)
         root = Path(self._tmp.name)
@@ -42,6 +44,8 @@ class DatabaseTestCase(unittest.TestCase):
         self.key = db.server_key("news.example.com", 563)
 
     def tearDown(self):
+        bandwidth.limiter.set_rate(0)
+        bandwidth.meter.take()
         config.DATA_DIR, config.CONFIG_DIR, config.CONFIG_FILE = self._saved_paths
         self._tmp.cleanup()
 

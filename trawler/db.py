@@ -48,6 +48,27 @@ def db_connect():
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_article ON headers(server, group_name, article)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_date ON headers(server, group_name, timestamp)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_subject ON headers(server, group_name, subject)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS queue ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT NOT NULL, group_name TEXT DEFAULT '', "
+        "name TEXT NOT NULL, temp_path TEXT NOT NULL, final_dir TEXT NOT NULL, "
+        "expected_parts INTEGER DEFAULT 0, total_bytes INTEGER DEFAULT 0, "
+        "priority INTEGER DEFAULT 0, position INTEGER DEFAULT 0, "
+        "status TEXT DEFAULT 'queued', error TEXT DEFAULT '', "
+        "created TEXT DEFAULT '', updated TEXT DEFAULT '')"
+    )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS queue_parts ("
+        "queue_id INTEGER NOT NULL, article INTEGER NOT NULL, message_id TEXT NOT NULL, "
+        "part_number INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', "
+        "PRIMARY KEY(queue_id, article))"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_queue_server ON queue(server, status)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_queue_parts_item ON queue_parts(queue_id, status)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS bandwidth_usage "
+        "(month TEXT PRIMARY KEY, bytes INTEGER DEFAULT 0)"
+    )
     return con
 
 def save_groups(key, rows):
@@ -283,3 +304,153 @@ def purge_group_headers(key, group_name):
         con.execute("DELETE FROM group_state WHERE server = ? AND name = ?", (key, group_name))
     con.close()
     return count
+
+
+# --------------------------------------------------------------------------
+# Download queue
+# --------------------------------------------------------------------------
+QUEUE_FIELDS = {
+    "name", "temp_path", "final_dir", "expected_parts", "total_bytes",
+    "priority", "position", "status", "error",
+}
+
+
+def queue_insert(server, group_name, name, temp_path, final_dir, expected_parts,
+                 total_bytes, priority, position, parts):
+    """Add one file to the queue. parts are (article, message_id, part_number, bytes)."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    con = db_connect()
+    with con:
+        cursor = con.execute(
+            "INSERT INTO queue (server, group_name, name, temp_path, final_dir, expected_parts, "
+            "total_bytes, priority, position, status, created, updated) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+            (server, group_name, name, temp_path, final_dir, expected_parts,
+             total_bytes, priority, position, now, now),
+        )
+        queue_id = cursor.lastrowid
+        con.executemany(
+            "INSERT INTO queue_parts (queue_id, article, message_id, part_number, bytes) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(queue_id, part[0], part[1], part[2], part[3]) for part in parts],
+        )
+    con.close()
+    return queue_id
+
+
+def queue_items(server):
+    con = db_connect()
+    cursor = con.execute(
+        "SELECT q.*, "
+        "(SELECT COUNT(*) FROM queue_parts p WHERE p.queue_id = q.id AND p.status = 'done') AS done_parts, "
+        "(SELECT COUNT(*) FROM queue_parts p WHERE p.queue_id = q.id AND p.status = 'missing') AS missing_parts, "
+        "(SELECT COALESCE(SUM(p.bytes), 0) FROM queue_parts p WHERE p.queue_id = q.id AND p.status = 'done') AS done_bytes "
+        "FROM queue q WHERE q.server = ? ORDER BY q.priority DESC, q.position ASC, q.id ASC",
+        (server,),
+    )
+    rows = cursor.fetchall()
+    columns = [description[0] for description in cursor.description]
+    con.close()
+    return [dict(zip(columns, row)) for row in rows]
+
+
+def queue_parts(queue_id, statuses=None):
+    con = db_connect()
+    query = "SELECT article, message_id, part_number, bytes, status FROM queue_parts WHERE queue_id = ?"
+    args = [queue_id]
+    if statuses:
+        query += f" AND status IN ({','.join('?' for _ in statuses)})"
+        args.extend(statuses)
+    rows = con.execute(query + " ORDER BY article", args).fetchall()
+    con.close()
+    return rows
+
+
+def queue_set_part(queue_id, article, status):
+    con = db_connect()
+    with con:
+        con.execute(
+            "UPDATE queue_parts SET status = ? WHERE queue_id = ? AND article = ?",
+            (status, queue_id, article),
+        )
+    con.close()
+
+
+def queue_reset_parts(queue_id, from_status="missing", to_status="pending"):
+    con = db_connect()
+    with con:
+        con.execute(
+            "UPDATE queue_parts SET status = ? WHERE queue_id = ? AND status = ?",
+            (to_status, queue_id, from_status),
+        )
+    con.close()
+
+
+def queue_update(queue_id, **fields):
+    fields = {key: value for key, value in fields.items() if key in QUEUE_FIELDS}
+    if not fields:
+        return
+    assignments = ", ".join(f"{key} = ?" for key in fields)
+    con = db_connect()
+    with con:
+        con.execute(
+            f"UPDATE queue SET {assignments}, updated = ? WHERE id = ?",
+            list(fields.values()) + [datetime.now().strftime("%Y-%m-%d %H:%M:%S"), queue_id],
+        )
+    con.close()
+
+
+def queue_delete(queue_id):
+    con = db_connect()
+    with con:
+        con.execute("DELETE FROM queue_parts WHERE queue_id = ?", (queue_id,))
+        con.execute("DELETE FROM queue WHERE id = ?", (queue_id,))
+    con.close()
+
+
+def queue_delete_finished(server):
+    con = db_connect()
+    with con:
+        ids = [row[0] for row in con.execute(
+            "SELECT id FROM queue WHERE server = ? AND status IN ('completed', 'failed')", (server,)
+        )]
+        for queue_id in ids:
+            con.execute("DELETE FROM queue_parts WHERE queue_id = ?", (queue_id,))
+        con.execute(
+            "DELETE FROM queue WHERE server = ? AND status IN ('completed', 'failed')", (server,)
+        )
+    con.close()
+    return len(ids)
+
+
+def queue_set_positions(server, ordered_ids):
+    con = db_connect()
+    with con:
+        con.executemany(
+            "UPDATE queue SET position = ? WHERE id = ? AND server = ?",
+            [(position, queue_id, server) for position, queue_id in enumerate(ordered_ids)],
+        )
+    con.close()
+
+
+# --------------------------------------------------------------------------
+# Bandwidth usage (for the monthly quota)
+# --------------------------------------------------------------------------
+def add_bandwidth_usage(month, nbytes):
+    if nbytes <= 0:
+        return
+    con = db_connect()
+    with con:
+        con.execute(
+            "INSERT INTO bandwidth_usage(month, bytes) VALUES (?, ?) "
+            "ON CONFLICT(month) DO UPDATE SET bytes = bytes + excluded.bytes",
+            (month, int(nbytes)),
+        )
+    con.close()
+
+
+def load_bandwidth_usage(month):
+    con = db_connect()
+    row = con.execute("SELECT bytes FROM bandwidth_usage WHERE month = ?", (month,)).fetchone()
+    con.close()
+    return row[0] if row else 0

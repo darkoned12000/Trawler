@@ -1,0 +1,114 @@
+"""The persistent download queue: scheduling, pause/resume, retry and ordering."""
+import unittest
+from pathlib import Path
+
+from trawler.queue import QueueManager
+from tests.base import QtTestCase, process_until
+from tests.nntp_server import FakeNNTPServer, handler_for, yenc_multipart
+
+
+class QueueManagerTests(QtTestCase):
+    def setUp(self):
+        super().setUp()
+        self.server = None
+        self.manager = None
+
+    def tearDown(self):
+        if self.manager is not None:
+            self.manager.shutdown()
+        if self.server is not None:
+            self.server.stop()
+        super().tearDown()
+
+    def start(self, articles, delay=0.0):
+        self.server = FakeNNTPServer(handler_for(articles, delay=delay))
+        self.server.start()
+        self.config = {
+            "host": "127.0.0.1", "port": self.server.port, "ssl": False,
+            "username": "", "password": "",
+            "connections": 2,
+            "download_dir": str(Path(self._tmp.name) / "downloads"),
+        }
+        self.manager = QueueManager(self.config)
+        self.manager.start()
+
+    def enqueue(self, parts, name="movie.bin", expected=None):
+        return self.manager.enqueue(
+            [{"name": name, "parts": parts, "expected_parts": expected or len(parts)}],
+            "alt.test",
+        )
+
+    def item(self, index=0):
+        return self.manager.items[index]
+
+    def test_enqueue_downloads_and_moves_the_file(self):
+        data = bytes(range(256)) * 4
+        articles, parts = yenc_multipart(data)
+        self.start(articles)
+        self.assertEqual(self.enqueue(parts), 1)
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "completed"), self.item())
+        output = Path(self._tmp.name) / "downloads" / "movie.bin"
+        self.assertEqual(output.read_bytes(), data)
+        self.assertEqual(self.item()["done_parts"], len(parts))
+
+    def test_pause_and_resume(self):
+        data = bytes(range(256)) * 16
+        articles, parts = yenc_multipart(data, chunk=200)
+        self.start(articles, delay=0.05)
+        self.enqueue(parts)
+        item_id = self.item()["id"]
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "downloading"))
+        self.manager.pause_item(item_id)
+        self.assertTrue(process_until(self.app, lambda: self.manager.job is None))
+        self.assertEqual(self.item()["status"], "paused")
+        self.manager.resume_item(item_id)
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "completed"), self.item())
+        self.assertEqual((Path(self._tmp.name) / "downloads" / "movie.bin").read_bytes(), data)
+
+    def test_retry_fetches_missing_parts(self):
+        data = bytes(range(200)) * 3
+        articles, parts = yenc_multipart(data, chunk=200)
+        saved = articles.pop(2)
+        self.start(articles)
+        self.enqueue(parts)
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "failed"), self.item())
+        self.assertGreaterEqual(self.item()["missing_parts"], 1)
+        articles[2] = saved  # the fake server's handler sees the same dict
+        self.manager.retry_item(self.item()["id"])
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "completed"), self.item())
+        self.assertEqual((Path(self._tmp.name) / "downloads" / "movie.bin").read_bytes(), data)
+
+    def test_restart_recovers_a_downloading_item(self):
+        data = bytes(range(256)) * 8
+        articles, parts = yenc_multipart(data, chunk=200)
+        self.start(articles, delay=0.05)
+        config = self.manager.config
+        self.enqueue(parts)
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "downloading"))
+        self.manager.shutdown()
+        self.manager = QueueManager(config)
+        self.manager.start()
+        item = self.item()
+        self.assertEqual(item["status"], "paused")
+        self.manager.resume_item(item["id"])
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "completed"), self.item())
+        self.assertEqual((Path(self._tmp.name) / "downloads" / "movie.bin").read_bytes(), data)
+
+    def test_priority_and_manual_reordering(self):
+        articles, parts = yenc_multipart(b"abc")
+        self.start(articles)
+        self.manager.pause_all()
+        for name in ("a.bin", "b.bin", "c.bin"):
+            self.enqueue([dict(part) for part in parts], name=name)
+        self.assertEqual([item["name"] for item in self.manager.items], ["a.bin", "b.bin", "c.bin"])
+
+        last_id = self.item(2)["id"]
+        self.manager.set_priority(last_id, 3)
+        self.assertEqual(self.item(0)["name"], "c.bin")
+        self.manager.set_priority(last_id, 1)
+        self.manager.move_item_to(0, 2)
+        self.assertEqual([item["name"] for item in self.manager.items], ["b.bin", "c.bin", "a.bin"])
+
+
+if __name__ == "__main__":
+    unittest.main()

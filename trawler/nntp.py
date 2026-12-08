@@ -6,10 +6,15 @@ import socket
 import ssl
 from email import message_from_bytes
 
+from . import bandwidth
 from .utils import parse_header_date
 
 class NNTPError(Exception):
     """An error with a message that is safe to show to the user."""
+
+
+class ArticleNotFound(NNTPError):
+    """The server no longer has the requested article."""
 
 def header_record(article, subject, author, date, message_id, references, size, lines):
     """Normalise one overview/HDR result into a dict used by the database layer."""
@@ -45,11 +50,12 @@ def parse_overview_line(line):
     return header_record(article, fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7])
 
 class NNTPClient:
-    def __init__(self, host, port, use_ssl, timeout=30):
+    def __init__(self, host, port, use_ssl, timeout=30, on_bytes=None):
         self.host = host
         self.port = port
         self.use_ssl = use_ssl
         self.timeout = timeout
+        self.on_bytes = on_bytes
         self.sock = None
         self.rfile = None
         self.greeting = ""
@@ -128,6 +134,10 @@ class NNTPClient:
         except Exception:
             pass
         try:
+            self.rfile.close()
+        except Exception:
+            pass
+        try:
             self.sock.close()
         except Exception:
             pass
@@ -168,6 +178,10 @@ class NNTPClient:
                 return
             if line.startswith(b".."):
                 line = line[1:]
+            bandwidth.limiter.consume(len(line))
+            bandwidth.meter.add(len(line))
+            if self.on_bytes is not None:
+                self.on_bytes(len(line))
             yield line
 
     # -- group list --------------------------------------------------------
@@ -288,7 +302,7 @@ class NNTPClient:
         """
         code, text = self.command(f"ARTICLE {message_id}")
         if code == 430:
-            raise NNTPError("The article is no longer available on the server.")
+            raise ArticleNotFound("The article is no longer available on the server.")
         if code != 220:
             raise NNTPError(f"The server refused the article request: {text}")
         raw = list(self._raw_lines())

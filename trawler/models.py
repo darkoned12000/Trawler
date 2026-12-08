@@ -1,9 +1,9 @@
 """Qt item models and the grouped/threaded post tree."""
-from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QMimeData, QModelIndex, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 
 from .parsing import common_title, file_category, parse_subject
-from .utils import date_with_age, human_size, normalize_message_id, parse_references
+from .utils import date_with_age, format_duration, human_size, normalize_message_id, parse_references
 
 class GroupModel(QAbstractTableModel):
     HEADERS = ["Newsgroup", "Articles", "Description", "Posting"]
@@ -601,3 +601,113 @@ class PostTreeModel(QAbstractItemModel):
             node.row = row
             if node.children:
                 self._assign_rows(node.children)
+
+
+class QueueModel(QAbstractTableModel):
+    """Rows for the Downloads tab, backed by the queue manager's items."""
+    HEADERS = ["Name", "Size", "Progress", "Speed", "ETA", "Status", "Server"]
+    MIME_TYPE = "application/x-trawler-queue-row"
+    rows_reordered = Signal(int, int)   # source row, target row
+
+    def __init__(self):
+        super().__init__()
+        self._items = []
+
+    def set_items(self, items):
+        self.beginResetModel()
+        self._items = list(items)
+        self.endResetModel()
+
+    def refresh(self):
+        if self._items:
+            self.dataChanged.emit(
+                self.index(0, 0), self.index(len(self._items) - 1, len(self.HEADERS) - 1)
+            )
+
+    def item_at(self, row):
+        return self._items[row]
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._items)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        item = self._items[index.row()]
+        column = index.column()
+        if role == Qt.DisplayRole:
+            if column == 0:
+                return item["name"]
+            if column == 1:
+                return human_size(item["total_bytes"])
+            if column == 2:
+                expected = max(1, item["expected_parts"])
+                if item["total_bytes"]:
+                    progress = item.get("progress_bytes", item["done_bytes"])
+                    percent = min(100, round(100 * progress / item["total_bytes"]))
+                else:
+                    percent = min(100, round(100 * item["done_parts"] / expected))
+                return f"{percent}% ({item['done_parts']:,}/{item['expected_parts']:,})"
+            if column == 3:
+                return f"{item['speed'] / 1024:,.1f} KB/s" if item.get("speed") else "—"
+            if column == 4:
+                return format_duration(item.get("eta", 0))
+            if column == 5:
+                status = item["status"].capitalize()
+                if item["missing_parts"]:
+                    status += f" · {item['missing_parts']:,} missing"
+                return status
+            if column == 6:
+                return item["server"]
+        if role == Qt.TextAlignmentRole and column in (1, 2, 3, 4):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ForegroundRole and column == 5:
+            return {
+                "downloading": QColor("#3f9b55"),
+                "failed": QColor("#c0392b"),
+                "paused": QColor("#8a8f98"),
+                "completed": QColor("#2c7fb8"),
+            }.get(item["status"])
+        if role == Qt.ToolTipRole:
+            return item.get("error") or item.get("temp_path") or item["name"]
+        return None
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.HEADERS[section]
+        return None
+
+    # -- drag to reorder ---------------------------------------------------
+    def flags(self, index):
+        base = super().flags(index)
+        if index.isValid():
+            return base | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
+        return base | Qt.ItemIsDropEnabled
+
+    def supportedDropActions(self):
+        return Qt.MoveAction
+
+    def mimeTypes(self):
+        return [self.MIME_TYPE]
+
+    def mimeData(self, indexes):
+        mime = QMimeData()
+        rows = sorted({index.row() for index in indexes})
+        if rows:
+            mime.setData(self.MIME_TYPE, str(rows[0]).encode())
+        return mime
+
+    def dropMimeData(self, data, action, row, column, parent):
+        if action == Qt.IgnoreAction:
+            return True
+        if not data.hasFormat(self.MIME_TYPE):
+            return False
+        source = int(bytes(data.data(self.MIME_TYPE)).decode())
+        target = row if row != -1 else self.rowCount()
+        if target > source:
+            target -= 1
+        self.rows_reordered.emit(source, target)
+        return True

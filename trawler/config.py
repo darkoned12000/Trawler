@@ -21,6 +21,16 @@ DEFAULT_CONFIG = {
     "username": "",
     "password": "",
     "remember_password": True,
+    "connections": 4,
+    "download_dir": "",
+    "speed_limit_enabled": False,
+    "speed_limit_kb": 0,
+    "schedule_enabled": False,
+    "day_limit_kb": 0,
+    "night_limit_kb": 0,
+    "night_start": "01:00",
+    "night_end": "07:00",
+    "monthly_quota_gb": 0,
     "theme": "system",
 }
 
