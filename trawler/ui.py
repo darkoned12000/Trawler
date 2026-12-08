@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import bandwidth, config
+from . import bandwidth, config, nzb
 from .db import (
     add_bandwidth_usage,
     count_group_headers,
@@ -47,6 +47,8 @@ from .db import (
     load_subscriptions,
     mark_subscription_seen,
     purge_group_headers,
+    queue_items,
+    queue_message_ids,
     server_key,
     set_headers_mark,
     set_subscription,
@@ -66,8 +68,9 @@ from .models import (
     filter_thread_nodes,
 )
 from .parsing import parse_subject
+from .postproc import PostProcessJob
 from .queue import PRIORITY_LEVELS, QueueManager
-from .utils import date_with_age, format_duration, human_size, normalize_message_id
+from .utils import date_with_age, format_duration, human_size, normalize_message_id, safe_filename
 
 FILE_TYPE_FILTERS = [
     ("", "Any type"),
@@ -120,9 +123,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Trawler")
         self.resize(1420, 900)
+        self.setAcceptDrops(True)
         self.job = None
         self.header_job = None
         self.article_job = None
+        self.postprocess_job = None
         self.article_cache = {}
         self.pending_article = None
         self.preview_message_id = None
@@ -138,6 +143,9 @@ class MainWindow(QMainWindow):
         self._bandwidth_timer = QTimer(self)
         self._bandwidth_timer.setInterval(30_000)
         self._bandwidth_timer.timeout.connect(self._bandwidth_tick)
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(15_000)
+        self._watch_timer.timeout.connect(self._scan_watch_folder)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -152,6 +160,7 @@ class MainWindow(QMainWindow):
         self.queue_manager.start()
         self._bandwidth_tick()
         self._bandwidth_timer.start()
+        self._watch_timer.start()
 
     def _build_browse_tab(self):
         page = QWidget()
@@ -1068,6 +1077,8 @@ class MainWindow(QMainWindow):
             read.triggered.connect(lambda: self._load_article_for(node))
         download = menu.addAction("Download")
         download.triggered.connect(lambda: self._start_download(node))
+        export = menu.addAction("Export as NZB…")
+        export.triggered.connect(lambda: self._export_nzb(node))
         menu.addSeparator()
         expand = menu.addAction("Expand all")
         expand.triggered.connect(self.post_tree.expandAll)
@@ -1227,6 +1238,155 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Ready")
 
     # -- queue view --------------------------------------------------------
+    # -- NZB import / export ----------------------------------------------
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        if any(url.toLocalFile().lower().endswith(".nzb") for url in urls):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if path.lower().endswith(".nzb"):
+                self.import_nzb(path)
+        event.acceptProposedAction()
+
+    def _import_nzb_dialog(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Import NZB files", "", "NZB files (*.nzb);;All files (*)"
+        )
+        for path in paths:
+            self.import_nzb(path)
+
+    def import_nzb(self, path):
+        """Queue the files described by an NZB; returns how many were added."""
+        try:
+            files = nzb.parse_nzb(path)
+        except Exception as exc:
+            self._log(f"NZB import failed for {path}: {exc}")
+            return 0
+        if not files:
+            self._log(f"NZB {Path(path).name} contained no downloadable files.")
+            return 0
+        known = queue_message_ids(self._server_key())
+        prepared = []
+        skipped = 0
+        for entry in files:
+            parts = []
+            duplicate = False
+            for segment in entry["segments"]:
+                if segment["message_id"] in known:
+                    duplicate = True
+                    break
+                parts.append({
+                    "message_id": segment["message_id"],
+                    "article": segment["number"],
+                    "number": segment["number"],
+                    "bytes": segment["bytes"],
+                })
+            if duplicate or not parts:
+                skipped += 1
+                continue
+            prepared.append({
+                "name": entry["filename"],
+                "parts": parts,
+                "expected_parts": len(entry["segments"]),
+            })
+        group = files[0]["groups"][0] if files[0]["groups"] else ""
+        added = self.queue_manager.enqueue(prepared, group, self._download_dir(group or None)) if prepared else 0
+        self._log(f"NZB {Path(path).name}: imported {added} file(s), skipped {skipped} duplicate/empty.")
+        if added:
+            self.queue_panel.show()
+            self.toggle_queue_btn.setText("Hide queue")
+        return added
+
+    def _export_nzb(self, node=None):
+        node = node or self.detail_node
+        if node is None:
+            QMessageBox.information(self, "Export NZB", "Select a post or collection first.")
+            return
+        files = nzb.files_from_nodes([node], self.current_group or "")
+        if not files:
+            QMessageBox.information(self, "Export NZB", "The selection has no message-IDs to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export selected as NZB", f"{safe_filename(node.name)}.nzb", "NZB files (*.nzb)"
+        )
+        if not path:
+            return
+        nzb.write_nzb(path, files, title=node.name)
+        self._log(f"Exported {len(files)} file(s) to {path}.")
+
+    def _scan_watch_folder(self):
+        folder = (self.config.get("nzb_watch_folder") or "").strip()
+        if not folder:
+            return
+        directory = Path(folder)
+        if not directory.is_dir():
+            return
+        processed = directory / "imported"
+        for path in sorted(directory.glob("*.nzb")):
+            self._log(f"Watch folder: importing {path.name}…")
+            self.import_nzb(path)
+            try:
+                processed.mkdir(exist_ok=True)
+                path.rename(processed / path.name)
+            except OSError:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+    # -- post-processing ---------------------------------------------------
+    def _batch_finished(self, batch):
+        items = queue_items(self._server_key(), batch)
+        completed = [
+            item for item in items if item["status"] == "completed" and item.get("final_path")
+        ]
+        failed = [item for item in items if item["status"] != "completed"]
+        if not completed:
+            return
+        self._log(
+            f"Batch finished: {len(completed)} file(s) ready"
+            + (f", {len(failed)} failed" if failed else "")
+            + "."
+        )
+        self._start_postprocess([item["final_path"] for item in completed])
+
+    def _postprocess_settings(self):
+        return {
+            "par2_verify": bool(self.config.get("par2_verify", True)),
+            "auto_extract": bool(self.config.get("auto_extract", True)),
+            "delete_after_extract": bool(self.config.get("delete_after_extract", False)),
+            "category_folder": self.config.get("category_folder", ""),
+            "passwords": [
+                password.strip()
+                for password in (self.config.get("archive_passwords") or "").split(",")
+                if password.strip()
+            ],
+            "postprocess_script": self.config.get("postprocess_script", ""),
+        }
+
+    def _start_postprocess(self, paths):
+        settings = self._postprocess_settings()
+        if not any((settings["par2_verify"], settings["auto_extract"], settings["postprocess_script"])):
+            return
+        if self.postprocess_job is not None and self.postprocess_job.isRunning():
+            self._log("Post-processing is already running; skipping this batch.")
+            return
+        self.postprocess_job = PostProcessJob(paths, settings, self)
+        self.postprocess_job.log.connect(self._log)
+        self.postprocess_job.finished_ok.connect(self._postprocess_finished)
+        self.postprocess_job.finished.connect(self._postprocess_done)
+        self.postprocess_job.start()
+
+    def _postprocess_finished(self, summary):
+        for line in summary.splitlines():
+            self._log(f"Post-processing: {line}")
+
+    def _postprocess_done(self):
+        self.postprocess_job = None
+
     def _build_downloads_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -1309,6 +1469,7 @@ class MainWindow(QMainWindow):
         self.queue_manager.items_changed.connect(self._refresh_queue_view)
         self.queue_manager.values_changed.connect(self._refresh_queue_values)
         self.queue_manager.speeds_changed.connect(self._queue_speed_changed)
+        self.queue_manager.batch_finished.connect(self._batch_finished)
         self.queue_manager.log.connect(self._log)
         self.limit_check.toggled.connect(self._limit_changed)
         self.limit_spin.valueChanged.connect(self._limit_changed)
@@ -1468,6 +1629,18 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.cancel_btn)
 
     def _build_menu(self):
+        file_menu = self.menuBar().addMenu("File")
+        import_action = QAction("Import NZB…", self)
+        import_action.triggered.connect(self._import_nzb_dialog)
+        file_menu.addAction(import_action)
+        export_action = QAction("Export selected as NZB…", self)
+        export_action.triggered.connect(self._export_nzb)
+        file_menu.addAction(export_action)
+        file_menu.addSeparator()
+        quit_action = QAction("Quit", self)
+        quit_action.triggered.connect(self.close)
+        file_menu.addAction(quit_action)
+
         # Keep the menu bar clear on the left and place app controls at the far right.
         corner = QWidget(self.menuBar())
         corner_layout = QHBoxLayout(corner)
@@ -1589,7 +1762,13 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
         self.queue_manager.shutdown()
+        if self.postprocess_job and self.postprocess_job.isRunning():
+            if not self.postprocess_job.wait(10000):
+                self.status_label.setText("Waiting for post-processing to stop…")
+                event.ignore()
+                return
         self._bandwidth_timer.stop()
+        self._watch_timer.stop()
         self._flush_usage()
         self._save_config()
         super().closeEvent(event)

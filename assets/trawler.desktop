@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Trawler
+GenericName=Usenet Client
+Comment=Browse Usenet groups and download posts
+Exec=trawler %f
+Icon=internet-news-reader
+Terminal=false
+Categories=Network;News;FileTransfer;
+MimeType=application/x-nzb;x-scheme-handler/nzb;

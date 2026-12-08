@@ -10,10 +10,10 @@ The long-term plan (binary downloads, NZB, PAR2, extraction, search, queueing)
 lives in [`roadmap.md`](roadmap.md). It is the source of truth for what is
 planned versus what exists.
 
-**Current state:** Phases 0 and 1 of the roadmap are implemented – connect,
-list groups, subscribe, fetch and browse headers, read text articles and threads.
-Phase 2.1 (article download) works too: you can download a selected file or
-collection to disk. The download queue (2.2–2.4) is not built yet.
+**Current state:** Phases 0–2 are implemented (connect, browse, download with a
+queue) and Phase 3 is largely in: NZB import/export, PAR2 verification/repair,
+archive extraction and smart post-processing. Items still open are tracked in
+[`roadmap.md`](roadmap.md).
 
 ---
 
@@ -30,6 +30,9 @@ collection to disk. The download queue (2.2–2.4) is not built yet.
 - Persistent download queue with pause/resume, priorities, drag-to-reorder,
   retry of missing parts, disk-space guards and a live speed graph.
 - Global speed limit with a day/night schedule and monthly quota tracking.
+- NZB import (menu, drag & drop, CLI, watch folder) and export from the posts tree.
+- Automatic post-processing: PAR2 verify/repair, deobfuscation from PAR2 metadata,
+  RAR/ZIP/7z extraction with password list, cleanup and category folder.
 - Grouped browsing: multipart parts become one row per file, related files are
   gathered into expandable collections.
 - Threaded text-group view with a plain-text article preview pane.
@@ -193,6 +196,22 @@ warns when the cached group range is unknown.
   not stop downloads.
 - The collapsible **Download queue** strip at the bottom of Browse shows the
   active item's progress; the activity console keeps the full log.
+
+### NZB and post-processing
+
+- **File → Import NZB…** (or drag an `.nzb` onto the window, pass it on the
+  command line, or drop it in the watch folder) queues everything an NZB
+  describes. Duplicate message-IDs already in the queue are skipped.
+- Right-click a post or collection → **Export as NZB…** writes one out again.
+- When a download batch finishes, Trawler can verify/repair it with PAR2,
+  rename obfuscated files from PAR2 metadata, extract RAR/ZIP/7z archives
+  (trying the configured passwords), delete the archives afterwards and move
+  the results to a category folder. Configure it under
+  **Settings → Post-processing**.
+- A post-processing script can run at the end; it receives `TRAWLR_PATH`,
+  `TRAWLR_NAME` and `TRAWLR_STATUS` in its environment.
+- See [`examples/README.md`](examples/README.md) for a longer explanation of
+  NZB/PAR2 and ready-made test data.
 - Progress and a **Cancel** button appear in the status bar; per-part messages
   go to the activity console.
 
@@ -359,14 +378,19 @@ NewsReader/
 │   ├── pool.py              # thread-safe NNTP connection pool
 │   ├── queue.py             # persistent download queue manager
 │   ├── bandwidth.py         # rate limiter, day/night schedule, usage meter
+│   ├── nzb.py               # NZB parsing, writing, merging and export
+│   ├── postproc.py          # PAR2 repair, deobfuscation, extraction, cleanup
 │   ├── nntp.py              # NNTPError, NNTPClient, overview parsing
-│   ├── db.py                # SQLite storage (groups, subscriptions, headers)
+│   ├── db.py                # SQLite storage (groups, subscriptions, headers, queue)
 │   ├── jobs.py              # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
 │   ├── models.py            # group/sidebar/queue models and the posts tree
 │   ├── dialogs.py           # settings, group directory, header fetch dialogs
 │   └── ui.py                # MainWindow and the Browse workspace
 ├── assets/
-│   └── Trawler_Logo.jpeg
+│   ├── Trawler_Logo.jpeg
+│   ├── trawler.desktop      # desktop-entry template for .nzb handling
+│   └── trawler-nzb.xml      # shared-mime-info template for .nzb / nzb: links
+├── examples/                # sample NZB, PAR2 demo set and explanations
 ├── usenet_groups.py         # thin compatibility launcher
 ├── roadmap.md               # feature roadmap and design decisions
 ├── README.md                # this file
@@ -386,6 +410,8 @@ NewsReader/
 | Storage | `trawler/db.py` – `db_connect`, `save_groups`, `load_group_headers`, `save_header_chunk`, `purge_group_headers` |
 | Connections | `trawler/pool.py` – `ConnectionPool` |
 | Queue | `trawler/queue.py` – `QueueManager` |
+| NZB | `trawler/nzb.py` – `parse_nzb`, `build_nzb`, `files_from_nodes`, `merge_files` |
+| Post-processing | `trawler/postproc.py` – `PostProcessJob`, `par2_embedded_files`, `primary_archives`, `extract_command` |
 | Bandwidth | `trawler/bandwidth.py` – `RateLimiter`, `effective_limit_kb`, `UsageMeter` |
 | Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob`, `DownloadJob` |
 | Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel`, `QueueModel` |

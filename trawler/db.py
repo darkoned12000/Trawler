@@ -57,6 +57,10 @@ def db_connect():
         "status TEXT DEFAULT 'queued', error TEXT DEFAULT '', "
         "created TEXT DEFAULT '', updated TEXT DEFAULT '')"
     )
+    queue_columns = {row[1] for row in con.execute("PRAGMA table_info(queue)")}
+    for column, decl in (("batch", "TEXT DEFAULT ''"), ("final_path", "TEXT DEFAULT ''")):
+        if column not in queue_columns:
+            con.execute(f"ALTER TABLE queue ADD COLUMN {column} {decl}")
     con.execute(
         "CREATE TABLE IF NOT EXISTS queue_parts ("
         "queue_id INTEGER NOT NULL, article INTEGER NOT NULL, message_id TEXT NOT NULL, "
@@ -311,22 +315,22 @@ def purge_group_headers(key, group_name):
 # --------------------------------------------------------------------------
 QUEUE_FIELDS = {
     "name", "temp_path", "final_dir", "expected_parts", "total_bytes",
-    "priority", "position", "status", "error",
+    "priority", "position", "status", "error", "batch", "final_path",
 }
 
 
 def queue_insert(server, group_name, name, temp_path, final_dir, expected_parts,
-                 total_bytes, priority, position, parts):
+                 total_bytes, priority, position, parts, batch=""):
     """Add one file to the queue. parts are (article, message_id, part_number, bytes)."""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     con = db_connect()
     with con:
         cursor = con.execute(
             "INSERT INTO queue (server, group_name, name, temp_path, final_dir, expected_parts, "
-            "total_bytes, priority, position, status, created, updated) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+            "total_bytes, priority, position, batch, status, created, updated) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
             (server, group_name, name, temp_path, final_dir, expected_parts,
-             total_bytes, priority, position, now, now),
+             total_bytes, priority, position, batch, now, now),
         )
         queue_id = cursor.lastrowid
         con.executemany(
@@ -338,20 +342,48 @@ def queue_insert(server, group_name, name, temp_path, final_dir, expected_parts,
     return queue_id
 
 
-def queue_items(server):
+def queue_items(server, batch=None):
     con = db_connect()
+    where = "q.server = ?"
+    args = [server]
+    if batch is not None:
+        where += " AND q.batch = ?"
+        args.append(batch)
     cursor = con.execute(
         "SELECT q.*, "
         "(SELECT COUNT(*) FROM queue_parts p WHERE p.queue_id = q.id AND p.status = 'done') AS done_parts, "
         "(SELECT COUNT(*) FROM queue_parts p WHERE p.queue_id = q.id AND p.status = 'missing') AS missing_parts, "
         "(SELECT COALESCE(SUM(p.bytes), 0) FROM queue_parts p WHERE p.queue_id = q.id AND p.status = 'done') AS done_bytes "
-        "FROM queue q WHERE q.server = ? ORDER BY q.priority DESC, q.position ASC, q.id ASC",
-        (server,),
+        f"FROM queue q WHERE {where} ORDER BY q.priority DESC, q.position ASC, q.id ASC",
+        args,
     )
     rows = cursor.fetchall()
     columns = [description[0] for description in cursor.description]
     con.close()
     return [dict(zip(columns, row)) for row in rows]
+
+
+def queue_batch_pending(server, batch):
+    con = db_connect()
+    count = con.execute(
+        "SELECT COUNT(*) FROM queue WHERE server = ? AND batch = ? "
+        "AND status IN ('queued', 'downloading', 'paused')",
+        (server, batch),
+    ).fetchone()[0]
+    con.close()
+    return count
+
+
+def queue_message_ids(server):
+    """Every message-ID already queued for this server (for duplicate checks)."""
+    con = db_connect()
+    rows = con.execute(
+        "SELECT p.message_id FROM queue_parts p JOIN queue q ON q.id = p.queue_id "
+        "WHERE q.server = ?",
+        (server,),
+    ).fetchall()
+    con.close()
+    return {row[0] for row in rows}
 
 
 def queue_parts(queue_id, statuses=None):

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from trawler import bandwidth, config, db, dialogs, nntp, ui
+from trawler import bandwidth, config, db, dialogs, nntp, nzb, ui
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox
 from tests.base import QtTestCase, process_until
@@ -203,6 +203,41 @@ class MainWindowTests(QtTestCase):
         self.assertIn("(88%)", self.win.quota_label.text())
         self.assertIn("quota warning", self.win.log_box.toPlainText())
 
+    def test_import_nzb_queues_files_and_skips_duplicates(self):
+        self.win.queue_manager.set_config(self.win.config)
+        self.win.queue_manager.pause_all()
+        files = [{
+            "subject": '"movie.bin" yEnc (1/2)',
+            "poster": "a@b", "date": 0, "groups": ["alt.ui"],
+            "segments": [
+                {"number": 1, "bytes": 100, "message_id": "<one@test>"},
+                {"number": 2, "bytes": 200, "message_id": "<two@test>"},
+            ],
+            "filename": "movie.bin", "password": "",
+        }]
+        path = Path(self._tmp.name) / "sample.nzb"
+        path.write_bytes(nzb.build_nzb(files))
+        self.assertEqual(self.win.import_nzb(path), 1)
+        self.assertEqual(len(self.win.queue_manager.items), 1)
+        self.assertEqual(self.win.import_nzb(path), 0)  # duplicate message-IDs
+
+    def test_watch_folder_imports_and_moves_nzbs(self):
+        watch = Path(self._tmp.name) / "watch"
+        watch.mkdir()
+        path = watch / "drop.nzb"
+        path.write_bytes(nzb.build_nzb([{
+            "subject": '[1/1] - "watched.bin" yEnc (1/1)',
+            "poster": "a@b", "date": 0, "groups": ["alt.ui"],
+            "segments": [{"number": 1, "bytes": 10, "message_id": "<watched@test>"}],
+            "filename": "watched.bin", "password": "",
+        }]))
+        self.win.queue_manager.pause_all()
+        self.win.config["nzb_watch_folder"] = str(watch)
+        self.win._scan_watch_folder()
+        self.assertEqual(len(self.win.queue_manager.items), 1)
+        self.assertFalse(path.exists())
+        self.assertTrue((watch / "imported" / "drop.nzb").exists())
+
     def test_activity_log_records_actions(self):
         self.win._subscribe_name("alt.ui")
         self.assertIn("Subscribed to alt.ui", self.win.log_box.toPlainText())
@@ -325,6 +360,17 @@ class ServerSettingsDialogTests(QtTestCase):
         dialog = dialogs.ServerSettingsDialog({"connections": 7}, "system")
         self.assertEqual(dialog.connections.value(), 7)
         self.assertEqual(dialog.get_config()["connections"], 7)
+
+    def test_postprocessing_settings(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "nzb_watch_folder": "/tmp/watch", "par2_verify": False,
+            "category_folder": "/tmp/cat", "archive_passwords": "a,b",
+        }, "system")
+        saved = dialog.get_config()
+        self.assertEqual(saved["nzb_watch_folder"], "/tmp/watch")
+        self.assertFalse(saved["par2_verify"])
+        self.assertEqual(saved["category_folder"], "/tmp/cat")
+        self.assertEqual(saved["archive_passwords"], "a,b")
 
     def test_bandwidth_settings(self):
         dialog = dialogs.ServerSettingsDialog({

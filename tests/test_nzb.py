@@ -1,0 +1,89 @@
+"""NZB parsing, writing, merging and building from cached posts."""
+import unittest
+
+from trawler import models, nzb
+
+SAMPLE = b"""<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head><meta type="title">Sample release</meta></head>
+  <file poster="poster@example.com" date="1700000000" subject="&quot;sample.rar&quot; yEnc (1/2)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="500" number="1">part1@example.com</segment>
+      <segment bytes="400" number="2">&lt;part2@example.com&gt;</segment>
+    </segments>
+    <attributes>
+      <attribute type="filename">sample.rar</attribute>
+      <attribute type="password">secret</attribute>
+    </attributes>
+  </file>
+</nzb>"""
+
+
+def header(article, subject, message_id, size=100, ts=100):
+    return {
+        "article": article, "subject": subject, "author": "a@b",
+        "date": "Mon, 07 Dec 2026 10:00:00 +0000", "timestamp": ts,
+        "bytes": size, "message_id": message_id, "lines": 1,
+        "seen": 0, "bookmarked": 0, "references": "",
+    }
+
+
+class ParseTests(unittest.TestCase):
+    def test_parse_sample(self):
+        files = nzb.parse_nzb(SAMPLE)
+        self.assertEqual(len(files), 1)
+        entry = files[0]
+        self.assertEqual(entry["filename"], "sample.rar")
+        self.assertEqual(entry["password"], "secret")
+        self.assertEqual(entry["groups"], ["alt.binaries.test"])
+        self.assertEqual([segment["number"] for segment in entry["segments"]], [1, 2])
+        self.assertEqual(entry["segments"][0]["message_id"], "<part1@example.com>")
+        self.assertEqual(entry["segments"][1]["message_id"], "<part2@example.com>")
+        self.assertEqual(files.title, "Sample release")
+
+    def test_missing_filename_falls_back_to_subject(self):
+        files = nzb.parse_nzb(
+            b'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
+            b'<file subject="[01/02] - &quot;Fallback.bin&quot; yEnc (1/2)">'
+            b'<segments><segment bytes="1" number="1">x@y</segment></segments></file></nzb>'
+        )
+        self.assertEqual(files[0]["filename"], "Fallback.bin")
+        self.assertEqual(files[0]["segments"][0]["message_id"], "<x@y>")
+
+
+class WriteTests(unittest.TestCase):
+    def test_roundtrip(self):
+        files = nzb.parse_nzb(SAMPLE)
+        again = nzb.parse_nzb(nzb.build_nzb(files, title="Roundtrip"))
+        self.assertEqual(len(again), 1)
+        self.assertEqual(again[0]["segments"], files[0]["segments"])
+        self.assertEqual(again.title, "Roundtrip")
+
+    def test_merge_dedupes(self):
+        files = nzb.parse_nzb(SAMPLE)
+        self.assertEqual(len(nzb.merge_files(files, files)), 1)
+
+    def test_split(self):
+        files = nzb.parse_nzb(SAMPLE) * 5
+        chunks = nzb.split_files(files, 2)
+        self.assertEqual([len(chunk) for chunk in chunks], [2, 2, 1])
+
+
+class FromNodesTests(unittest.TestCase):
+    def test_files_from_collection(self):
+        headers = [
+            header(1, '"movie.rar" yEnc (1/2)', "<m1>", size=100),
+            header(2, '"movie.rar" yEnc (2/2)', "<m2>", size=200),
+        ]
+        roots = models.build_post_nodes(headers, "alt.binaries.test")
+        files = nzb.files_from_nodes(roots, "alt.binaries.test")
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["filename"], "movie.rar")
+        self.assertEqual([segment["message_id"] for segment in files[0]["segments"]], ["<m1>", "<m2>"])
+        self.assertEqual(files[0]["groups"], ["alt.binaries.test"])
+        self.assertEqual(files[0]["subject"], '"movie.rar" yEnc (1/2)')
+
+
+if __name__ == "__main__":
+    unittest.main()

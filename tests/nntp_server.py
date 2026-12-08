@@ -153,6 +153,8 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
             lines = [f"{n} {articles[n].get(key, '')}" for n in sorted(articles) if start <= n <= end]
             return "225 headers follow", lines
         if command == "ARTICLE":
+            if delay:
+                time.sleep(delay)
             number = None
             wanted = arg.strip()
             for n, article in articles.items():
@@ -190,6 +192,7 @@ class FakeNNTPServer(threading.Thread):
         self._socket = socket.socket()
         self._socket.bind(("127.0.0.1", 0))
         self._socket.listen()
+        self._socket.settimeout(0.2)
         self.port = self._socket.getsockname()[1]
         self._running = True
         self._greetings = list(greetings or [])
@@ -206,6 +209,8 @@ class FakeNNTPServer(threading.Thread):
         while self._running:
             try:
                 connection, _ = self._socket.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 return
             threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
@@ -246,9 +251,17 @@ class FakeNNTPServer(threading.Thread):
     def stop(self):
         self._running = False
         try:
+            # Wake a thread blocked in accept() so it sees _running = False.
+            with socket.create_connection(("127.0.0.1", self.port), timeout=0.5):
+                pass
+        except OSError:
+            pass
+        try:
             self._socket.close()
         except OSError:
             pass
+        if self.is_alive():
+            self.join(timeout=1)
 
     def __enter__(self):
         self.start()

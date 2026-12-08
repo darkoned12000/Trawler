@@ -56,3 +56,14 @@ class QtTestCase(DatabaseTestCase):
     def setUp(self):
         super().setUp()
         self.app = ensure_app()
+
+    def tearDown(self):
+        # Parentless dialogs stay registered with QApplication after the test
+        # ends; deleting them here avoids a crash during interpreter shutdown.
+        from PySide6.QtCore import QEvent
+        for widget in self.app.topLevelWidgets():
+            widget.close()
+            widget.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.app.processEvents()
+        super().tearDown()

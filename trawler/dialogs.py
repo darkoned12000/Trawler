@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from .jobs import ServerJob
 from .models import GroupModel
+from .postproc import find_tool
 
 class ServerSettingsDialog(QDialog):
     activity = Signal(str)  # forwarded to the main activity console
@@ -96,8 +97,22 @@ class ServerSettingsDialog(QDialog):
         )
         downloads_note.setWordWrap(True)
         downloads_form.addRow(downloads_note)
+        watch_row = QHBoxLayout()
+        self.nzb_watch_folder = QLineEdit(self.config.get("nzb_watch_folder", ""))
+        self.nzb_watch_folder.setPlaceholderText("Optional folder to auto-import .nzb files from")
+        self.watch_browse = QPushButton("Browse…")
+        watch_row.addWidget(self.nzb_watch_folder, 1)
+        watch_row.addWidget(self.watch_browse)
+        downloads_form.addRow("NZB watch folder", watch_row)
+        watch_note = QLabel(
+            "New .nzb files dropped in this folder are imported and moved to an "
+            "'imported' subfolder."
+        )
+        watch_note.setWordWrap(True)
+        downloads_form.addRow(watch_note)
         tabs.addTab(downloads_page, "Downloads")
         self.download_browse.clicked.connect(self._choose_download_dir)
+        self.watch_browse.clicked.connect(lambda: self._choose_folder(self.nzb_watch_folder))
 
         bandwidth_page = QWidget()
         bandwidth_form = QFormLayout(bandwidth_page)
@@ -149,6 +164,48 @@ class ServerSettingsDialog(QDialog):
         bandwidth_form.addRow(quota_note)
         tabs.addTab(bandwidth_page, "Bandwidth")
 
+        post_page = QWidget()
+        post_form = QFormLayout(post_page)
+        self.par2_verify = QCheckBox("Verify and repair with PAR2 when .par2 files are present")
+        self.par2_verify.setChecked(bool(self.config.get("par2_verify", True)))
+        self.auto_extract = QCheckBox("Extract archives automatically")
+        self.auto_extract.setChecked(bool(self.config.get("auto_extract", True)))
+        self.delete_after_extract = QCheckBox("Delete archives and PAR2 files after successful extraction")
+        self.delete_after_extract.setChecked(bool(self.config.get("delete_after_extract", False)))
+        post_form.addRow("", self.par2_verify)
+        post_form.addRow("", self.auto_extract)
+        post_form.addRow("", self.delete_after_extract)
+
+        category_row = QHBoxLayout()
+        self.category_folder = QLineEdit(self.config.get("category_folder", ""))
+        self.category_folder.setPlaceholderText("Optional folder for extracted files")
+        self.category_browse = QPushButton("Browse…")
+        category_row.addWidget(self.category_folder, 1)
+        category_row.addWidget(self.category_browse)
+        post_form.addRow("Move extracted to", category_row)
+
+        self.archive_passwords = QLineEdit(self.config.get("archive_passwords", ""))
+        self.archive_passwords.setPlaceholderText("Comma-separated passwords to try")
+        post_form.addRow("Archive passwords", self.archive_passwords)
+
+        script_row = QHBoxLayout()
+        self.postprocess_script = QLineEdit(self.config.get("postprocess_script", ""))
+        self.postprocess_script.setPlaceholderText("Optional script run after post-processing")
+        self.script_browse = QPushButton("Browse…")
+        script_row.addWidget(self.postprocess_script, 1)
+        script_row.addWidget(self.script_browse)
+        post_form.addRow("Post-processing script", script_row)
+        tools = ", ".join(
+            f"{name}: {'found' if find_tool(name) else 'missing'}"
+            for name in ("par2", "7z", "unrar", "unzip")
+        )
+        tools_label = QLabel(f"External tools – {tools}")
+        tools_label.setWordWrap(True)
+        post_form.addRow(tools_label)
+        tabs.addTab(post_page, "Post-processing")
+        self.category_browse.clicked.connect(lambda: self._choose_folder(self.category_folder))
+        self.script_browse.clicked.connect(self._choose_script)
+
         appearance_page = QWidget()
         appearance_form = QFormLayout(appearance_page)
         self.theme = QComboBox()
@@ -193,6 +250,20 @@ class ServerSettingsDialog(QDialog):
         if folder:
             self.download_dir.setText(folder)
 
+    def _choose_folder(self, line_edit):
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose folder", line_edit.text() or str(Path.home())
+        )
+        if folder:
+            line_edit.setText(folder)
+
+    def _choose_script(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose post-processing script", str(Path.home())
+        )
+        if path:
+            self.postprocess_script.setText(path)
+
     def get_config(self):
         return {
             "host": self.host.text().strip(),
@@ -211,6 +282,13 @@ class ServerSettingsDialog(QDialog):
             "night_start": self.night_start.time().toString("HH:mm"),
             "night_end": self.night_end.time().toString("HH:mm"),
             "monthly_quota_gb": self.monthly_quota_gb.value(),
+            "nzb_watch_folder": self.nzb_watch_folder.text().strip(),
+            "par2_verify": self.par2_verify.isChecked(),
+            "auto_extract": self.auto_extract.isChecked(),
+            "delete_after_extract": self.delete_after_extract.isChecked(),
+            "category_folder": self.category_folder.text().strip(),
+            "archive_passwords": self.archive_passwords.text().strip(),
+            "postprocess_script": self.postprocess_script.text().strip(),
         }
 
     def _run_job(self, mode):

@@ -94,6 +94,19 @@ class QueueManagerTests(QtTestCase):
         self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "completed"), self.item())
         self.assertEqual((Path(self._tmp.name) / "downloads" / "movie.bin").read_bytes(), data)
 
+    def test_batch_finished_fires_once(self):
+        data = b"x" * 500
+        articles, parts = yenc_multipart(data, chunk=200)
+        self.start(articles)
+        batches = []
+        self.manager.batch_finished.connect(batches.append)
+        self.manager.enqueue([
+            {"name": "a.bin", "parts": [dict(part) for part in parts[:2]], "expected_parts": 2},
+            {"name": "b.bin", "parts": [dict(part) for part in parts[2:]], "expected_parts": 1},
+        ], "alt.test")
+        self.assertTrue(process_until(self.app, lambda: len(batches) == 1, timeout=10), batches)
+        self.assertTrue(all(item["status"] == "completed" for item in self.manager.items))
+
     def test_priority_and_manual_reordering(self):
         articles, parts = yenc_multipart(b"abc")
         self.start(articles)

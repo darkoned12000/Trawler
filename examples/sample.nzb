@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+    <meta type="title">Trawler example (fake message-IDs)</meta>
+  </head>
+  <file poster="example@trawler.invalid" date="1765000000" subject="&quot;example.bin&quot; yEnc (1/2)">
+    <groups>
+      <group>alt.binaries.test</group>
+    </groups>
+    <segments>
+      <segment bytes="700000" number="1">example-part1@trawler.invalid</segment>
+      <segment bytes="300000" number="2">example-part2@trawler.invalid</segment>
+    </segments>
+    <attributes>
+      <attribute type="filename">example.bin</attribute>
+    </attributes>
+  </file>
+</nzb>

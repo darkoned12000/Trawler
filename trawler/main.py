@@ -16,4 +16,7 @@ def main(argv=None):
     app.setApplicationDisplayName(config.APP_TITLE)
     window = MainWindow()
     window.show()
+    for argument in (argv if argv is not None else sys.argv)[1:]:
+        if str(argument).lower().endswith(".nzb"):
+            window.import_nzb(argument)
     return app.exec()

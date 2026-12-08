@@ -1,6 +1,7 @@
 """Persistent download queue: scheduling, pause/resume and speed tracking."""
 import shutil
 import time
+import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -20,6 +21,7 @@ class QueueManager(QObject):
     items_changed = Signal()                 # rows added/removed/status changed
     values_changed = Signal()                # progress / speed / ETA
     speeds_changed = Signal(float, float)    # item speed, global speed
+    batch_finished = Signal(str)             # every item of this enqueue batch is done
     log = Signal(str)
 
     def __init__(self, config, parent=None):
@@ -29,6 +31,7 @@ class QueueManager(QObject):
         self.items = []
         self.job = None
         self.active_id = None
+        self._active_batch = None
         self._paused_all = False
         self._last_sample = {}
         self.speed_history = []
@@ -100,9 +103,10 @@ class QueueManager(QObject):
         return self._active_item()
 
     # -- adding work -------------------------------------------------------
-    def enqueue(self, files, group_name="", download_dir=None):
+    def enqueue(self, files, group_name="", download_dir=None, batch=None):
         final_dir = Path(download_dir) if download_dir else self._default_dir()
         position = max((item["position"] for item in self.items), default=-1) + 1
+        batch = batch or uuid.uuid4().hex[:12]
         added = 0
         for file in files:
             parts = [
@@ -116,7 +120,7 @@ class QueueManager(QObject):
                 self.server, group_name, name, "", str(final_dir),
                 max(file.get("expected_parts") or 0, len(parts)),
                 sum(part[3] for part in parts),
-                1, position, parts,
+                1, position, parts, batch=batch,
             )
             temp_path = final_dir / INCOMPLETE_FOLDER / str(queue_id) / name
             db.queue_update(queue_id, temp_path=str(temp_path))
@@ -164,6 +168,7 @@ class QueueManager(QObject):
         item["status"] = "downloading"
         db.queue_update(item["id"], status="downloading", error="")
         self.active_id = item["id"]
+        self._active_batch = item.get("batch") or ""
         item["live_bytes"] = 0
         item["run_start_bytes"] = item["done_bytes"]
         item["progress_bytes"] = item["done_bytes"]
@@ -252,7 +257,11 @@ class QueueManager(QObject):
             return  # an old job finishing after a server change
         self.job = None
         self.active_id = None
+        batch = self._active_batch
+        self._active_batch = None
         self.values_changed.emit()
+        if batch and db.queue_batch_pending(self.server, batch) == 0:
+            self.batch_finished.emit(batch)
         self._maybe_start()
 
     # -- item outcomes -----------------------------------------------------
@@ -269,7 +278,7 @@ class QueueManager(QObject):
         except OSError as exc:
             self._fail(item, f"Downloaded, but could not move the file: {exc}")
             return
-        db.queue_update(item["id"], status="completed", error="")
+        db.queue_update(item["id"], status="completed", error="", final_path=str(destination))
         item["status"] = "completed"
         item["error"] = ""
         self.log.emit(f"Saved {destination}.")

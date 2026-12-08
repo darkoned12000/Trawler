@@ -159,39 +159,39 @@ Known small items from Phase 0:
 
 ---
 
-## Phase 3 — NZB support and post-processing ⬜
+## Phase 3 — NZB support and post-processing 🚧
 
 **Milestone:** open an NZB file and have the result verified and extracted automatically.
 
 ### 3.1 NZB
-- ⬜ Import `.nzb` files (drag and drop, File → Open, command-line argument)
-- ⬜ Register as the default handler for `.nzb` files and `nzb:` links (desktop entry + MIME type)
-- ⬜ Export selected header-list items as an NZB file
-- ⬜ Watch folder: auto-import NZBs dropped into a chosen directory
-- ⬜ Merge multiple NZBs, split large ones, and detect duplicates already in the queue or history
+- ✅ Import `.nzb` files (drag and drop, File → Open, command-line argument)
+- 🚧 Register as the default handler for `.nzb` files and `nzb:` links (desktop entry + MIME type) – template files in `assets/`, install step pending
+- ✅ Export selected header-list items as an NZB file
+- ✅ Watch folder: auto-import NZBs dropped into a chosen directory
+- 🚧 Merge multiple NZBs, split large ones, and detect duplicates already in the queue or history (import merges and dedupes by message-ID; the split helper has no UI yet)
 
 ### 3.2 PAR2
-- ⬜ Detect `.par2` files in a download and prioritize them correctly (download index par2 first, extra recovery blocks only when needed)
-- ⬜ Verify with `par2` (par2cmdline or par2cmdline-turbo / multipar-equivalent)
-- ⬜ Repair automatically when blocks are missing; fetch just enough extra recovery volumes
-- ⬜ Clear status display: verified / repaired / unrepairable
+- 🚧 Detect `.par2` files in a download and prioritize them correctly (download index par2 first, extra recovery blocks only when needed) – the index is used first; fetching more recovery blocks on demand is not implemented
+- ✅ Verify with `par2` (par2cmdline or par2cmdline-turbo / multipar-equivalent)
+- 🚧 Repair automatically when blocks are missing; fetch just enough extra recovery volumes – repair works with the volumes already downloaded
+- 🚧 Clear status display: verified / repaired / unrepairable (reported in the activity console and post-processing summary)
 
 ### 3.3 Extraction
-- ⬜ Extract RAR (`unrar`/`unrar-free`/`7z`), ZIP, 7z, and split archives
-- ⬜ Password-protected archives: try a user-managed password list and NZB-embedded passwords
-- ⬜ Detect missing external tools and show how to install them
-- ⬜ Delete archives and par2 files after success (configurable)
-- ⬜ Move final files to a category-specific folder
+- ✅ Extract RAR (`unrar`/`unrar-free`/`7z`), ZIP, 7z, and split archives
+- 🚧 Password-protected archives: try a user-managed password list and NZB-embedded passwords (password list done; embedded passwords are parsed but not passed through yet)
+- ✅ Detect missing external tools and show how to install them
+- ✅ Delete archives and par2 files after success (configurable)
+- ✅ Move final files to a category-specific folder
 - 💡 Quarantine folder: extract and inspect first, move files to the final folder only after verification passes
 
 ### 3.4 Smart handling
-- ⬜ **Deobfuscation:** rename files with randomized names using par2 metadata or archive contents
-- ⬜ Sanitize file names (illegal characters, length limits)
-- ⬜ Detect and flag suspicious executables or fake archives before extraction
+- ✅ **Deobfuscation:** rename files with randomized names using par2 metadata or archive contents
+- ✅ Sanitize file names (illegal characters, length limits)
+- ✅ Detect and flag suspicious executables or fake archives before extraction
 - 💡 Pre-flight checks: warn about suspicious extensions inside archives, password-protected files with no known password, or sizes that do not match the claimed content
 - 💡 Optional antivirus hook (e.g. `clamscan`) on extracted files before moving them to their final folder
-- ⬜ Duplicate detection (same release downloaded before, even if the file name changed – compare size and part counts)
-- ⬜ Post-processing scripts: run a user script after completion with environment variables (path, name, status)
+- ✅ Duplicate detection (same release downloaded before, even if the file name changed – compare size and part counts)
+- ✅ Post-processing scripts: run a user script after completion with environment variables (path, name, status)
 
 ---
 
@@ -328,6 +328,8 @@ trawler/
   pool.py        # thread-safe NNTP connection pool (limit, reuse, reconnect)
   queue.py       # persistent download queue manager (scheduling, pause/resume)
   bandwidth.py   # global rate limiter, day/night schedule and usage meter
+  nzb.py         # NZB parsing, writing, merging and building from headers
+  postproc.py    # PAR2 verify/repair, deobfuscation, extraction and cleanup
   models.py      # GroupModel, SubscriptionModel, PostNode, PostTreeModel, QueueModel
   jobs.py        # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
   dialogs.py     # ServerSettingsDialog, GroupDirectoryDialog, HeaderFetchDialog

@@ -31,6 +31,13 @@ DEFAULT_CONFIG = {
     "night_start": "01:00",
     "night_end": "07:00",
     "monthly_quota_gb": 0,
+    "nzb_watch_folder": "",
+    "par2_verify": True,
+    "auto_extract": True,
+    "delete_after_extract": False,
+    "category_folder": "",
+    "archive_passwords": "",
+    "postprocess_script": "",
     "theme": "system",
 }
 
