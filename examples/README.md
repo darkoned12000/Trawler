@@ -72,6 +72,25 @@ Trawler does this automatically after a download batch finishes (Settings →
 Post-processing → "Verify and repair with PAR2"). The console shows
 `PAR2: all files verified`, `repair successful` or `repair failed`.
 
+## Search and indexers
+
+Trawler's global search box (top of the Browse tab) searches every cached
+header with SQLite FTS5, and can also query Newznab indexers. To try the
+indexer flow without an account, run the bundled fake indexer:
+
+```sh
+python3 examples/fake_indexer.py        # http://127.0.0.1:8089
+```
+
+Then add it under **Settings → Indexers** (name `Fake`, URL
+`http://127.0.0.1:8089`, any API key), type a word in the global search box and
+press **Enter**. The fake indexer returns one result per query; its Download
+fetches `sample.nzb` (fake message-IDs, so the actual download will fail, but
+the search → NZB → queue path is exercised).
+
+Saved searches live under **Saved ▾** next to the search box; entries show how
+many new matches arrived since you last opened them.
+
 ## Archives
 
 When a batch contains `.rar`, `.zip` or `.7z` files, Trawler can extract them

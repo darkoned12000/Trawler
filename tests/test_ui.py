@@ -172,6 +172,106 @@ class MainWindowTests(QtTestCase):
         self.app.processEvents()
         self.assertEqual(self.win.group_search.text(), "alt.ui")
 
+    def test_global_search_across_groups_and_back(self):
+        db.save_groups(self.key, [("alt.one", 1, "", "y", 1, 1), ("alt.two", 1, "", "y", 1, 1)])
+        db.save_header_chunk(self.key, "alt.one", [
+            nntp.header_record(1, "Needle in one", "a@b", "Mon, 07 Dec 2026 10:00:00 +0000", "<a>", "", 10, 1),
+        ], 1)
+        db.save_header_chunk(self.key, "alt.two", [
+            nntp.header_record(1, "Needle in two", "c@d", "Mon, 07 Dec 2026 10:01:00 +0000", "<b>", "", 20, 1),
+        ], 1)
+        self.win._load_group_cache()
+        self.win.global_search.setText("needle")
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 2)
+        self.assertIn("Search", self.win.posts_title.text())
+
+        self.win._show_group("alt.one")
+        self.win._clear_global_search()
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertIn("Posts", self.win.posts_title.text())
+
+    def test_indexer_result_node_details(self):
+        result = {
+            "title": "Some.Release", "size": 1024, "pubdate": "Mon, 07 Dec 2026 10:00:00 +0000",
+            "timestamp": 100, "group": "alt.binaries.test", "nzb_url": "http://x/get.nzb",
+            "category": "Movies", "indexer": "Test",
+        }
+        node = self.win._indexer_node(result)
+        self.win._show_node_details(node)
+        self.assertTrue(self.win.download_btn.isEnabled())
+        self.assertFalse(self.win.read_article_btn.isEnabled())
+        self.assertIn("Indexer result", self.win.detail_body.text())
+
+    def test_import_nzb_from_bytes(self):
+        self.win.queue_manager.set_config(self.win.config)
+        self.win.queue_manager.pause_all()
+        data = nzb.build_nzb([{
+            "subject": '"memory.bin" yEnc (1/1)', "poster": "a@b", "date": 0,
+            "groups": ["alt.ui"], "filename": "memory.bin", "password": "",
+            "segments": [{"number": 1, "bytes": 10, "message_id": "<memory@test>"}],
+        }])
+        self.assertEqual(self.win.import_nzb(data, label="memory.nzb"), 1)
+
+    def test_apply_saved_search(self):
+        db.save_search(self.key, "needle", "needle", "", 0, 0, 0, 0)
+        search = db.load_searches(self.key)[0]
+        self.win._apply_saved_search(search)
+        self.assertEqual(self.win.global_search.text(), "needle")
+
+    def test_regex_global_search(self):
+        db.save_groups(self.key, [("alt.one", 2, "", "y", 2, 1)])
+        db.save_header_chunk(self.key, "alt.one", [
+            nntp.header_record(1, "Linux.ISO.2026", "a@b", "Mon, 07 Dec 2026 10:00:00 +0000", "<a>", "", 10, 1),
+            nntp.header_record(2, "Holiday.Album", "c@d", "Mon, 07 Dec 2026 10:01:00 +0000", "<b>", "", 20, 1),
+        ], 2)
+        self.win._load_group_cache()
+        self.win.regex_check.setChecked(True)
+        self.win.global_search.setText(r"Linux\.(ISO|Movie)")
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+
+    def test_smart_search_interprets_size_and_type(self):
+        db.save_groups(self.key, [("alt.one", 2, "", "y", 2, 1)])
+        db.save_header_chunk(self.key, "alt.one", [
+            nntp.header_record(1, "Movie.Small.mkv", "a@b", "Mon, 07 Dec 2026 10:00:00 +0000", "<a>", "", 10_000_000, 1),
+            nntp.header_record(2, "Movie.Big.mkv", "a@b", "Mon, 07 Dec 2026 10:01:00 +0000", "<b>", "", 2_000_000_000, 1),
+        ], 2)
+        self.win._load_group_cache()
+        self.win.smart_check.setChecked(True)
+        self.win.global_search.setText("movie over 1 GB")
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertEqual(self.win.post_model.roots()[0].name, "Movie.Big.mkv")
+
+    def test_category_mode_shows_indexer_results(self):
+        result = {
+            "title": "Category.Result", "size": 1024, "pubdate": "",
+            "timestamp": 0, "group": "alt.binaries.test", "nzb_url": "http://x/1.nzb",
+            "category": "Movies", "indexer": "Test",
+        }
+        self.win.indexer_results = [result]
+        self.win.indexer_results_query = ""
+        self.win.category_label = "Movies"
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertEqual(self.win.post_model.roots()[0].kind, "indexer")
+
+    def test_release_metadata_is_shown(self):
+        self.assertIn("Some Movie (2018)", self.win._release_line("Some.Movie.2018.1080p.mkv"))
+        self.assertEqual(self.win._release_line(""), "")
+
+    def test_fetch_dialog_is_spacious(self):
+        dialog = dialogs.HeaderFetchDialog("alt.test", 1_047_672, 16, 1_047_672, 0)
+        dialog.show()
+        self.app.processEvents()
+        self.assertGreaterEqual(dialog.minimumWidth(), 700)
+        self.assertGreaterEqual(
+            dialog.info_label.height(), dialog.info_label.heightForWidth(dialog.info_label.width())
+        )
+        dialog.close()
+
     def test_column_widths_are_interactive_and_remembered(self):
         header = self.win.post_tree.header()
         for column in range(self.win.post_model.columnCount()):
@@ -383,6 +483,19 @@ class ServerSettingsDialogTests(QtTestCase):
         self.assertEqual(saved["day_limit_kb"], 1500)
         self.assertEqual(saved["night_start"], "23:30")
         self.assertEqual(saved["monthly_quota_gb"], 50)
+
+    def test_indexer_settings(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "indexers": [{"name": "A", "url": "https://a.example", "api_key": "k"}],
+        }, "system")
+        self.assertEqual(dialog.get_config()["indexers"][0]["url"], "https://a.example")
+        dialog.indexer_name.setText("B")
+        dialog.indexer_url.setText("https://b.example")
+        dialog.indexer_key.setText("k2")
+        dialog._add_indexer()
+        entries = dialog.get_config()["indexers"]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[1]["name"], "B")
 
 
 class HeaderFetchDialogTests(QtTestCase):

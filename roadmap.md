@@ -3,7 +3,7 @@
 **Name:** Trawler (decided 2026-12-07; logo in `assets/Trawler_Logo.jpeg`)
 **Goal:** A simple, GUI-first Usenet binary downloader for Linux in the spirit of GrabIt: add a server, browse or search groups, click a post, download the files. No web UI, no separate indexer setup required for basic use.
 **Stack (current):** Python 3.9+, PySide6 (Qt 6), SQLite, custom NNTP client (`nntplib` was removed in Python 3.13).
-**Last updated:** 2026-12-07
+**Last updated:** 2026-12-08
 
 Legend: ✅ done · 🚧 in progress · ⬜ planned · 💡 idea / maybe
 
@@ -195,20 +195,20 @@ Known small items from Phase 0:
 
 ---
 
-## Phase 4 — Search ⬜
+## Phase 4 — Search 🚧
 
 **Milestone:** find content without manually browsing groups.
 
-- ⬜ **Local header search** across all cached groups (SQLite FTS5 full-text index)
-- ⬜ Saved searches with a "new results" badge
-- ⬜ Search filters: group, size, age, completion, file type
-- ⬜ **Indexer support (Newznab API):** add one or more indexers (URL + API key), search by text or category, download NZBs straight into the queue
-- ⬜ Combined results from several indexers and local headers, deduplicated
+- ✅ **Local header search** across all cached groups (SQLite FTS5 full-text index)
+- ✅ Saved searches with a "new results" badge
+- ✅ Search filters: group, size, age, completion, file type
+- ✅ **Indexer support (Newznab API):** add one or more indexers (URL + API key), search by text or category, download NZBs straight into the queue
+- ✅ Combined results from several indexers and local headers, deduplicated
 - ⬜ Optional integration with a provider's search service if one exists
-- ⬜ Category browsing (video, audio, books, software) with the standard Newznab category tree
-- 💡 Metadata lookups (title, year, cover art) for recognized releases
-- 💡 Regex search mode for power users
-- 💡 Natural-language search: turn "linux ISO from last week over 1 GB" into filters
+- ✅ Category browsing (video, audio, books, software) with the standard Newznab category tree
+- 🚧 Metadata lookups (title, year, cover art) for recognized releases – title/year parsed locally; cover art needs an online provider
+- ✅ Regex search mode for power users
+- ✅ Natural-language search: turn "linux ISO from last week over 1 GB" into filters
 - 💡 Saved watches: desktop notification when a new post matches a saved search
 
 ---
@@ -330,6 +330,7 @@ trawler/
   bandwidth.py   # global rate limiter, day/night schedule and usage meter
   nzb.py         # NZB parsing, writing, merging and building from headers
   postproc.py    # PAR2 verify/repair, deobfuscation, extraction and cleanup
+  indexers.py    # Newznab client (search results, NZB retrieval)
   models.py      # GroupModel, SubscriptionModel, PostNode, PostTreeModel, QueueModel
   jobs.py        # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
   dialogs.py     # ServerSettingsDialog, GroupDirectoryDialog, HeaderFetchDialog

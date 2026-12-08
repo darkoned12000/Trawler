@@ -10,10 +10,11 @@ The long-term plan (binary downloads, NZB, PAR2, extraction, search, queueing)
 lives in [`roadmap.md`](roadmap.md). It is the source of truth for what is
 planned versus what exists.
 
-**Current state:** Phases 0–2 are implemented (connect, browse, download with a
-queue) and Phase 3 is largely in: NZB import/export, PAR2 verification/repair,
-archive extraction and smart post-processing. Items still open are tracked in
-[`roadmap.md`](roadmap.md).
+**Current state:** Phases 0–3 are implemented (connect, browse, download with a
+queue, NZB/PAR2/extraction) and Phase 4 is implemented except an optional
+provider search service: full-text local search, regex/smart modes, saved
+searches, category browsing and Newznab indexers. Items still open are tracked
+in [`roadmap.md`](roadmap.md).
 
 ---
 
@@ -33,6 +34,8 @@ archive extraction and smart post-processing. Items still open are tracked in
 - NZB import (menu, drag & drop, CLI, watch folder) and export from the posts tree.
 - Automatic post-processing: PAR2 verify/repair, deobfuscation from PAR2 metadata,
   RAR/ZIP/7z extraction with password list, cleanup and category folder.
+- Full-text local search over every cached header, saved searches with new-result
+  badges, and Newznab indexer support (search by text or category, fetch NZBs).
 - Grouped browsing: multipart parts become one row per file, related files are
   gathered into expandable collections.
 - Threaded text-group view with a plain-text article preview pane.
@@ -94,7 +97,7 @@ QT_QPA_PLATFORM=offscreen python3 -m trawler
 ## First-time setup
 
 1. Click **Settings** in the top-right corner and choose **Preferences…**.
-2. On the **Server** tab, enter:
+2. In the **Server** section, enter:
    - **Server address** – e.g. `news.yourprovider.com`
    - **Port** – usually `563` with SSL, or `119` without
    - **Use SSL/TLS** – keep checked unless your provider says otherwise
@@ -164,6 +167,27 @@ warns when the cached group range is unknown.
 - Right-click a post to mark it read/unread or bookmark it (★). Click **Expand
   all** / **Collapse all** there too.
 - Colors: green = complete, orange = incomplete, gray = already seen.
+
+### Searching
+
+- The box at the top of Browse searches **all cached headers** (SQLite FTS5)
+  as you type; clear it to return to the selected group. Results are grouped
+  like normal posts and show their group in the Group column.
+- The group dropdown narrows the search to one group; the size/age/type/
+  completion filters apply too. Prefix a word with `-` to exclude it.
+- **Regex** treats the text as a regular expression (the FTS index is used as a
+  fast prefilter when possible). **Smart** understands plain English like
+  `movies over 1 GB from last week` and turns it into a type/size/age filter –
+  the note below the list shows what it understood.
+- **Saved ▾** stores the current search with its filters; entries with a
+  number show how many new matches arrived since you last opened them.
+- Pressing **Enter** in the search box also queries the configured **Newznab
+  indexers** (Settings → Indexers). Indexer results appear in the same list;
+  selecting one and pressing Download fetches its NZB into the queue. The
+  category dropdown in the Filters panel applies to indexer searches – with an
+  empty search box, Enter browses that category instead.
+- The details panel shows a parsed release title and year for recognized
+  names (e.g. `Some.Movie.2018.1080p` → Some Movie (2018)).
 
 ### Downloading files
 
@@ -252,7 +276,8 @@ Useful when debugging (read-only is safest while the app is running):
 ```sh
 sqlite3 ~/.local/share/trawler/groups.db
 
--- tables: groups, meta, subscriptions, group_state, headers
+-- tables: groups, meta, subscriptions, group_state, headers, headers_fts,
+--         queue, queue_parts, saved_searches, bandwidth_usage, settings
 SELECT name, count, high, low FROM groups WHERE server = 'news.example.com:563' LIMIT 20;
 SELECT name, folder, favorite FROM subscriptions;
 SELECT name, last_seen, last_fetched FROM group_state;
@@ -380,6 +405,7 @@ NewsReader/
 │   ├── bandwidth.py         # rate limiter, day/night schedule, usage meter
 │   ├── nzb.py               # NZB parsing, writing, merging and export
 │   ├── postproc.py          # PAR2 repair, deobfuscation, extraction, cleanup
+│   ├── indexers.py          # Newznab client (search results, NZB retrieval)
 │   ├── nntp.py              # NNTPError, NNTPClient, overview parsing
 │   ├── db.py                # SQLite storage (groups, subscriptions, headers, queue)
 │   ├── jobs.py              # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
@@ -390,7 +416,7 @@ NewsReader/
 │   ├── Trawler_Logo.jpeg
 │   ├── trawler.desktop      # desktop-entry template for .nzb handling
 │   └── trawler-nzb.xml      # shared-mime-info template for .nzb / nzb: links
-├── examples/                # sample NZB, PAR2 demo set and explanations
+├── examples/                # sample NZB, PAR2 demo set, fake indexer and explanations
 ├── usenet_groups.py         # thin compatibility launcher
 ├── roadmap.md               # feature roadmap and design decisions
 ├── README.md                # this file
@@ -412,6 +438,7 @@ NewsReader/
 | Queue | `trawler/queue.py` – `QueueManager` |
 | NZB | `trawler/nzb.py` – `parse_nzb`, `build_nzb`, `files_from_nodes`, `merge_files` |
 | Post-processing | `trawler/postproc.py` – `PostProcessJob`, `par2_embedded_files`, `primary_archives`, `extract_command` |
+| Indexers | `trawler/indexers.py` – `NewznabClient`, `merge_results` |
 | Bandwidth | `trawler/bandwidth.py` – `RateLimiter`, `effective_limit_kb`, `UsageMeter` |
 | Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob`, `DownloadJob` |
 | Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel`, `QueueModel` |
@@ -438,7 +465,7 @@ NewsReader/
 
 ## Known limitations
 
-- No NZB import/export, PAR2 verification, extraction or deobfuscation yet.
+- Some post-processing pieces wait on later work: extra PAR2 recovery volumes are not fetched on demand, NZB-embedded passwords are not passed to extraction yet, and cover-art metadata needs an online provider.
 - No posting/replying.
 - One server at a time (multi-server support is Phase 5).
 - Passwords are stored in the config file, not the keyring.

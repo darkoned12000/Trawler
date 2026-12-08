@@ -34,6 +34,8 @@ required.
 | `test_queue.py` | Queue manager: enqueue → complete, pause/resume, retry missing parts, crash recovery, priorities and reordering |
 | `test_nzb.py` | NZB parsing/writing round-trip, filename fallback, merge/dedupe, splitting, building from post nodes |
 | `test_postproc.py` | Split-archive ranking, primary volume choice, extract command building, PAR2 verify/repair, PAR2 metadata renaming, archive extraction and password retries |
+| `test_search.py` | FTS5 header search, group/size filters, exclusions, query building, index rebuild, saved searches |
+| `test_indexers.py` | Newznab client against a fake HTTP indexer: result parsing, API errors, NZB fetch, deduplication |
 | `test_bandwidth.py` | Token-bucket rate limiter, usage meter, day/night schedule windows and effective limit selection |
 | `test_nntp.py` | `GROUP`, `OVER` → `XOVER` → `HDR` fallback, friendly errors, malformed overview lines |
 | `test_header_job.py` | Background header download: caching, resume point, retention clamping, cancel, "last N days" |

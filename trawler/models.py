@@ -201,7 +201,7 @@ class PostNode:
     """A row in the posts tree: a file, a collection, or a threaded text post."""
     __slots__ = (
         "kind", "parent", "children", "parts", "name", "author", "group",
-        "declared_total", "collection_key", "collection_total", "row",
+        "declared_total", "collection_key", "collection_total", "row", "payload",
     )
 
     def __init__(self, kind, name="", author="", group=""):
@@ -216,6 +216,7 @@ class PostNode:
         self.collection_key = None
         self.collection_total = 0
         self.row = 0
+        self.payload = None
 
     @property
     def cached_parts(self):
@@ -299,14 +300,15 @@ def build_post_nodes(headers, group_name=""):
     files = {}
     for header in headers:
         parsed = parse_subject(header["subject"])
-        collection_key = (header["author"], parsed["base"], parsed["collection_total"])
+        group = header.get("group_name") or group_name
+        collection_key = (group, header["author"], parsed["base"], parsed["collection_total"])
         if parsed["total"]:
             file_key = (collection_key, parsed["name"].lower(), parsed["total"])
         else:
             file_key = (collection_key, parsed["name"].lower(), 0, header["article"])
         node = files.get(file_key)
         if node is None:
-            node = PostNode("file", parsed["name"], header["author"], group_name)
+            node = PostNode("file", parsed["name"], header["author"], group)
             node.collection_key = collection_key
             files[file_key] = node
         node.parts.append(header)
@@ -323,8 +325,9 @@ def build_post_nodes(headers, group_name=""):
         if len(children) == 1:
             roots.append(children[0])
             continue
-        tag_total = key[2]
-        root = PostNode("collection", common_title([child.name for child in children]), children[0].author, group_name)
+        tag_total = key[3]
+        root = PostNode("collection", common_title([child.name for child in children]),
+                        children[0].author, children[0].group)
         root.collection_key = key
         root.collection_total = tag_total
         root.children = children
@@ -380,7 +383,8 @@ def build_thread_nodes(headers, group_name=""):
         message_id = normalize_message_id(header["message_id"])
         if not message_id or message_id in nodes:
             continue
-        node = PostNode("thread", header["subject"] or "(no subject)", header["author"], group_name)
+        node = PostNode("thread", header["subject"] or "(no subject)", header["author"],
+                        header.get("group_name") or group_name)
         node.parts.append(header)
         nodes[message_id] = node
 
@@ -510,6 +514,18 @@ class PostTreeModel(QAbstractItemModel):
 
     def _text(self, node, column):
         star = "★ " if node.bookmarked else ""
+        if node.kind == "indexer":
+            if column == 0:
+                return star + node.name
+            if column == 1:
+                return node.author
+            if column == 2:
+                return date_with_age(*node.newest_pair)
+            if column == 3:
+                return human_size(node.size)
+            if column == 6:
+                return node.group
+            return ""
         if column == 0:
             if node.kind == "collection":
                 count = len(node.children)
@@ -532,6 +548,12 @@ class PostTreeModel(QAbstractItemModel):
         return ""
 
     def _tooltip(self, node):
+        if node.kind == "indexer":
+            payload = node.payload or {}
+            return (
+                f"{node.name}\nFrom {node.author}\n{human_size(node.size)}\n"
+                f"{payload.get('category', '')}\n{payload.get('nzb_url', '')}"
+            )
         if node.kind == "collection":
             return (
                 f"{len(node.children)} files · {node.cached_parts:,}/{node.expected_parts:,} parts cached\n"

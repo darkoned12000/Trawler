@@ -13,11 +13,12 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
     QTableView,
-    QTabWidget,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
@@ -32,13 +33,22 @@ class ServerSettingsDialog(QDialog):
 
     def __init__(self, config, theme, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Settings")
-        self.setMinimumWidth(520)
+        self.setWindowTitle("Preferences")
+        self.setMinimumSize(820, 560)
+        self.resize(920, 660)
         self.config = dict(config)
         self.job = None
         root = QVBoxLayout(self)
-        tabs = QTabWidget()
-        self.tabs = tabs
+        body = QHBoxLayout()
+        self.section_list = QListWidget()
+        self.section_list.setFixedWidth(190)
+        self.section_list.setStyleSheet(
+            "QListWidget::item { padding: 10px 8px; }"
+        )
+        self.stack = QStackedWidget()
+        body.addWidget(self.section_list)
+        body.addWidget(self.stack, 1)
+        root.addLayout(body, 1)
 
         server_page = QWidget()
         form = QFormLayout(server_page)
@@ -80,7 +90,7 @@ class ServerSettingsDialog(QDialog):
         actions.addWidget(self.fetch_btn)
         form.addRow("", actions)
         form.addRow("Status", self.server_status)
-        tabs.addTab(server_page, "Server")
+        self._add_section("Server", server_page)
 
         downloads_page = QWidget()
         downloads_form = QFormLayout(downloads_page)
@@ -110,7 +120,7 @@ class ServerSettingsDialog(QDialog):
         )
         watch_note.setWordWrap(True)
         downloads_form.addRow(watch_note)
-        tabs.addTab(downloads_page, "Downloads")
+        self._add_section("Downloads", downloads_page)
         self.download_browse.clicked.connect(self._choose_download_dir)
         self.watch_browse.clicked.connect(lambda: self._choose_folder(self.nzb_watch_folder))
 
@@ -162,7 +172,7 @@ class ServerSettingsDialog(QDialog):
         )
         quota_note.setWordWrap(True)
         bandwidth_form.addRow(quota_note)
-        tabs.addTab(bandwidth_page, "Bandwidth")
+        self._add_section("Bandwidth", bandwidth_page)
 
         post_page = QWidget()
         post_form = QFormLayout(post_page)
@@ -202,9 +212,41 @@ class ServerSettingsDialog(QDialog):
         tools_label = QLabel(f"External tools – {tools}")
         tools_label.setWordWrap(True)
         post_form.addRow(tools_label)
-        tabs.addTab(post_page, "Post-processing")
+        self._add_section("Post-processing", post_page)
         self.category_browse.clicked.connect(lambda: self._choose_folder(self.category_folder))
         self.script_browse.clicked.connect(self._choose_script)
+
+        indexers_page = QWidget()
+        indexers_form = QFormLayout(indexers_page)
+        self.indexer_entries = [dict(entry) for entry in self.config.get("indexers", [])]
+        self.indexer_list = QListWidget()
+        self.indexer_name = QLineEdit()
+        self.indexer_name.setPlaceholderText("My indexer")
+        self.indexer_url = QLineEdit()
+        self.indexer_url.setPlaceholderText("https://indexer.example.com")
+        self.indexer_key = QLineEdit()
+        self.indexer_key.setEchoMode(QLineEdit.Password)
+        self.indexer_key.setPlaceholderText("API key")
+        self.indexer_add = QPushButton("Add indexer")
+        self.indexer_remove = QPushButton("Remove selected")
+        indexers_form.addRow("Configured", self.indexer_list)
+        indexers_form.addRow("Name", self.indexer_name)
+        indexers_form.addRow("URL", self.indexer_url)
+        indexers_form.addRow("API key", self.indexer_key)
+        indexer_actions = QHBoxLayout()
+        indexer_actions.addWidget(self.indexer_add)
+        indexer_actions.addWidget(self.indexer_remove)
+        indexer_actions.addStretch(1)
+        indexers_form.addRow("", indexer_actions)
+        indexers_note = QLabel(
+            "Newznab-compatible indexers. Press Enter in the global search box to query them."
+        )
+        indexers_note.setWordWrap(True)
+        indexers_form.addRow(indexers_note)
+        self._add_section("Indexers", indexers_page)
+        self.indexer_add.clicked.connect(self._add_indexer)
+        self.indexer_remove.clicked.connect(self._remove_indexer)
+        self._refresh_indexer_list()
 
         appearance_page = QWidget()
         appearance_form = QFormLayout(appearance_page)
@@ -218,8 +260,14 @@ class ServerSettingsDialog(QDialog):
         note = QLabel("Theme changes apply immediately when you save these settings.")
         note.setWordWrap(True)
         appearance_form.addRow(note)
-        tabs.addTab(appearance_page, "Appearance")
-        root.addWidget(tabs)
+        self._add_section("Appearance", appearance_page)
+        self.section_list.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.section_list.setCurrentRow(0)
+        for index in range(self.stack.count()):
+            page_layout = self.stack.widget(index).layout()
+            if page_layout is not None:
+                page_layout.setContentsMargins(20, 20, 20, 20)
+                page_layout.setSpacing(10)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -236,6 +284,13 @@ class ServerSettingsDialog(QDialog):
     def _schedule_toggled(self, checked):
         for widget in (self.day_limit_kb, self.night_limit_kb, self.night_start, self.night_end):
             widget.setEnabled(checked)
+
+    def _add_section(self, title, page):
+        self.section_list.addItem(title)
+        self.stack.addWidget(page)
+
+    def select_section(self, index):
+        self.section_list.setCurrentRow(index)
 
     def _ssl_toggled(self, checked):
         if checked and self.port.value() == 119:
@@ -264,6 +319,32 @@ class ServerSettingsDialog(QDialog):
         if path:
             self.postprocess_script.setText(path)
 
+    def _add_indexer(self):
+        url = self.indexer_url.text().strip()
+        if not url:
+            QMessageBox.warning(self, "Indexer", "Enter the indexer URL first.")
+            return
+        self.indexer_entries.append({
+            "name": self.indexer_name.text().strip() or url,
+            "url": url,
+            "api_key": self.indexer_key.text().strip(),
+        })
+        self._refresh_indexer_list()
+        self.indexer_name.clear()
+        self.indexer_url.clear()
+        self.indexer_key.clear()
+
+    def _remove_indexer(self):
+        row = self.indexer_list.currentRow()
+        if row >= 0:
+            del self.indexer_entries[row]
+            self._refresh_indexer_list()
+
+    def _refresh_indexer_list(self):
+        self.indexer_list.clear()
+        for entry in self.indexer_entries:
+            self.indexer_list.addItem(f"{entry['name']} | {entry['url']}")
+
     def get_config(self):
         return {
             "host": self.host.text().strip(),
@@ -289,6 +370,7 @@ class ServerSettingsDialog(QDialog):
             "category_folder": self.category_folder.text().strip(),
             "archive_passwords": self.archive_passwords.text().strip(),
             "postprocess_script": self.postprocess_script.text().strip(),
+            "indexers": [dict(entry) for entry in self.indexer_entries],
         }
 
     def _run_job(self, mode):
@@ -379,12 +461,14 @@ class HeaderFetchDialog(QDialog):
     def __init__(self, group_name, count, low, high, last_fetched, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Fetch headers · {group_name}")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(700)
         self.group_name = group_name
         self.count, self.low, self.high = count, low, high
         self.last_fetched = last_fetched
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
         heading = QLabel(group_name)
         heading_font = heading.font()
         heading_font.setBold(True)
@@ -402,9 +486,11 @@ class HeaderFetchDialog(QDialog):
         self.info_label = QLabel(info_text)
         self.info_label.setWordWrap(True)
         self.info_label.setTextFormat(Qt.PlainText)
+        self.info_label.setMinimumHeight(self.info_label.heightForWidth(640))
         layout.addWidget(self.info_label)
 
         form = QFormLayout()
+        form.setVerticalSpacing(10)
         self.mode = QComboBox()
         if last_fetched and last_fetched >= low:
             self.mode.addItem("Only new since last visit", "new")
@@ -484,6 +570,7 @@ class HeaderFetchDialog(QDialog):
                 f"Fetches from the newest article backwards until posts older than "
                 f"{self.days.value()} days are reached."
             )
+        self.summary.setMinimumHeight(self.summary.heightForWidth(640))
 
     def accept(self):
         mode = self.mode.currentData()

@@ -39,26 +39,42 @@ from . import bandwidth, config, nzb
 from .db import (
     add_bandwidth_usage,
     count_group_headers,
+    delete_search,
     load_bandwidth_usage,
     load_group_headers,
     load_group_info,
     load_group_state,
     load_groups,
+    load_searches,
     load_subscriptions,
     mark_subscription_seen,
     purge_group_headers,
     queue_items,
     queue_message_ids,
+    save_search,
+    search_headers,
+    search_headers_regex,
+    search_index_needed,
+    search_max_rowid,
     server_key,
     set_headers_mark,
     set_subscription,
     set_subscription_favorite,
     set_subscription_folder,
+    update_search_seen,
 )
 from .dialogs import GroupDirectoryDialog, HeaderFetchDialog, ServerSettingsDialog
-from .jobs import ArticleFetchJob, HeaderFetchJob
+from .indexers import CATEGORIES as INDEXER_CATEGORIES, NewznabClient
+from .jobs import (
+    ArticleFetchJob,
+    HeaderFetchJob,
+    IndexerFetchJob,
+    IndexerSearchJob,
+    SearchIndexJob,
+)
 from .models import (
     GroupModel,
+    PostNode,
     PostTreeModel,
     QueueModel,
     SubscriptionModel,
@@ -67,7 +83,7 @@ from .models import (
     filter_post_nodes,
     filter_thread_nodes,
 )
-from .parsing import parse_subject
+from .parsing import parse_natural_query, parse_subject, release_metadata
 from .postproc import PostProcessJob
 from .queue import PRIORITY_LEVELS, QueueManager
 from .utils import date_with_age, format_duration, human_size, normalize_message_id, safe_filename
@@ -84,6 +100,14 @@ FILE_TYPE_FILTERS = [
 
 POST_LOAD_LIMIT = 20000
 POST_LOAD_STEP = 50000
+
+# Keep message boxes and small dialogs readable instead of letting Qt shrink
+# them to their minimum content size.
+BASE_STYLE = (
+    "QMessageBox { min-width: 560px; }"
+    "QMessageBox QLabel { min-width: 500px; }"
+    "QInputDialog { min-width: 520px; }"
+)
 
 class SpeedGraph(QWidget):
     """Small filled line graph of recent download speed samples."""
@@ -128,9 +152,15 @@ class MainWindow(QMainWindow):
         self.header_job = None
         self.article_job = None
         self.postprocess_job = None
+        self.search_index_job = None
+        self.indexer_job = None
+        self.indexer_fetch_job = None
+        self.indexer_results = []
+        self.indexer_results_query = ""
         self.article_cache = {}
         self.pending_article = None
         self.preview_message_id = None
+        self.category_label = ""
         self.detail_node = None
         self._threads_user_set = False
         self.post_load_limit = POST_LOAD_LIMIT
@@ -161,6 +191,8 @@ class MainWindow(QMainWindow):
         self._bandwidth_tick()
         self._bandwidth_timer.start()
         self._watch_timer.start()
+        if search_index_needed():
+            self._start_search_index()
 
     def _build_browse_tab(self):
         page = QWidget()
@@ -169,9 +201,31 @@ class MainWindow(QMainWindow):
         toolbar = QHBoxLayout()
         self.group_title = QLabel("Browse newsgroups")
         self.group_title.setStyleSheet("font-size: 18px; font-weight: 600;")
+        self.global_search = QLineEdit()
+        self.global_search.setPlaceholderText("Search all cached groups… (Enter also queries indexers)")
+        self.global_search.setClearButtonEnabled(True)
+        self.global_group_filter = QComboBox()
+        self.global_group_filter.addItem("All groups", "")
+        self.global_group_filter.setToolTip("Limit the global search to one group")
+        self.regex_check = QCheckBox("Regex")
+        self.regex_check.setToolTip("Treat the search text as a regular expression")
+        self.smart_check = QCheckBox("Smart")
+        self.smart_check.setToolTip(
+            "Understand phrases like 'movies over 1 GB from last week' in the search text"
+        )
+        self.saved_search_btn = QToolButton()
+        self.saved_search_btn.setText("Saved ▾")
+        self.saved_search_btn.setPopupMode(QToolButton.InstantPopup)
+        self.saved_search_menu = QMenu(self.saved_search_btn)
+        self.saved_search_menu.aboutToShow.connect(self._build_saved_search_menu)
+        self.saved_search_btn.setMenu(self.saved_search_menu)
         self.toggle_queue_btn = QPushButton("Show queue")
         toolbar.addWidget(self.group_title)
-        toolbar.addStretch(1)
+        toolbar.addWidget(self.global_search, 1)
+        toolbar.addWidget(self.global_group_filter)
+        toolbar.addWidget(self.regex_check)
+        toolbar.addWidget(self.smart_check)
+        toolbar.addWidget(self.saved_search_btn)
         toolbar.addWidget(self.toggle_queue_btn)
         outer.addLayout(toolbar)
 
@@ -314,8 +368,13 @@ class MainWindow(QMainWindow):
         self.min_completion.setRange(0, 100)
         self.min_completion.setSpecialValueText("Any completion")
         self.min_completion.setSuffix(" %")
+        self.indexer_category = QComboBox()
+        for value, label in INDEXER_CATEGORIES:
+            self.indexer_category.addItem(label, value)
+        self.indexer_category.setToolTip("Category used for indexer searches (press Enter to run them)")
         self.clear_filters_btn = QPushButton("Clear")
-        for widget in (self.min_size, self.max_size, self.max_age, self.min_completion, self.clear_filters_btn):
+        for widget in (self.min_size, self.max_size, self.max_age, self.min_completion,
+                       self.indexer_category, self.clear_filters_btn):
             filter_layout.addWidget(widget)
         filter_layout.addStretch(1)
         self.filter_panel.hide()
@@ -436,6 +495,11 @@ class MainWindow(QMainWindow):
         self.post_reload_timer.setSingleShot(True)
         self.post_reload_timer.setInterval(250)
         self.post_reload_timer.timeout.connect(self._reload_posts)
+        self.global_search.textChanged.connect(self._schedule_post_reload)
+        self.global_group_filter.currentIndexChanged.connect(self._schedule_post_reload)
+        self.regex_check.toggled.connect(self._schedule_post_reload)
+        self.smart_check.toggled.connect(self._schedule_post_reload)
+        self.global_search.returnPressed.connect(self._run_indexer_search)
         self.post_search.textChanged.connect(self._schedule_post_reload)
         self.file_type_filter.currentIndexChanged.connect(self._schedule_post_reload)
         self.hide_seen.toggled.connect(self._schedule_post_reload)
@@ -537,8 +601,20 @@ class MainWindow(QMainWindow):
         self.all_groups_model.set_data(self.cached_groups)
         self.subscribed_groups_model.set_data(self.subscribed_groups)
         self._refresh_folder_filter()
+        self._refresh_global_group_filter()
         self._filter_group_tables()
         self._update_group_buttons()
+
+    def _refresh_global_group_filter(self):
+        current = self.global_group_filter.currentData()
+        self.global_group_filter.blockSignals(True)
+        self.global_group_filter.clear()
+        self.global_group_filter.addItem("All groups", "")
+        for row in self.subscribed_groups:
+            self.global_group_filter.addItem(row[0], row[0])
+        index = self.global_group_filter.findData(current)
+        self.global_group_filter.setCurrentIndex(max(0, index))
+        self.global_group_filter.blockSignals(False)
 
     def _group_tab_changed(self, index):
         # The search box is shared, so remember each tab's filter instead of
@@ -767,7 +843,8 @@ class MainWindow(QMainWindow):
         if not index.isValid():
             return
         name = self.subscribed_groups_model.name_at(index.row())
-        if name != self.current_group:
+        if name != self.current_group or self.global_search.text():
+            self._clear_global_search()
             self._show_group(name)
             self._log(f"Showing cached posts for {name}.")
 
@@ -779,6 +856,7 @@ class MainWindow(QMainWindow):
                 "Wait for the current header download to finish, or cancel it first.",
             )
             return
+        self._clear_global_search()
         key = self._server_key()
         count, low, high = load_group_info(key, name)
         _last_seen, last_fetched = load_group_state(key, name)
@@ -818,7 +896,6 @@ class MainWindow(QMainWindow):
             self.threads_check.setChecked(self._looks_text_group(name))
             self.threads_check.blockSignals(False)
         self.current_group = name
-        self.posts_title.setText(f"<b>Posts</b> · {html.escape(name)}")
         self._reload_posts()
         self.detail_title.setText("Nothing selected")
         self.detail_body.setText(
@@ -829,7 +906,9 @@ class MainWindow(QMainWindow):
         self.download_btn.setEnabled(False)
 
     def _schedule_post_reload(self, *_):
-        if self.current_group:
+        if self.global_search.text().strip():
+            self.category_label = ""
+        if self.current_group or self.global_search.text().strip() or self.category_label:
             self.post_reload_timer.start()
 
     def _post_filters(self):
@@ -844,23 +923,60 @@ class MainWindow(QMainWindow):
         }
 
     def _reload_posts(self):
-        if not self.current_group:
+        query = self.global_search.text().strip()
+        category_mode = bool(self.category_label and not query)
+        if not query and not category_mode and not self.current_group:
             return
         filters = self._post_filters()
-        rows, total = load_group_headers(
-            self._server_key(),
-            self.current_group,
-            self.post_load_limit,
-            filters["search_text"],
-            filters["min_size"],
-            filters["max_size"],
-            filters["max_age_days"],
+        parsed = (
+            parse_natural_query(query)
+            if query and self.smart_check.isChecked() and not self.regex_check.isChecked()
+            else None
         )
+        effective_query = (parsed["text"] or query) if parsed else query
+        min_size = max(filters["min_size"], parsed["min_size"]) if parsed else filters["min_size"]
+        max_size = max(filters["max_size"], parsed["max_size"]) if parsed else filters["max_size"]
+        max_age = max(filters["max_age_days"], parsed["max_age_days"]) if parsed else filters["max_age_days"]
+        file_type = filters["file_type"] or (parsed["file_type"] if parsed else "")
+
+        if category_mode:
+            rows, total = [], 0
+            self.posts_title.setText(f"<b>Category</b> · {html.escape(self.category_label)}")
+        elif query:
+            if self.regex_check.isChecked():
+                try:
+                    rows, total = search_headers_regex(
+                        self._server_key(), effective_query, self.post_load_limit,
+                        self.global_group_filter.currentData() or "",
+                        min_size, max_size, max_age,
+                    )
+                except ValueError as exc:
+                    self._log(str(exc))
+                    rows, total = [], 0
+            else:
+                rows, total = search_headers(
+                    self._server_key(), effective_query, self.post_load_limit,
+                    self.global_group_filter.currentData() or "",
+                    min_size, max_size, max_age,
+                )
+            self.posts_title.setText(f"<b>Search</b> · {html.escape(query)}")
+        else:
+            rows, total = load_group_headers(
+                self._server_key(),
+                self.current_group,
+                self.post_load_limit,
+                filters["search_text"],
+                min_size,
+                max_size,
+                max_age,
+            )
+            self.posts_title.setText(f"<b>Posts</b> · {html.escape(self.current_group)}")
         headers = [
             {
                 "article": row[0], "subject": row[1], "author": row[2], "date": row[3],
                 "timestamp": row[4], "bytes": row[5], "message_id": row[6], "lines": row[7],
                 "seen": row[8], "bookmarked": row[9], "references": row[10],
+                "group_name": row[11] if len(row) > 11 else (self.current_group or ""),
             }
             for row in rows
         ]
@@ -869,16 +985,22 @@ class MainWindow(QMainWindow):
         self.post_model.set_threaded(threaded)
         if threaded:
             roots = filter_thread_nodes(
-                build_thread_nodes(headers, self.current_group),
+                build_thread_nodes(headers, self.current_group or ""),
                 filters["hide_seen"],
             )
         else:
             roots = filter_post_nodes(
-                build_post_nodes(headers, self.current_group),
-                filters["file_type"],
+                build_post_nodes(headers, self.current_group or ""),
+                file_type,
                 filters["min_completion"],
                 filters["hide_seen"],
             )
+        show_indexer = bool(self.indexer_results) and (
+            (query and self.indexer_results_query == query)
+            or (category_mode and self.indexer_results_query == "")
+        )
+        if show_indexer:
+            roots.extend(self._indexer_node(result) for result in self.indexer_results)
         self.post_model.set_roots(roots)
         has_rows = bool(roots)
         self.post_tree.setVisible(has_rows)
@@ -893,8 +1015,22 @@ class MainWindow(QMainWindow):
                 note = f"{total:,} matching headers."
             noun = "threads" if threaded else "rows after grouping"
             note += f" · {len(roots):,} {noun}"
+        elif category_mode:
+            note = f"Category results for {self.category_label}."
         else:
             note = "No headers cached for this group yet."
+        if parsed:
+            hints = []
+            if parsed["min_size"]:
+                hints.append(f"min {human_size(parsed['min_size'])}")
+            if parsed["max_size"]:
+                hints.append(f"max {human_size(parsed['max_size'])}")
+            if parsed["max_age_days"]:
+                hints.append(f"≤{parsed['max_age_days']} days")
+            if parsed["file_type"]:
+                hints.append(parsed["file_type"])
+            if hints:
+                note += " · smart: " + ", ".join(hints)
         self.headers_note.setText(note)
         more = total > len(rows)
         self.load_more_btn.setVisible(more)
@@ -907,13 +1043,177 @@ class MainWindow(QMainWindow):
         self.download_btn.setEnabled(False)
 
     def _load_more_posts(self):
-        if not self.current_group:
+        if not self.current_group and not self.global_search.text().strip():
             return
         scroll = self.post_tree.verticalScrollBar().value()
         self.post_load_limit += POST_LOAD_STEP
         self._log(f"Loading more headers for {self.current_group} (window {self.post_load_limit:,})…")
         self._reload_posts()
         self.post_tree.verticalScrollBar().setValue(scroll)
+
+    # -- global search, saved searches and indexers ------------------------
+    def _clear_global_search(self):
+        self.category_label = ""
+        if self.global_search.text():
+            self.global_search.blockSignals(True)
+            self.global_search.clear()
+            self.global_search.blockSignals(False)
+
+    def _start_search_index(self):
+        self.search_index_job = SearchIndexJob(self)
+        self.search_index_job.succeeded.connect(self._log)
+        self.search_index_job.failed.connect(self._log)
+        self.search_index_job.cancelled.connect(self._log)
+        self.search_index_job.finished.connect(self._search_index_finished)
+        self._log("Building the full-text search index in the background…")
+        self.search_index_job.start()
+
+    def _search_index_finished(self):
+        self.search_index_job = None
+
+    def _build_saved_search_menu(self):
+        menu = self.saved_search_menu
+        menu.clear()
+        searches = load_searches(self._server_key())
+        for search in searches:
+            _, new_count = search_headers(
+                self._server_key(), search["query"], 1, search["group_name"],
+                search["min_size"], search["max_size"], search["max_age_days"],
+                after_rowid=search["last_rowid"],
+            )
+            label = search["name"] + (f"  ({new_count} new)" if new_count else "")
+            action = menu.addAction(label)
+            action.triggered.connect(lambda checked=False, saved=search: self._apply_saved_search(saved))
+        if not searches:
+            empty = menu.addAction("No saved searches")
+            empty.setEnabled(False)
+        menu.addSeparator()
+        save_action = menu.addAction("Save current search…")
+        save_action.triggered.connect(self._save_current_search)
+        if searches:
+            delete_menu = menu.addMenu("Delete saved search")
+            for search in searches:
+                action = delete_menu.addAction(search["name"])
+                action.triggered.connect(lambda checked=False, saved=search: self._delete_saved_search(saved))
+
+    def _apply_saved_search(self, search):
+        self.global_search.blockSignals(True)
+        self.global_search.setText(search["query"])
+        self.global_search.blockSignals(False)
+        self.global_group_filter.blockSignals(True)
+        index = self.global_group_filter.findData(search["group_name"])
+        self.global_group_filter.setCurrentIndex(max(0, index))
+        self.global_group_filter.blockSignals(False)
+        widgets = (self.min_size, self.max_size, self.max_age)
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.min_size.setValue(search["min_size"] // (1024 * 1024))
+        self.max_size.setValue(search["max_size"] // (1024 * 1024))
+        self.max_age.setValue(search["max_age_days"])
+        for widget in widgets:
+            widget.blockSignals(False)
+        self._reload_posts()
+        update_search_seen(search["id"], search_max_rowid(
+            self._server_key(), search["query"], search["group_name"],
+            search["min_size"], search["max_size"], search["max_age_days"],
+        ))
+        self._log(f"Applied saved search '{search['name']}'.")
+
+    def _save_current_search(self):
+        query = self.global_search.text().strip()
+        if not query:
+            QMessageBox.information(self, "Save search", "Type a search first.")
+            return
+        name, ok = QInputDialog.getText(self, "Save search", "Name:")
+        if not ok or not name.strip():
+            return
+        filters = self._post_filters()
+        group = self.global_group_filter.currentData() or ""
+        save_search(
+            self._server_key(), name.strip(), query, group,
+            filters["min_size"], filters["max_size"], filters["max_age_days"],
+            search_max_rowid(self._server_key(), query, group,
+                             filters["min_size"], filters["max_size"], filters["max_age_days"]),
+        )
+        self._log(f"Saved search '{name.strip()}'.")
+
+    def _delete_saved_search(self, search):
+        if QMessageBox.question(
+            self, "Delete search", f"Delete saved search '{search['name']}'?"
+        ) == QMessageBox.Yes:
+            delete_search(search["id"])
+            self._log(f"Deleted saved search '{search['name']}'.")
+
+    def _indexer_node(self, result):
+        node = PostNode("indexer", result["title"], result.get("indexer", ""), result.get("group", ""))
+        node.payload = result
+        node.parts.append({
+            "article": 0, "subject": result["title"], "author": result.get("indexer", ""),
+            "date": result.get("pubdate", ""), "timestamp": result.get("timestamp", 0),
+            "bytes": result.get("size", 0), "message_id": "", "lines": 0,
+            "seen": 0, "bookmarked": 0, "references": "",
+            "group_name": result.get("group", ""),
+        })
+        return node
+
+    def _run_indexer_search(self):
+        query = self.global_search.text().strip()
+        indexers = self.config.get("indexers") or []
+        category = self.indexer_category.currentData() or ""
+        if (not query and not category) or not indexers:
+            return
+        if self.indexer_job is not None and self.indexer_job.isRunning():
+            self._log("An indexer search is already running.")
+            return
+        if query:
+            self.category_label = ""
+        else:
+            self.category_label = self.indexer_category.currentText()
+            self.current_group = None
+        self.indexer_job = IndexerSearchJob(indexers, query, category, self)
+        self.indexer_job.log.connect(self._log)
+        self.indexer_job.results.connect(lambda results, q=query: self._indexer_results_ready(results, q))
+        self.indexer_job.finished.connect(self._indexer_search_finished)
+        self.indexer_job.start()
+
+    def _indexer_search_finished(self):
+        self.indexer_job = None
+
+    def _indexer_results_ready(self, results, query):
+        self.indexer_results = results
+        self.indexer_results_query = query
+        self._log(f"Indexers returned {len(results):,} result(s).")
+        self._reload_posts()
+
+    def _download_indexer(self, node):
+        payload = node.payload or {}
+        entries = self.config.get("indexers") or []
+        entry = next((item for item in entries if item.get("name") == payload.get("indexer")), None)
+        if entry is None and entries:
+            entry = entries[0]
+        if entry is None:
+            QMessageBox.information(self, "No indexer", "This result's indexer is no longer configured.")
+            return
+        if self.indexer_fetch_job is not None and self.indexer_fetch_job.isRunning():
+            self._log("An indexer download is already running.")
+            return
+        client = NewznabClient(entry.get("name") or entry["url"], entry["url"], entry.get("api_key", ""))
+        title = payload.get("title", "indexer NZB")
+        self.indexer_fetch_job = IndexerFetchJob(client, payload.get("nzb_url", ""), self)
+        self.indexer_fetch_job.succeeded.connect(
+            lambda data, label=title: self.import_nzb(data, label=label)
+        )
+        self.indexer_fetch_job.failed.connect(self._indexer_download_failed)
+        self.indexer_fetch_job.finished.connect(self._indexer_fetch_finished)
+        self._log(f"Downloading NZB for '{title}' from {client.name}…")
+        self.indexer_fetch_job.start()
+
+    def _indexer_download_failed(self, message):
+        self._log(f"Indexer download failed: {message}")
+        QMessageBox.critical(self, "Indexer download failed", message)
+
+    def _indexer_fetch_finished(self):
+        self.indexer_fetch_job = None
 
     def _clear_post_filters(self):
         widgets = (
@@ -939,6 +1239,9 @@ class MainWindow(QMainWindow):
             return
         node = indexes[0].internalPointer()
         self._show_node_details(node)
+        if node.kind == "indexer":
+            self._clear_preview("Indexer results are downloaded as NZB files.")
+            return
         if self.threads_check.isChecked():
             self._load_article_for(node)
         elif len(node.parts) == 1:
@@ -1008,11 +1311,34 @@ class MainWindow(QMainWindow):
         if self.pending_article:
             self._start_next_article()
 
+    def _release_line(self, name):
+        metadata = release_metadata(name)
+        if not metadata["title"]:
+            return ""
+        label = metadata["title"]
+        if metadata["year"]:
+            label += f" ({metadata['year']})"
+        return f"Release: {html.escape(label)}<br>"
+
     def _show_node_details(self, node):
         self.detail_node = node
+        self.detail_title.setText(node.name)
+        if node.kind == "indexer":
+            self.read_article_btn.setEnabled(False)
+            self.download_btn.setEnabled(True)
+            payload = node.payload or {}
+            self.detail_body.setText(
+                f"<p><b>Indexer result</b><br>"
+                f"Indexer: {html.escape(node.author)}<br>"
+                f"{self._release_line(node.name)}"
+                f"Category: {html.escape(payload.get('category') or 'unknown')}<br>"
+                f"Size: {human_size(node.size)}<br>"
+                f"Posted: {date_with_age(*node.newest_pair)}<br>"
+                f"Group: {html.escape(node.group or 'unknown')}</p>"
+            )
+            return
         self.read_article_btn.setEnabled(len(node.parts) == 1)
         self.download_btn.setEnabled(bool(node.articles))
-        self.detail_title.setText(node.name)
         if node.kind == "collection":
             par2 = [child for child in node.children if child.name.lower().endswith(".par2")]
             par2_text = f"yes · {len(par2)} file(s)" if par2 else "none detected"
@@ -1026,6 +1352,7 @@ class MainWindow(QMainWindow):
             self.detail_body.setText(
                 f"<p><b>Collection</b> · {len(node.children)} files<br>"
                 f"Poster: {html.escape(node.author_label)}<br>"
+                f"{self._release_line(node.name)}"
                 f"Newest post: {date_with_age(*node.newest_pair)}<br>"
                 f"Size: {human_size(node.size)}<br>"
                 f"Parts cached: {node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
@@ -1048,6 +1375,7 @@ class MainWindow(QMainWindow):
             self.detail_body.setText(
                 f"<p><b>File</b><br>"
                 f"Poster: {html.escape(node.author)}<br>"
+                f"{self._release_line(node.name)}"
                 f"Newest post: {date_with_age(*node.newest_pair)}<br>"
                 f"Size: {human_size(node.size)}<br>"
                 f"Parts cached: {node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
@@ -1214,6 +1542,9 @@ class MainWindow(QMainWindow):
             self._start_download(self.detail_node)
 
     def _start_download(self, node):
+        if node.kind == "indexer":
+            self._download_indexer(node)
+            return
         files = self._download_files_for(node)
         if not files:
             QMessageBox.information(
@@ -1258,15 +1589,17 @@ class MainWindow(QMainWindow):
         for path in paths:
             self.import_nzb(path)
 
-    def import_nzb(self, path):
-        """Queue the files described by an NZB; returns how many were added."""
+    def import_nzb(self, source, label=None):
+        """Queue the files described by an NZB (path or bytes); returns how many were added."""
+        if label is None:
+            label = Path(source).name if isinstance(source, (str, Path)) else "NZB"
         try:
-            files = nzb.parse_nzb(path)
+            files = nzb.parse_nzb(source)
         except Exception as exc:
-            self._log(f"NZB import failed for {path}: {exc}")
+            self._log(f"NZB import failed for {label}: {exc}")
             return 0
         if not files:
-            self._log(f"NZB {Path(path).name} contained no downloadable files.")
+            self._log(f"NZB {label} contained no downloadable files.")
             return 0
         known = queue_message_ids(self._server_key())
         prepared = []
@@ -1294,7 +1627,7 @@ class MainWindow(QMainWindow):
             })
         group = files[0]["groups"][0] if files[0]["groups"] else ""
         added = self.queue_manager.enqueue(prepared, group, self._download_dir(group or None)) if prepared else 0
-        self._log(f"NZB {Path(path).name}: imported {added} file(s), skipped {skipped} duplicate/empty.")
+        self._log(f"NZB {label}: imported {added} file(s), skipped {skipped} duplicate/empty.")
         if added:
             self.queue_panel.show()
             self.toggle_queue_btn.setText("Hide queue")
@@ -1672,8 +2005,8 @@ class MainWindow(QMainWindow):
 
     def _apply_theme(self, theme):
         app = QApplication.instance()
+        app.setStyleSheet(BASE_STYLE)
         if theme == "system":
-            app.setStyleSheet("")
             app.setPalette(app.style().standardPalette())
             return
         from PySide6.QtGui import QPalette, QColor
@@ -1762,6 +2095,16 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
         self.queue_manager.shutdown()
+        if self.search_index_job and self.search_index_job.isRunning():
+            self.search_index_job.cancel()
+            if not self.search_index_job.wait(10000):
+                event.ignore()
+                return
+        for job in (self.indexer_job, self.indexer_fetch_job):
+            if job and job.isRunning() and not job.wait(10000):
+                self.status_label.setText("Waiting for the indexer request to stop…")
+                event.ignore()
+                return
         if self.postprocess_job and self.postprocess_job.isRunning():
             if not self.postprocess_job.wait(10000):
                 self.status_label.setText("Waiting for post-processing to stop…")

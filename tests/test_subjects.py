@@ -71,5 +71,43 @@ class SearchQueryTests(unittest.TestCase):
         self.assertEqual(utils.like_pattern("100%_done"), "%100\\%\\_done%")
 
 
+
+class SearchHelperTests(unittest.TestCase):
+    def test_release_metadata(self):
+        self.assertEqual(
+            parsing.release_metadata("Some.Movie.2018.1080p.BluRay.x264-GRP.mkv"),
+            {"title": "Some Movie", "year": 2018},
+        )
+        self.assertEqual(
+            parsing.release_metadata("No.Year.Here.rar"), {"title": "No Year Here", "year": 0}
+        )
+        self.assertEqual(parsing.release_metadata("file"), {"title": "file", "year": 0})
+        self.assertEqual(
+            parsing.release_metadata("Show.S02E05.720p.mkv"), {"title": "Show S02E05", "year": 0}
+        )
+
+    def test_longest_literal(self):
+        self.assertEqual(parsing.longest_literal("linux.*iso"), "linux")
+        self.assertEqual(parsing.longest_literal(r"\d+\.mkv"), "mkv")
+        self.assertEqual(parsing.longest_literal("foo|bar"), "")
+        self.assertEqual(parsing.longest_literal("[0-9]+"), "")
+        self.assertEqual(parsing.longest_literal("foo?"), "")
+
+    def test_parse_natural_query(self):
+        parsed = parsing.parse_natural_query("linux ISO from last week over 1 GB")
+        self.assertEqual(parsed["text"], "linux ISO")
+        self.assertEqual(parsed["min_size"], 1024 ** 3)
+        self.assertEqual(parsed["max_age_days"], 7)
+
+        parsed = parsing.parse_natural_query("music under 500 MB")
+        self.assertEqual(parsed["file_type"], "audio")
+        self.assertEqual(parsed["max_size"], 500 * 1024 ** 2)
+
+        parsed = parsing.parse_natural_query("movies last 3 days")
+        self.assertEqual(parsed["file_type"], "video")
+        self.assertEqual(parsed["max_age_days"], 3)
+        self.assertEqual(parsed["text"], "movies")
+
+
 if __name__ == "__main__":
     unittest.main()

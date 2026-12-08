@@ -10,7 +10,8 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from . import codec
-from .db import save_groups, save_header_chunk, server_key, update_group_range
+from .db import db_connect, rebuild_search_index, save_groups, save_header_chunk, server_key, update_group_range
+from .indexers import IndexerError, NewznabClient, merge_results
 from .nntp import ArticleNotFound, NNTPClient, NNTPError
 from .pool import ConnectionPool
 from .utils import human_size, safe_filename, unique_path
@@ -447,3 +448,84 @@ class DownloadJob(QThread):
             f"{f', {crc_errors} CRC error(s)' if crc_errors else ''}."
         )
         return summary, done
+
+
+class SearchIndexJob(QThread):
+    """Builds the FTS index for headers cached before search existed."""
+    succeeded = Signal(str)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._connection = None
+        self._stop = False
+
+    def cancel(self):
+        self._stop = True
+        con = self._connection
+        if con is not None:
+            con.interrupt()
+
+    def run(self):
+        con = db_connect()
+        self._connection = con
+        try:
+            rebuild_search_index(con)
+            self.succeeded.emit("Search index ready.")
+        except sqlite3.Error as exc:
+            if self._stop:
+                self.cancelled.emit("Search index build cancelled.")
+            else:
+                self.failed.emit(f"Could not build the search index: {exc}")
+        finally:
+            con.close()
+            self._connection = None
+
+
+class IndexerSearchJob(QThread):
+    """Queries every configured Newznab indexer and merges the results."""
+    results = Signal(list)
+    log = Signal(str)
+
+    def __init__(self, indexers, query, category="", parent=None):
+        super().__init__(parent)
+        self.indexers = indexers
+        self.query = query
+        self.category = category
+        self._stop = False
+
+    def cancel(self):
+        self._stop = True
+
+    def run(self):
+        collected = []
+        for entry in self.indexers:
+            if self._stop:
+                return
+            client = NewznabClient(
+                entry.get("name") or entry["url"], entry["url"], entry.get("api_key", "")
+            )
+            try:
+                self.log.emit(f"Searching {client.name}…")
+                collected.append(client.search(self.query, self.category))
+            except IndexerError as exc:
+                self.log.emit(str(exc))
+        self.results.emit(merge_results(*collected))
+
+
+class IndexerFetchJob(QThread):
+    """Downloads one NZB from an indexer."""
+    succeeded = Signal(bytes)
+    failed = Signal(str)
+
+    def __init__(self, client, url, parent=None):
+        super().__init__(parent)
+        self.client = client
+        self.url = url
+
+    def run(self):
+        try:
+            self.succeeded.emit(self.client.get_nzb(self.url))
+        except IndexerError as exc:
+            self.failed.emit(str(exc))

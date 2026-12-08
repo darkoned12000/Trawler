@@ -123,3 +123,139 @@ def parse_search_query(text):
         else:
             include.append(term)
     return include, exclude
+
+
+# --------------------------------------------------------------------------
+# Search helpers: metadata, regex prefilter and natural language
+# --------------------------------------------------------------------------
+YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+QUALITY_RE = re.compile(
+    r"\b(480p|540p|576p|720p|1080p|2160p|4k|uhd|hdtv|webrip|web[-. ]?dl|bluray|blu[-. ]?ray|"
+    r"brrip|dvdrip|x264|x265|h264|h265|hevc|av1|aac|ac3|dts|proper|repack|internal|yenc)\b",
+    re.I,
+)
+MEDIA_EXT_RE = re.compile(
+    r"\.(rar|zip|7z|mkv|mp4|avi|wmv|mov|m4v|mpg|mpeg|ts|webm|flv|mp3|flac|ogg|m4a|aac|wav|"
+    r"jpg|jpeg|png|gif|webp|par2|nzb|txt|nfo)$",
+    re.I,
+)
+SIZE_TOKEN_RE = re.compile(
+    r"\b(over|above|more than|at least|larger than|under|below|less than|smaller than)?\s*"
+    r"(\d+(?:\.\d+)?)\s*(kb|mb|gb|tb)\b",
+    re.I,
+)
+AGE_TOKEN_RE = re.compile(
+    r"\b(?:from|in|within|during)?\s*(?:the\s+)?(?:last|past)\s+(\d+)?\s*(hour|day|week|month|year)s?\b",
+    re.I,
+)
+TYPE_WORDS = {
+    "video": {"video", "movie", "movies", "film", "films", "tv", "show", "shows", "episode"},
+    "audio": {"audio", "music", "song", "songs", "album", "albums"},
+    "image": {"image", "images", "picture", "pictures", "photo", "photos"},
+    "archive": {"archive", "archives", "zip", "rar", "7z", "par2"},
+    "nzb": {"nzb"},
+}
+SIZE_UNITS = {"kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4}
+AGE_UNITS_DAYS = {"hour": 1 / 24, "day": 1, "week": 7, "month": 30, "year": 365}
+
+
+def release_metadata(name):
+    """Guess a release's title and year from a file name.
+
+    'Some.Movie.2018.1080p.BluRay.x264-GRP.mkv' -> title 'Some Movie', year 2018.
+    """
+    value = MEDIA_EXT_RE.sub("", (name or "").strip())
+    year = 0
+    match = YEAR_RE.search(value)
+    if match:
+        year = int(match.group(1))
+        value = value[:match.start()]
+    quality = QUALITY_RE.search(value)
+    if quality:
+        value = value[:quality.start()]
+    title = re.sub(r"[._]+", " ", value)
+    title = re.sub(r"\s*-\s*$", "", title).strip(" -")
+    return {"title": re.sub(r"\s+", " ", title), "year": year}
+
+
+def longest_literal(pattern):
+    """Longest guaranteed-literal word in a regex, usable as an FTS prefilter.
+
+    Conservative: returns "" when alternation or classes make it ambiguous,
+    and ignores runs followed by a quantifier.
+    """
+    pattern = pattern or ""
+    if "|" in pattern:
+        return ""
+    best = ""
+    current = []
+    index = 0
+    in_class = False
+
+    def flush(following):
+        nonlocal best, current
+        run = "".join(current)
+        if run and following not in ("?", "*", "{") and len(run) > len(best):
+            best = run
+        current = []
+
+    while index < len(pattern):
+        char = pattern[index]
+        if in_class:
+            if char == "\\":
+                index += 2
+                continue
+            if char == "]":
+                in_class = False
+            index += 1
+            continue
+        if char == "[":
+            flush(pattern[index + 1:index + 2])
+            in_class = True
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(pattern):
+            flush(pattern[index + 2:index + 3])
+            index += 2
+            continue
+        if char.isalnum():
+            current.append(char)
+        else:
+            flush(char)
+        index += 1
+    flush("")
+    return best
+
+
+def parse_natural_query(text):
+    """Pull size, age and file-type hints out of a plain-English query.
+
+    'linux ISO from last week over 1 GB' -> text 'linux ISO', max_age_days 7,
+    min_size 1 GiB.
+    """
+    original = text or ""
+    result = {
+        "text": original, "min_size": 0, "max_size": 0,
+        "max_age_days": 0, "file_type": "",
+    }
+    leftover = original
+    for match in SIZE_TOKEN_RE.finditer(original):
+        qualifier = (match.group(1) or "").lower()
+        amount = int(float(match.group(2)) * SIZE_UNITS[match.group(3).lower()])
+        if qualifier in ("under", "below", "less than", "smaller than"):
+            result["max_size"] = amount
+        else:
+            result["min_size"] = amount
+    leftover = SIZE_TOKEN_RE.sub(" ", leftover)
+    for match in AGE_TOKEN_RE.finditer(original):
+        count = int(match.group(1) or 1)
+        days = max(1, round(count * AGE_UNITS_DAYS[match.group(2).lower()]))
+        result["max_age_days"] = max(result["max_age_days"], days)
+    leftover = AGE_TOKEN_RE.sub(" ", leftover)
+    lower = leftover.lower()
+    for kind, words in TYPE_WORDS.items():
+        if any(re.search(rf"\b{word}\b", lower) for word in words):
+            result["file_type"] = kind
+            break
+    result["text"] = re.sub(r"\s+", " ", leftover).strip()
+    return result

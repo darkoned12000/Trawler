@@ -1,10 +1,11 @@
 """SQLite storage: group lists, subscriptions and cached headers."""
+import re
 import sqlite3
 import time
 from datetime import datetime
 
 from . import config
-from .parsing import parse_search_query
+from .parsing import longest_literal, parse_search_query
 from .utils import like_pattern
 
 def server_key(host, port):
@@ -48,6 +49,33 @@ def db_connect():
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_article ON headers(server, group_name, article)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_date ON headers(server, group_name, timestamp)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_subject ON headers(server, group_name, subject)")
+    # Full-text search over cached headers (external content, kept in sync by triggers).
+    con.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS headers_fts USING fts5("
+        "subject, author, content='headers', content_rowid='rowid', tokenize='unicode61')"
+    )
+    con.execute(
+        "CREATE TRIGGER IF NOT EXISTS headers_fts_ai AFTER INSERT ON headers BEGIN "
+        "INSERT INTO headers_fts(rowid, subject, author) VALUES (new.rowid, new.subject, new.author); END"
+    )
+    con.execute(
+        "CREATE TRIGGER IF NOT EXISTS headers_fts_ad AFTER DELETE ON headers BEGIN "
+        "INSERT INTO headers_fts(headers_fts, rowid, subject, author) "
+        "VALUES ('delete', old.rowid, old.subject, old.author); END"
+    )
+    con.execute(
+        "CREATE TRIGGER IF NOT EXISTS headers_fts_au AFTER UPDATE OF subject, author ON headers BEGIN "
+        "INSERT INTO headers_fts(headers_fts, rowid, subject, author) "
+        "VALUES ('delete', old.rowid, old.subject, old.author); "
+        "INSERT INTO headers_fts(rowid, subject, author) VALUES (new.rowid, new.subject, new.author); END"
+    )
+    con.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS saved_searches ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT, name TEXT, query TEXT, "
+        "group_name TEXT DEFAULT '', min_size INTEGER DEFAULT 0, max_size INTEGER DEFAULT 0, "
+        "max_age_days INTEGER DEFAULT 0, last_rowid INTEGER DEFAULT 0, created TEXT DEFAULT '')"
+    )
     con.execute(
         "CREATE TABLE IF NOT EXISTS queue ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT NOT NULL, group_name TEXT DEFAULT '', "
@@ -486,3 +514,220 @@ def load_bandwidth_usage(month):
     row = con.execute("SELECT bytes FROM bandwidth_usage WHERE month = ?", (month,)).fetchone()
     con.close()
     return row[0] if row else 0
+
+
+# --------------------------------------------------------------------------
+# Full-text search and saved searches
+# --------------------------------------------------------------------------
+def get_setting(key, default=""):
+    con = db_connect()
+    row = con.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    con.close()
+    return row[0] if row else default
+
+
+def set_setting(key, value):
+    con = db_connect()
+    with con:
+        con.execute(
+            "INSERT INTO settings(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
+        )
+    con.close()
+
+
+def search_index_needed():
+    """True until the FTS index has been built once for existing headers."""
+    if get_setting("search_index_built") == "1":
+        return False
+    con = db_connect()
+    has_headers = con.execute("SELECT 1 FROM headers LIMIT 1").fetchone() is not None
+    con.close()
+    return has_headers
+
+
+def rebuild_search_index(connection=None):
+    """Rebuild the FTS index from the headers table (idempotent)."""
+    con = connection or db_connect()
+    try:
+        con.execute("INSERT INTO headers_fts(headers_fts) VALUES('rebuild')")
+        con.execute(
+            "INSERT INTO settings(key, value) VALUES ('search_index_built', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        if connection is None:
+            con.close()
+
+
+def fts_query(text):
+    """Turn 'foo bar -baz' into an FTS5 query ('"foo"* AND "bar"*' NOT '"baz"*')."""
+    include, exclude = parse_search_query(text)
+
+    def term(value):
+        return '"' + value.replace('"', '""') + '"*'
+
+    positive = " AND ".join(term(value) for value in include)
+    negative = " OR ".join(term(value) for value in exclude)
+    if positive and negative:
+        return f"({positive}) NOT ({negative})"
+    return positive
+
+
+def _search_where(key, group_name="", min_size=0, max_size=0, max_age_days=0, after_rowid=0):
+    where = ["h.server = ?"]
+    args = [key]
+    if group_name:
+        where.append("h.group_name = ?")
+        args.append(group_name)
+    if min_size > 0:
+        where.append("h.bytes >= ?")
+        args.append(min_size)
+    if max_size > 0:
+        where.append("h.bytes <= ?")
+        args.append(max_size)
+    if max_age_days > 0:
+        where.append("(h.timestamp = 0 OR h.timestamp >= ?)")
+        args.append(int(time.time()) - max_age_days * 86400)
+    if after_rowid:
+        where.append("h.rowid > ?")
+        args.append(after_rowid)
+    return " AND ".join(where), args
+
+
+def search_headers(key, text, limit, group_name="", min_size=0, max_size=0,
+                   max_age_days=0, after_rowid=0):
+    """Full-text search across cached headers; returns (rows, total).
+
+    Rows are (article, subject, author, date, timestamp, bytes, message_id,
+    lines, seen, bookmarked, refs, group_name).
+    """
+    query = fts_query(text)
+    if not query:
+        return [], 0
+    clause, args = _search_where(key, group_name, min_size, max_size, max_age_days, after_rowid)
+    con = db_connect()
+    try:
+        rows = con.execute(
+            "SELECT h.article, h.subject, h.author, h.date, h.timestamp, h.bytes, h.message_id, "
+            "h.lines, h.seen, h.bookmarked, h.refs, h.group_name "
+            "FROM headers_fts JOIN headers h ON h.rowid = headers_fts.rowid "
+            f"WHERE headers_fts MATCH ? AND {clause} ORDER BY h.timestamp DESC LIMIT ?",
+            [query] + args + [limit],
+        ).fetchall()
+        total = con.execute(
+            "SELECT COUNT(*) FROM headers_fts JOIN headers h ON h.rowid = headers_fts.rowid "
+            f"WHERE headers_fts MATCH ? AND {clause}",
+            [query] + args,
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        rows, total = [], 0
+    con.close()
+    return rows, total
+
+
+def search_max_rowid(key, text, group_name="", min_size=0, max_size=0, max_age_days=0):
+    query = fts_query(text)
+    if not query:
+        return 0
+    clause, args = _search_where(key, group_name, min_size, max_size, max_age_days)
+    con = db_connect()
+    try:
+        row = con.execute(
+            "SELECT COALESCE(MAX(h.rowid), 0) FROM headers_fts "
+            "JOIN headers h ON h.rowid = headers_fts.rowid "
+            f"WHERE headers_fts MATCH ? AND {clause}",
+            [query] + args,
+        ).fetchone()
+        result = row[0] if row else 0
+    except sqlite3.OperationalError:
+        result = 0
+    con.close()
+    return result
+
+
+def save_search(server, name, query, group_name="", min_size=0, max_size=0,
+                max_age_days=0, last_rowid=0):
+    con = db_connect()
+    with con:
+        cursor = con.execute(
+            "INSERT INTO saved_searches(server, name, query, group_name, min_size, max_size, "
+            "max_age_days, last_rowid, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (server, name, query, group_name, min_size, max_size, max_age_days, last_rowid,
+             datetime.now().strftime("%Y-%m-%d %H:%M")),
+        )
+        search_id = cursor.lastrowid
+    con.close()
+    return search_id
+
+
+def load_searches(server):
+    con = db_connect()
+    cursor = con.execute(
+        "SELECT id, name, query, group_name, min_size, max_size, max_age_days, last_rowid "
+        "FROM saved_searches WHERE server = ? ORDER BY name COLLATE NOCASE",
+        (server,),
+    )
+    rows = cursor.fetchall()
+    columns = [description[0] for description in cursor.description]
+    con.close()
+    return [dict(zip(columns, row)) for row in rows]
+
+
+def delete_search(search_id):
+    con = db_connect()
+    with con:
+        con.execute("DELETE FROM saved_searches WHERE id = ?", (search_id,))
+    con.close()
+
+
+def update_search_seen(search_id, last_rowid):
+    con = db_connect()
+    with con:
+        con.execute("UPDATE saved_searches SET last_rowid = ? WHERE id = ?", (last_rowid, search_id))
+    con.close()
+
+
+REGEX_SCAN_LIMIT = 50000
+
+
+def search_headers_regex(key, pattern, limit, group_name="", min_size=0,
+                         max_size=0, max_age_days=0):
+    """Regex search over subjects, using the FTS index as a prefilter.
+
+    Returns (rows, total) with the same row layout as search_headers.
+    Raises ValueError for an invalid pattern.
+    """
+    try:
+        regex = re.compile(pattern, re.I)
+    except re.error as exc:
+        raise ValueError(f"Invalid regular expression: {exc}") from None
+    literal = longest_literal(pattern)
+    clause, args = _search_where(key, group_name, min_size, max_size, max_age_days)
+    con = db_connect()
+    try:
+        if literal:
+            rows = con.execute(
+                "SELECT h.article, h.subject, h.author, h.date, h.timestamp, h.bytes, "
+                "h.message_id, h.lines, h.seen, h.bookmarked, h.refs, h.group_name "
+                "FROM headers_fts JOIN headers h ON h.rowid = headers_fts.rowid "
+                f"WHERE headers_fts MATCH ? AND {clause} ORDER BY h.timestamp DESC LIMIT ?",
+                ['"' + literal.replace('"', '""') + '"*'] + args + [REGEX_SCAN_LIMIT],
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT h.article, h.subject, h.author, h.date, h.timestamp, h.bytes, "
+                "h.message_id, h.lines, h.seen, h.bookmarked, h.refs, h.group_name "
+                f"FROM headers h WHERE {clause} ORDER BY h.timestamp DESC LIMIT ?",
+                args + [REGEX_SCAN_LIMIT],
+            ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    con.close()
+    matched = [row for row in rows if regex.search(row[1] or "")]
+    return matched[:limit], len(matched)
