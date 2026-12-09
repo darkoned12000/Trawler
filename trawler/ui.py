@@ -6,8 +6,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, Qt, QTimer
-from PySide6.QtGui import QAction, QFont, QGuiApplication, QPainter, QPen, QPolygonF
+from PySide6.QtCore import QByteArray, QPointF, Qt, QTimer
+from PySide6.QtGui import QAction, QFont, QGuiApplication, QIcon, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -29,10 +29,13 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTabWidget,
     QTableView,
+    QStyle,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -47,8 +50,11 @@ from .automation import finish_action, scan_auto_downloads, split_words
 from .db import (
     add_bandwidth_usage,
     auto_subscribe,
+    clear_history,
     count_group_headers,
     delete_search,
+    load_history,
+    load_bandwidth_months,
     load_bandwidth_usage,
     load_group_headers,
     load_group_info,
@@ -74,7 +80,15 @@ from .db import (
     set_subscription_folder,
     update_search_seen,
 )
-from .dialogs import GroupDirectoryDialog, HeaderFetchDialog, ServerSettingsDialog
+from .dialogs import (
+    FirstRunDialog,
+    GroupDirectoryDialog,
+    HeaderFetchDialog,
+    LogViewerDialog,
+    ServerSettingsDialog,
+    ShortcutDialog,
+    StatisticsDialog,
+)
 from .indexers import CATEGORIES as INDEXER_CATEGORIES, NewznabClient
 from .jobs import (
     ArticleFetchJob,
@@ -90,6 +104,7 @@ from .jobs import (
 from .models import (
     FILE_TYPE_FILTERS,
     GroupModel,
+    HistoryModel,
     PostNode,
     PostTreeModel,
     QueueModel,
@@ -103,6 +118,25 @@ from .parsing import parse_natural_query, parse_subject, release_metadata
 from .postproc import PostProcessJob
 from .queue import PRIORITY_LEVELS, QueueManager
 from .utils import date_with_age, format_duration, human_size, normalize_message_id, safe_filename
+
+_SYSTEM_PALETTE = None
+
+
+def install_qt_message_filter():
+    """Hide Qt's noisy per-script font-database warnings.
+
+    Rendering arbitrary data as text makes Qt scan every installed font for
+    every Unicode script; the messages are harmless but flood the terminal.
+    """
+    import sys
+    from PySide6.QtCore import qInstallMessageHandler
+
+    def handler(mode, context, message):
+        if message.startswith("qt.text.font.db") or "OpenType support missing" in message:
+            return
+        print(message, file=sys.stderr)
+
+    qInstallMessageHandler(handler)
 
 POST_LOAD_LIMIT = 20000
 POST_LOAD_STEP = 50000
@@ -170,6 +204,11 @@ class MainWindow(QMainWindow):
         self._auto_scanning = False
         self._postprocess_queue = []
         self._sab_jobs = set()
+        self._details_visible = True
+        self._last_split_sizes = None
+        self._browse_layout = None
+        self.tray = None
+        self._log_lines = []
         self.article_cache = {}
         self.pending_article = None
         self.preview_message_id = None
@@ -204,6 +243,8 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._apply_theme(self.theme_name)
         self._load_group_cache()
+        self._restore_layout()
+        self._setup_tray()
         self.queue_manager.start()
         self._bandwidth_tick()
         self._bandwidth_timer.start()
@@ -247,7 +288,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.toggle_queue_btn)
         outer.addLayout(toolbar)
 
-        split = QSplitter(Qt.Horizontal)
+        self.browse_split = split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
         self.groups_panel = QFrame()
         self.groups_panel.setFrameShape(QFrame.StyledPanel)
@@ -436,7 +477,7 @@ class MainWindow(QMainWindow):
         load_more_row.addWidget(self.load_more_label, 1)
         middle.addLayout(load_more_row)
 
-        right = QFrame()
+        self.details_panel = right = QFrame()
         right.setFrameShape(QFrame.StyledPanel)
         detail = QVBoxLayout(right)
         detail.addWidget(QLabel("<b>Post details</b>"))
@@ -449,7 +490,12 @@ class MainWindow(QMainWindow):
         self.detail_body.setWordWrap(True)
         self.detail_body.setTextFormat(Qt.RichText)
         self.detail_body.setObjectName("mutedHint")
-        detail.addWidget(self.detail_body)
+        self.detail_scroll = QScrollArea()
+        self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setFrameShape(QFrame.NoFrame)
+        self.detail_scroll.setMaximumHeight(180)
+        self.detail_scroll.setWidget(self.detail_body)
+        detail.addWidget(self.detail_scroll)
         preview_label = QLabel("<b>Article preview</b>")
         detail.addWidget(preview_label)
         self.article_preview = QPlainTextEdit()
@@ -466,15 +512,21 @@ class MainWindow(QMainWindow):
         self.read_article_btn.setToolTip("Load the text of the selected single-part post into the preview")
         self.detail_actions.addWidget(self.read_article_btn)
         self.download_btn = QPushButton("Download")
+        self.download_btn.setAccessibleName("Download selected")
         self.download_btn.setEnabled(False)
         self.download_btn.setToolTip("Download the selected file or collection")
         self.detail_actions.addWidget(self.download_btn)
         detail.addLayout(self.detail_actions)
 
+        self.content_split = QSplitter(Qt.Vertical)
+        self.content_split.addWidget(center)
+        self.content_split.addWidget(right)
         split.addWidget(self.groups_panel)
-        split.addWidget(center)
-        split.addWidget(right)
-        split.setSizes([360, 680, 360])
+        split.addWidget(self.content_split)
+        split.setSizes([360, 1040])
+        self.content_split.setSizes([480, 320])
+        self.content_split.setStretchFactor(0, 3)
+        self.content_split.setStretchFactor(1, 2)
         outer.addWidget(split, 1)
 
         self.queue_panel = QFrame()
@@ -528,6 +580,12 @@ class MainWindow(QMainWindow):
         self.min_completion.valueChanged.connect(self._schedule_post_reload)
         self.filters_btn.toggled.connect(self.filter_panel.setVisible)
         self.clear_filters_btn.clicked.connect(self._clear_post_filters)
+        self.post_tree.setAccessibleName("Posts")
+        self.all_groups_table.setAccessibleName("All newsgroups")
+        self.subscribed_groups_table.setAccessibleName("Subscribed newsgroups")
+        self.global_search.setAccessibleName("Search all groups")
+        self.post_search.setAccessibleName("Search posts")
+        self.log_box.setAccessibleName("Activity log")
         self.post_tree.customContextMenuRequested.connect(self._show_post_context_menu)
         self.post_tree.selectionModel().selectionChanged.connect(self._post_selected)
         self.read_article_btn.clicked.connect(self._read_selected_article)
@@ -790,9 +848,13 @@ class MainWindow(QMainWindow):
 
     def _log(self, message):
         stamp = datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {message}"
+        self._log_lines.append(line)
+        if len(self._log_lines) > 5000:
+            del self._log_lines[:1000]
         bar = self.log_box.verticalScrollBar()
         at_bottom = bar.value() >= bar.maximum() - 4
-        self.log_box.appendPlainText(f"[{stamp}] {message}")
+        self.log_box.appendPlainText(line)
         if at_bottom:
             bar.setValue(bar.maximum())
 
@@ -1499,6 +1561,7 @@ class MainWindow(QMainWindow):
     def _header_failed(self, message):
         self.status_label.setText(message)
         self._log(f"Header download failed: {message}")
+        self._notify("Header download failed", message)
 
     def _header_cancelled(self, message):
         self.status_label.setText(message)
@@ -1717,6 +1780,10 @@ class MainWindow(QMainWindow):
             + "."
         )
         paths = [item["final_path"] for item in completed]
+        self._notify(
+            "Download complete",
+            f"{len(completed)} file(s) finished" + (f", {len(failed)} failed" if failed else "") + ".",
+        )
         self._start_postprocess(paths)
         self._send_webhook(batch, paths, failed)
 
@@ -1878,6 +1945,7 @@ class MainWindow(QMainWindow):
         self.queue_table.setEditTriggers(QTableView.NoEditTriggers)
         self.queue_table.setAlternatingRowColors(True)
         self.queue_table.verticalHeader().hide()
+        self.queue_table.setAccessibleName("Download queue")
         self.queue_table.setDragDropMode(QAbstractItemView.InternalMove)
         self.queue_table.setDragDropOverwriteMode(False)
         self.queue_table.setDropIndicatorShown(True)
@@ -2010,6 +2078,11 @@ class MainWindow(QMainWindow):
             f"{global_speed / 1024:,.1f} KB/s" if global_speed > 0 else "Idle"
         )
         self.speed_graph.set_values(self.queue_manager.speed_history)
+        if self.tray is not None:
+            self.tray.setToolTip(
+                f"Trawler - {global_speed / 1024:,.1f} KB/s" if global_speed > 0
+                else "Trawler - idle"
+            )
 
     def _refresh_queue_strip(self):
         items = self.queue_manager.items
@@ -2238,6 +2311,11 @@ class MainWindow(QMainWindow):
             self._auto_scanning = False
         self._postprocess_queue = []
         self._sab_jobs = set()
+        self._details_visible = True
+        self._last_split_sizes = None
+        self._browse_layout = None
+        self.tray = None
+        self._log_lines = []
         if not files:
             return
         by_group = {}
@@ -2267,14 +2345,71 @@ class MainWindow(QMainWindow):
     def _build_history_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        heading = QLabel("Download history")
+        heading_row = QHBoxLayout()
+        heading = QLabel("History")
         heading.setStyleSheet("font-size: 18px; font-weight: 600;")
-        layout.addWidget(heading)
-        self.history_empty = QLabel("Completed and failed downloads will be recorded here.")
-        self.history_empty.setAlignment(Qt.AlignCenter)
-        self.history_empty.setObjectName("emptyState")
-        layout.addWidget(self.history_empty, 1)
+        self.history_search = QLineEdit()
+        self.history_search.setPlaceholderText("Filter history…")
+        self.history_search.setClearButtonEnabled(True)
+        self.history_clear_btn = QPushButton("Clear history")
+        heading_row.addWidget(heading)
+        heading_row.addStretch(1)
+        heading_row.addWidget(self.history_search)
+        heading_row.addWidget(self.history_clear_btn)
+        layout.addLayout(heading_row)
+
+        self.history_model = HistoryModel()
+        self.history_table = QTableView()
+        self.history_table.setModel(self.history_model)
+        self.history_table.setSelectionBehavior(QTableView.SelectRows)
+        self.history_table.setSelectionMode(QTableView.SingleSelection)
+        self.history_table.setEditTriggers(QTableView.NoEditTriggers)
+        self.history_table.setAlternatingRowColors(True)
+        self.history_table.verticalHeader().hide()
+        self._setup_columns(
+            self.history_table, "history", [300, 180, 90, 80, 140, 260]
+        )
+        layout.addWidget(self.history_table, 1)
+        self.history_note = QLabel("")
+        self.history_note.setObjectName("mutedHint")
+        layout.addWidget(self.history_note)
+        self.history_page = page
         self.tabs.addTab(page, "History")
+
+        self.history_search.textChanged.connect(self._reload_history)
+        self.history_clear_btn.clicked.connect(self._clear_history)
+        self.history_table.doubleClicked.connect(self._history_activated)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self._reload_history()
+
+    def _tab_changed(self, index):
+        if self.tabs.widget(index) is getattr(self, "history_page", None):
+            self._reload_history()
+
+    def _reload_history(self, *_):
+        if not hasattr(self, "history_model"):
+            return
+        rows = load_history(self._server_key(), self.history_search.text())
+        self.history_model.set_rows(rows)
+        count = len(rows)
+        self.history_note.setText(
+            f"{count:,} entr{'y' if count == 1 else 'ies'} shown"
+            + (" · double-click to copy the path" if count else "")
+        )
+
+    def _clear_history(self):
+        if QMessageBox.question(self, "Clear history", "Delete every history entry for this server?") != QMessageBox.Yes:
+            return
+        clear_history(self._server_key())
+        self._log("Cleared the download history.")
+        self._reload_history()
+
+    def _history_activated(self, index):
+        entry = self.history_model.row_at(index.row())
+        path = entry[5] or entry[6]
+        if path:
+            QGuiApplication.clipboard().setText(path)
+            self.status_label.setText("Path copied to the clipboard")
 
     def _build_status_bar(self):
         self.status_label = QLabel("Ready")
@@ -2292,18 +2427,47 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         file_menu = self.menuBar().addMenu("File")
         import_action = QAction("Import NZB…", self)
+        import_action.setShortcut("Ctrl+O")
         import_action.triggered.connect(self._import_nzb_dialog)
         file_menu.addAction(import_action)
         export_action = QAction("Export selected as NZB…", self)
+        export_action.setShortcut("Ctrl+E")
         export_action.triggered.connect(self._export_nzb)
         file_menu.addAction(export_action)
         rss_action = QAction("Check RSS feeds now", self)
+        rss_action.setShortcut("F5")
         rss_action.triggered.connect(self._check_rss)
         file_menu.addAction(rss_action)
         file_menu.addSeparator()
         quit_action = QAction("Quit", self)
+        quit_action.setShortcut("Ctrl+Q")
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
+
+        view_menu = self.menuBar().addMenu("View")
+        self.details_action = QAction("Show details panel", self)
+        self.details_action.setCheckable(True)
+        self.details_action.setChecked(True)
+        self.details_action.setShortcut("Ctrl+D")
+        self.details_action.toggled.connect(self.set_details_visible)
+        view_menu.addAction(self.details_action)
+        focus_search = QAction("Focus search", self)
+        focus_search.setShortcut("Ctrl+F")
+        focus_search.triggered.connect(self._focus_search)
+        view_menu.addAction(focus_search)
+        self.queue_action = QAction("Show download queue", self)
+        self.queue_action.setShortcut("Ctrl+L")
+        self.queue_action.triggered.connect(self.toggle_queue)
+        view_menu.addAction(self.queue_action)
+
+        help_menu = self.menuBar().addMenu("Help")
+        shortcuts_action = QAction("Keyboard shortcuts", self)
+        shortcuts_action.setShortcut("F1")
+        shortcuts_action.triggered.connect(self._show_shortcuts)
+        help_menu.addAction(shortcuts_action)
+        log_action = QAction("View activity log", self)
+        log_action.triggered.connect(self._show_log_viewer)
+        help_menu.addAction(log_action)
 
         # Keep the menu bar clear on the left and place app controls at the far right.
         corner = QWidget(self.menuBar())
@@ -2316,8 +2480,15 @@ class MainWindow(QMainWindow):
         settings_button.setPopupMode(QToolButton.InstantPopup)
         settings_menu = QMenu(settings_button)
         server_action = QAction("Preferences…", self)
+        server_action.setShortcut("Ctrl+,")
         server_action.triggered.connect(self.open_settings)
         settings_menu.addAction(server_action)
+        statistics_action = QAction("Statistics…", self)
+        statistics_action.triggered.connect(self.open_statistics)
+        settings_menu.addAction(statistics_action)
+        setup_action = QAction("First-run setup…", self)
+        setup_action.triggered.connect(self.open_setup_wizard)
+        settings_menu.addAction(setup_action)
         settings_button.setMenu(settings_menu)
 
         exit_button = QPushButton("Exit", corner)
@@ -2336,27 +2507,65 @@ class MainWindow(QMainWindow):
 
     def _apply_theme(self, theme):
         app = QApplication.instance()
+        app.setPalette(self._palette_for(app, theme))
+        # Widgets cache their palette during a style polish, so re-applying the
+        # stylesheet after the palette change is what makes every existing
+        # widget repaint with the new colours (otherwise it lags one theme).
+        app.setStyleSheet("")
         app.setStyleSheet(BASE_STYLE)
-        if theme == "system":
-            app.setPalette(app.style().standardPalette())
-            return
-        from PySide6.QtGui import QPalette, QColor
-        palette = QPalette()
+
+    def _palette_for(self, app, theme):
+        from PySide6.QtGui import QColor, QPalette
         if theme == "dark":
-            palette.setColor(QPalette.Window, QColor("#20242b"))
-            palette.setColor(QPalette.WindowText, QColor("#e7eaf0"))
-            palette.setColor(QPalette.Base, QColor("#171a20"))
-            palette.setColor(QPalette.AlternateBase, QColor("#252a33"))
-            palette.setColor(QPalette.ToolTipBase, QColor("#2b303a"))
-            palette.setColor(QPalette.ToolTipText, QColor("#f4f5f7"))
-            palette.setColor(QPalette.Text, QColor("#e7eaf0"))
-            palette.setColor(QPalette.Button, QColor("#2b303a"))
-            palette.setColor(QPalette.ButtonText, QColor("#e7eaf0"))
-            palette.setColor(QPalette.Highlight, QColor("#3d78b8"))
-            palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
-        else:
-            palette = app.style().standardPalette()
-        app.setPalette(palette)
+            return self._dark_palette(app)
+        if theme == "light":
+            return QPalette(app.style().standardPalette())
+        # Follow the desktop. Qt may know the colour scheme even when the
+        # palette it was given is wrong; otherwise use what the desktop gave us.
+        hints = app.styleHints()
+        scheme = hints.colorScheme() if hasattr(hints, "colorScheme") else None
+        if scheme is not None and getattr(scheme, "name", "") == "Dark":
+            return self._dark_palette(app)
+        return self._system_palette(app)
+
+    @staticmethod
+    def _system_palette(app):
+        global _SYSTEM_PALETTE
+        if _SYSTEM_PALETTE is None:
+            _SYSTEM_PALETTE = app.palette()
+        return _SYSTEM_PALETTE
+
+    @staticmethod
+    def _dark_palette(app):
+        from PySide6.QtGui import QColor, QPalette
+        palette = QPalette(app.style().standardPalette())
+        colors = {
+            QPalette.Window: "#20242b",
+            QPalette.WindowText: "#e7eaf0",
+            QPalette.Base: "#171a20",
+            QPalette.AlternateBase: "#252a33",
+            QPalette.ToolTipBase: "#2b303a",
+            QPalette.ToolTipText: "#f4f5f7",
+            QPalette.Text: "#e7eaf0",
+            QPalette.Button: "#2b303a",
+            QPalette.ButtonText: "#e7eaf0",
+            QPalette.BrightText: "#ff6b6b",
+            QPalette.Light: "#3a404b",
+            QPalette.Midlight: "#2e343e",
+            QPalette.Mid: "#262b34",
+            QPalette.Dark: "#14171c",
+            QPalette.Shadow: "#0d0f13",
+            QPalette.Highlight: "#3d78b8",
+            QPalette.HighlightedText: "#ffffff",
+            QPalette.Link: "#6aa9e9",
+            QPalette.LinkVisited: "#a07ad0",
+            QPalette.PlaceholderText: "#8a8f98",
+        }
+        for role, color in colors.items():
+            palette.setColor(role, QColor(color))
+        for role in (QPalette.Text, QPalette.WindowText, QPalette.ButtonText):
+            palette.setColor(QPalette.Disabled, role, QColor("#6b7280"))
+        return palette
 
     def open_settings(self):
         dialog = ServerSettingsDialog(self.config, self.theme_name, self)
@@ -2372,6 +2581,7 @@ class MainWindow(QMainWindow):
                 f"{self.config.get('port', 563)}."
             )
             self.queue_manager.set_config(self.config)
+            self._apply_browse_layout(self.config.get("browse_layout", "stacked"))
             self._bandwidth_tick()
             self._restart_automation()
             self._load_group_cache()
@@ -2421,6 +2631,174 @@ class MainWindow(QMainWindow):
             rows, updated = load_groups(self._server_key())
         GroupDirectoryDialog(rows, updated, self).exec()
 
+    def _focus_search(self):
+        self.global_search.setFocus()
+        self.global_search.selectAll()
+
+    def _show_log_viewer(self):
+        LogViewerDialog(self._log_lines, self).exec()
+
+    def open_statistics(self):
+        StatisticsDialog(load_bandwidth_months(), load_server_stats(), self).exec()
+
+    def open_setup_wizard(self):
+        dialog = FirstRunDialog(self.config, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        server = dialog.get_server()
+        if not server["host"]:
+            return
+        servers = config.server_entries(self.config)
+        entry = next((item for item in servers if int(item.get("priority", 0)) == 0), None)
+        if entry is None:
+            servers.insert(0, server)
+        else:
+            servers[servers.index(entry)] = server
+        self.config["servers"] = servers
+        for key in ("host", "port", "ssl", "username", "password", "connections"):
+            self.config[key] = server[key]
+        self._save_config()
+        self._log(f"Configured the Usenet server {server['host']}:{server['port']}.")
+        self.queue_manager.set_config(self.config)
+        self._load_group_cache()
+
+    def maybe_show_first_run(self):
+        if self.config.get("first_run_done"):
+            return
+        primary = config.primary_server(self.config)
+        if not primary.get("host"):
+            self.open_setup_wizard()
+        self.config["first_run_done"] = True
+        self._save_config()
+
+    def _show_shortcuts(self):
+        ShortcutDialog([
+            ("Ctrl+O", "Import an NZB file"),
+            ("Ctrl+E", "Export the selected post as NZB"),
+            ("F5", "Check RSS feeds now"),
+            ("Ctrl+F", "Focus the search box"),
+            ("Ctrl+D", "Show/hide the details panel"),
+            ("Ctrl+L", "Show/hide the download queue"),
+            ("Ctrl+,", "Open Preferences"),
+            ("Ctrl+Q", "Quit Trawler"),
+            ("F1", "Show this shortcut sheet"),
+        ], self).exec()
+
+    def _setup_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = None
+            return
+        self.tray = QSystemTrayIcon(self._app_icon(), self)
+        menu = QMenu(self)
+        show_action = menu.addAction("Show Trawler")
+        show_action.triggered.connect(self._show_window)
+        self.tray_pause_action = menu.addAction("Pause downloads")
+        self.tray_pause_action.triggered.connect(self._toggle_pause)
+        menu.addSeparator()
+        quit_action = menu.addAction("Quit")
+        quit_action.triggered.connect(self.close)
+        self.tray.setContextMenu(menu)
+        self.tray.setToolTip("Trawler")
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.show()
+
+    def _app_icon(self):
+        path = Path(__file__).resolve().parent.parent / "assets" / "Trawler_Logo.jpeg"
+        if path.exists():
+            return QIcon(str(path))
+        return self.style().standardIcon(QStyle.SP_ComputerIcon)
+
+    def _show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            if self.isVisible():
+                self.hide()
+            else:
+                self._show_window()
+
+    def _toggle_pause(self):
+        if self.queue_manager.is_paused():
+            self.queue_manager.resume_all()
+            self._log("Downloads resumed from the tray.")
+        else:
+            self.queue_manager.pause_all()
+            self._log("Downloads paused from the tray.")
+        self._update_tray_pause_text()
+
+    def _update_tray_pause_text(self):
+        if self.tray is not None:
+            self.tray_pause_action.setText(
+                "Resume downloads" if self.queue_manager.is_paused() else "Pause downloads"
+            )
+
+    def _notify(self, title, message):
+        if not self.config.get("notifications_enabled", True):
+            return
+        if self.tray is not None and QSystemTrayIcon.supportsMessages():
+            self.tray.showMessage(title, message, QSystemTrayIcon.Information, 5000)
+
+    def _restore_layout(self):
+        geometry = self.config.get("window_geometry")
+        if geometry:
+            self.restoreGeometry(QByteArray.fromBase64(geometry.encode()))
+        state = self.config.get("window_state")
+        if state:
+            self.restoreState(QByteArray.fromBase64(state.encode()))
+        sizes = self.config.get("browse_splitter")
+        if sizes:
+            self.browse_split.setSizes([int(value) for value in sizes][:2])
+        self._apply_browse_layout(self.config.get("browse_layout", "stacked"))
+        self.set_details_visible(bool(self.config.get("details_visible", True)))
+
+    def _apply_browse_layout(self, mode):
+        """Two columns (posts above details) or the classic three columns."""
+        mode = mode if mode in ("stacked", "classic") else "stacked"
+        self._browse_layout = mode
+        if mode == "classic":
+            self.content_split.setOrientation(Qt.Horizontal)
+            self.content_split.setSizes(
+                [int(value) for value in self.config.get("content_split_classic") or [700, 500]]
+            )
+        else:
+            self.content_split.setOrientation(Qt.Vertical)
+            self.content_split.setSizes(
+                [int(value) for value in self.config.get("content_split_stacked") or [480, 320]]
+            )
+
+    def _save_layout(self):
+        self.config["window_geometry"] = bytes(self.saveGeometry().toBase64()).decode()
+        self.config["window_state"] = bytes(self.saveState().toBase64()).decode()
+        self.config["browse_splitter"] = self.browse_split.sizes()
+        mode = self._browse_layout or "stacked"
+        self.config["browse_layout"] = mode
+        key = "content_split_classic" if mode == "classic" else "content_split_stacked"
+        self.config[key] = (
+            self.content_split.sizes() if self._details_visible else self._last_split_sizes
+        ) or ([700, 500] if mode == "classic" else [480, 320])
+        self.config["details_visible"] = self._details_visible
+
+    def set_details_visible(self, visible):
+        visible = bool(visible)
+        if visible == self._details_visible:
+            if self.details_action.isChecked() != visible:
+                self.details_action.blockSignals(True)
+                self.details_action.setChecked(visible)
+                self.details_action.blockSignals(False)
+            return
+        if not visible:
+            self._last_split_sizes = self.content_split.sizes()
+        self._details_visible = visible
+        self.details_panel.setVisible(visible)
+        self.details_action.blockSignals(True)
+        self.details_action.setChecked(visible)
+        self.details_action.blockSignals(False)
+        if visible and self._last_split_sizes:
+            self.content_split.setSizes(self._last_split_sizes)
+
     def toggle_queue(self):
         visible = not self.queue_panel.isVisible()
         self.queue_panel.setVisible(visible)
@@ -2433,6 +2811,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Background work did not stop in time; try closing again.")
             event.ignore()
             return
+        self._save_layout()
         self._save_config()
         super().closeEvent(event)
 

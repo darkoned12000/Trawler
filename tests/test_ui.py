@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from trawler import bandwidth, config, db, dialogs, nntp, nzb, ui
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox
 from tests.base import QtTestCase, process_until
@@ -291,6 +292,67 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.server_table.item(0, 3).text(), "1")
         self.assertEqual(self.win.server_table.item(0, 4).text(), "2.0 KB")
 
+    def test_details_panel_toggles_and_layout_is_saved(self):
+        self.assertTrue(self.win.details_panel.isVisibleTo(self.win))
+        self.win.set_details_visible(False)
+        self.assertFalse(self.win.details_panel.isVisibleTo(self.win))
+        self.assertFalse(self.win.details_action.isChecked())
+        self.win.set_details_visible(True)
+        self.assertTrue(self.win.details_panel.isVisibleTo(self.win))
+        self.win._save_layout()
+        self.assertTrue(self.win.config["details_visible"])
+        self.assertEqual(len(self.win.config["browse_splitter"]), 2)
+        self.assertEqual(len(self.win.config["content_split_stacked"]), 2)
+        self.assertIn("window_geometry", self.win.config)
+
+    def test_browse_layout_can_be_switched_and_restored(self):
+        self.assertEqual(self.win.content_split.orientation(), Qt.Vertical)
+        self.win._apply_browse_layout("classic")
+        self.assertEqual(self.win.content_split.orientation(), Qt.Horizontal)
+        self.win._save_layout()
+        self.assertEqual(self.win.config["browse_layout"], "classic")
+        self.win._apply_browse_layout("stacked")
+        self.assertEqual(self.win.content_split.orientation(), Qt.Vertical)
+
+    def test_saved_layout_is_restored(self):
+        self.win.config["details_visible"] = False
+        self.win._restore_layout()
+        self.assertFalse(self.win.details_panel.isVisibleTo(self.win))
+
+    def test_history_tab_lists_and_filters(self):
+        db.add_history(self.key, "Movie.mkv", "alt.movies", 1000, "completed", "/dl/Movie.mkv")
+        db.add_history(self.key, "Show.rar", "alt.tv", 500, "failed", "", "missing")
+        self.win._reload_history()
+        self.assertEqual(self.win.history_model.rowCount(), 2)
+        self.win.history_search.setText("movie")
+        self.assertEqual(self.win.history_model.rowCount(), 1)
+        self.win.history_search.setText("")
+        self.assertEqual(self.win.history_model.rowCount(), 2)
+
+    def test_dark_theme_palette(self):
+        self.win._apply_theme("dark")
+        palette = self.app.palette()
+        self.assertEqual(palette.window().color().name(), "#20242b")
+        self.assertEqual(palette.placeholderText().color().name(), "#8a8f98")
+        self.win._apply_theme("system")
+
+    def test_accessible_names(self):
+        self.assertEqual(self.win.post_tree.accessibleName(), "Posts")
+        self.assertEqual(self.win.global_search.accessibleName(), "Search all groups")
+        self.assertEqual(self.win.log_box.accessibleName(), "Activity log")
+
+    def test_maybe_show_first_run_only_once(self):
+        self.win.config.pop("first_run_done", None)
+        self.win.config["servers"] = []
+        self.win.config["host"] = ""
+        calls = []
+        self.win.open_setup_wizard = lambda: calls.append(1)
+        self.win.maybe_show_first_run()
+        self.assertEqual(calls, [1])
+        self.assertTrue(self.win.config["first_run_done"])
+        self.win.maybe_show_first_run()
+        self.assertEqual(calls, [1])
+
     def test_column_widths_are_interactive_and_remembered(self):
         header = self.win.post_tree.header()
         for column in range(self.win.post_model.columnCount()):
@@ -470,6 +532,19 @@ class SettingsActivityTests(QtTestCase):
 
 
 class ServerSettingsDialogTests(QtTestCase):
+    def test_interface_settings_roundtrip(self):
+        dialog = dialogs.ServerSettingsDialog(
+            {"browse_layout": "classic", "notifications_enabled": False}, "system"
+        )
+        saved = dialog.get_config()
+        self.assertEqual(saved["browse_layout"], "classic")
+        self.assertFalse(saved["notifications_enabled"])
+        dialog.browse_layout.setCurrentIndex(dialog.browse_layout.findData("stacked"))
+        dialog.notifications_enabled.setChecked(True)
+        saved = dialog.get_config()
+        self.assertEqual(saved["browse_layout"], "stacked")
+        self.assertTrue(saved["notifications_enabled"])
+
     def test_download_folder_setting(self):
         dialog = dialogs.ServerSettingsDialog({"download_dir": "/tmp/incoming"}, "system")
         self.assertEqual(dialog.download_dir.text(), "/tmp/incoming")
@@ -558,6 +633,48 @@ class ServerSettingsDialogTests(QtTestCase):
         self.assertEqual(saved["auto_rules"][0]["file_type"], "video")
         self.assertTrue(saved["download_schedule_enabled"])
         self.assertEqual(saved["download_start"], "01:00")
+
+
+class PolishTests(QtTestCase):
+    def test_first_run_preset_fills_fields(self):
+        dialog = dialogs.FirstRunDialog({})
+        dialog.preset.setCurrentIndex(1)  # Eweka
+        self.assertEqual(dialog.host.text(), "news.eweka.nl")
+        server = dialog.get_server()
+        self.assertEqual(server["host"], "news.eweka.nl")
+        self.assertEqual(server["priority"], 0)
+        self.assertTrue(server["enabled"])
+
+    def test_statistics_dialog(self):
+        months = [("2026-12", 2 * 1024 ** 3), ("2026-11", 1024 ** 3)]
+        servers = {
+            "news.example.com:563": {
+                "articles": 10, "failures": 1, "bytes": 2048, "seconds": 2,
+            }
+        }
+        dialog = dialogs.StatisticsDialog(months, servers)
+        self.assertEqual(dialog.month_table.rowCount(), 2)
+        self.assertIn("3.0 GB", dialog.month_total.text())
+        self.assertEqual(dialog.server_table.item(0, 1).text(), "10")
+        self.assertEqual(dialog.server_table.item(0, 3).text(), "2.0 KB")
+
+    def test_log_viewer_filters_and_redacts(self):
+        lines = ["[1] password=secret", "[2] hello world"]
+        dialog = dialogs.LogViewerDialog(lines)
+        self.assertIn("hello world", dialog.view.toPlainText())
+        self.assertNotIn("secret", dialog.view.toPlainText())
+        self.assertIn("password=***", dialog.view.toPlainText())
+        dialog.filter.setText("hello")
+        self.assertNotIn("password", dialog.view.toPlainText())
+        self.assertIn("Trawler diagnostics", dialog.diagnostics_text())
+
+    def test_redact_secrets(self):
+        self.assertEqual(
+            dialogs.redact_secrets("password=abc apikey: xyz"), "password=*** apikey: ***"
+        )
+        self.assertEqual(
+            dialogs.redact_secrets("AUTHINFO PASS hunter2"), "AUTHINFO PASS ***"
+        )
 
 
 class HeaderFetchDialogTests(QtTestCase):

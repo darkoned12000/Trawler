@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 
 from trawler import db, jobs, models, nntp, ui
 from tests.base import QtTestCase, process_until
-from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles
+from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles, yenc_encode
 
 
 class ArticleProtocolTests(unittest.TestCase):
@@ -138,6 +138,35 @@ class ThreadingTests(unittest.TestCase):
 
 
 class ArticleFetchJobTests(QtTestCase):
+
+    def test_binary_article_preview_is_a_summary(self):
+        articles = sample_articles(1)
+        rar = b"Rar!\x1a\x07\x01\x00" + b"y" * 300
+        articles[1]["body_bytes"] = yenc_encode(
+            rar, name="movie.part01.rar", size=5000, part=1, total=3,
+            begin=1, end=len(rar),
+        )
+        with FakeNNTPServer(handler_for(articles)) as server:
+            cfg = {
+                "host": "127.0.0.1", "port": server.port, "ssl": False,
+                "username": "", "password": "",
+            }
+            job = jobs.ArticleFetchJob(cfg, "<msg1@example.com>")
+            result = {}
+            job.succeeded.connect(
+                lambda message_id, text: result.setdefault("ok", (message_id, text))
+            )
+            job.failed.connect(lambda message_id, message: result.setdefault("fail", message))
+            job.start()
+            self.assertTrue(process_until(self.app, job.isFinished))
+            self.app.processEvents()
+            job.wait()
+        self.assertIn("ok", result, result)
+        text = result["ok"][1]
+        self.assertIn("Binary post (yEnc)", text)
+        self.assertIn("movie.part01.rar", text)
+        self.assertIn("RAR archive", text)
+
     def test_fetches_an_article(self):
         with FakeNNTPServer(handler_for(sample_articles(3))) as server:
             cfg = {

@@ -15,6 +15,7 @@ not care which encoding a post used:
 """
 import base64
 import binascii
+import quopri
 import zlib
 
 # yEnc adds 42 to every byte; a translate table does that at C speed.
@@ -171,3 +172,100 @@ def decode_article(headers, body):
         "encoding": "raw", "name": "", "size": len(body), "part": 0, "total": 0,
         "begin": 0, "end": 0, "data": body, "pcrc32": None, "crc32": None,
     }
+
+
+# --------------------------------------------------------------------------
+# Previewing an article: text vs. binary payload
+# --------------------------------------------------------------------------
+FILE_SIGNATURES = [
+    (b"Rar!\x1a\x07", "RAR archive"),
+    (b"PK\x03\x04", "ZIP archive"),
+    (b"7z\xbc\xaf\x27\x1c", "7z archive"),
+    (b"\x1f\x8b", "gzip archive"),
+    (b"\xfd7zXZ\x00", "xz archive"),
+    (b"BZh", "bzip2 archive"),
+    (b"\x89PNG\r\n\x1a\n", "PNG image"),
+    (b"\xff\xd8\xff", "JPEG image"),
+    (b"GIF87a", "GIF image"),
+    (b"GIF89a", "GIF image"),
+    (b"%PDF", "PDF document"),
+    (b"ID3", "MP3 audio"),
+    (b"fLaC", "FLAC audio"),
+    (b"OggS", "Ogg media"),
+    (b"\x1aE\xdf\xa3", "Matroska/WebM video"),
+    (b"MZ", "Windows executable"),
+    (b"\x7fELF", "ELF binary"),
+]
+
+
+def sniff_type(data):
+    """A short human label for a payload, guessed from its first bytes."""
+    if not data:
+        return "empty"
+    head = data[:16]
+    for signature, label in FILE_SIGNATURES:
+        if head.startswith(signature):
+            return label
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "MP4 video"
+    if head.startswith(b"PAR2"):
+        return "PAR2 recovery data"
+    if head.startswith(b"=ybegin"):
+        return "yEnc data"
+    return "unknown binary data"
+
+
+def preview_article(headers, body):
+    """Describe an article for the preview pane.
+
+    Text posts come back as {"kind": "text", "text": ...}; encoded
+    attachments as {"kind": "binary", encoding, name, part, total, size,
+    data_size, detected}.
+    """
+    if b"=ybegin" in body[:2048]:
+        decoded = decode_yenc(body)
+        return {
+            "kind": "binary", "encoding": "yEnc",
+            "name": decoded["name"], "part": decoded["part"], "total": decoded["total"],
+            "size": decoded["size"], "data_size": len(decoded["data"]),
+            "detected": sniff_type(decoded["data"]),
+        }
+    transfer = (headers.get("Content-Transfer-Encoding") or "").strip().lower()
+    if transfer == "base64":
+        decoded = decode_base64(body)
+        return {
+            "kind": "binary", "encoding": "base64", "name": decoded["name"],
+            "part": 0, "total": 0, "size": decoded["size"],
+            "data_size": len(decoded["data"]), "detected": sniff_type(decoded["data"]),
+        }
+    if body.lstrip().startswith(b"begin "):
+        decoded = decode_uu(body)
+        return {
+            "kind": "binary", "encoding": "uuencode", "name": decoded["name"],
+            "part": 0, "total": 0, "size": decoded["size"],
+            "data_size": len(decoded["data"]), "detected": sniff_type(decoded["data"]),
+        }
+    if transfer == "quoted-printable":
+        body = quopri.decodestring(body)
+    charset = headers.get_content_charset() or "utf-8"
+    try:
+        text = body.decode(charset, "replace")
+    except LookupError:
+        text = body.decode("utf-8", "replace")
+    return {"kind": "text", "text": text.replace("\r\n", "\n")}
+
+
+def format_preview(preview):
+    """A readable preview string (the summary for binary posts)."""
+    if preview["kind"] == "text":
+        return preview["text"]
+    lines = [f"Binary post ({preview['encoding']}) - not readable as text.", ""]
+    if preview["name"]:
+        lines.append(f"File: {preview['name']}")
+    if preview["part"]:
+        lines.append(f"Part: {preview['part']} of {preview['total'] or '?'}")
+    if preview["size"]:
+        lines.append(f"File size: {preview['size']:,} bytes")
+    lines.append(f"This part: {preview['data_size']:,} bytes")
+    lines.append(f"Detected content: {preview['detected']}")
+    return "\n".join(lines)

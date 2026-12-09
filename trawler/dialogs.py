@@ -1,7 +1,9 @@
 """Settings, group directory and header fetch dialogs."""
+import re
 from pathlib import Path
 
 from PySide6.QtCore import QTime, Qt, Signal
+from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -16,11 +18,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
@@ -32,6 +37,7 @@ from .indexers import CATEGORIES as INDEXER_CATEGORIES
 from .jobs import PortScanJob, ServerJob
 from .models import FILE_TYPE_FILTERS, GroupModel
 from .postproc import find_tool
+from .utils import human_size
 
 class ServerSettingsDialog(QDialog):
     activity = Signal(str)  # forwarded to the main activity console
@@ -140,7 +146,7 @@ class ServerSettingsDialog(QDialog):
         server_layout.addWidget(self.server_status)
         self.server_entries = []
         self._load_servers(self.config)
-        self._add_section("Server", server_page)
+        self._add_section("Servers", server_page)
 
         downloads_page = QWidget()
         downloads_form = QFormLayout(downloads_page)
@@ -307,12 +313,21 @@ class ServerSettingsDialog(QDialog):
         idx = self.theme.findData(theme)
         self.theme.setCurrentIndex(max(0, idx))
         appearance_form.addRow("Appearance", self.theme)
+        self.browse_layout = QComboBox()
+        self.browse_layout.addItem("Posts above details (two columns)", "stacked")
+        self.browse_layout.addItem("Details beside posts (three columns)", "classic")
+        layout_index = self.browse_layout.findData(self.config.get("browse_layout", "stacked"))
+        self.browse_layout.setCurrentIndex(max(0, layout_index))
+        appearance_form.addRow("Browse layout", self.browse_layout)
+        self.notifications_enabled = QCheckBox("Desktop notifications for finished downloads and errors")
+        self.notifications_enabled.setChecked(bool(self.config.get("notifications_enabled", True)))
+        appearance_form.addRow("", self.notifications_enabled)
         note = QLabel("Theme changes apply immediately when you save these settings.")
         note.setWordWrap(True)
         appearance_form.addRow(note)
         self._add_section("RSS Feeds", self._build_rss_page())
         self._add_section("Automation", self._build_automation_page())
-        self._add_section("Appearance", appearance_page)
+        self._add_section("Interface", appearance_page)
         self.section_list.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.section_list.setCurrentRow(0)
         for page in self._pages:
@@ -926,6 +941,9 @@ class ServerSettingsDialog(QDialog):
             "webhook_url": self.webhook_url.text().strip(),
             "api_enabled": self.api_enabled.isChecked(),
             "api_port": self.api_port.value(),
+            "theme": self.theme.currentData() or "system",
+            "notifications_enabled": self.notifications_enabled.isChecked(),
+            "browse_layout": self.browse_layout.currentData() or "stacked",
         }
 
     def _run_job(self, mode):
@@ -1156,3 +1174,261 @@ class HeaderFetchDialog(QDialog):
             "articles": self.articles.value(),
             "days": self.days.value(),
         }
+
+
+class ShortcutDialog(QDialog):
+    """A readable sheet of the keyboard shortcuts."""
+
+    def __init__(self, shortcuts, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Keyboard shortcuts")
+        self.setMinimumSize(460, 420)
+        layout = QVBoxLayout(self)
+        table = QTableWidget(len(shortcuts), 2)
+        table.setHorizontalHeaderLabels(["Shortcut", "Action"])
+        table.verticalHeader().hide()
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        for row, (keys, action) in enumerate(shortcuts):
+            table.setItem(row, 0, QTableWidgetItem(keys))
+            table.setItem(row, 1, QTableWidgetItem(action))
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+PROVIDER_PRESETS = [
+    ("Custom", "", 563, True, 4),
+    ("Eweka", "news.eweka.nl", 563, True, 4),
+    ("Giganews", "news.giganews.com", 563, True, 4),
+    ("Newshosting", "news.newshosting.com", 563, True, 4),
+    ("UsenetServer", "news.usenetserver.com", 563, True, 4),
+    ("Newsgroup Ninja", "news.newsgroup.ninja", 563, True, 8),
+]
+
+
+class FirstRunDialog(QDialog):
+    """A small setup wizard: provider preset, credentials, test, save."""
+
+    def __init__(self, config_data, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Welcome to Trawler")
+        self.setMinimumWidth(560)
+        self.job = None
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Connect to your Usenet provider to get started. These details are "
+            "in your provider's welcome email or account page."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        form = QFormLayout()
+        self.preset = QComboBox()
+        for name, _host, _port, _ssl, _connections in PROVIDER_PRESETS:
+            self.preset.addItem(name)
+        current = config_data.get("host", "")
+        for index, (_name, host, _port, _ssl, _conn) in enumerate(PROVIDER_PRESETS):
+            if host and host == current:
+                self.preset.setCurrentIndex(index)
+                break
+        self.host = QLineEdit(config_data.get("host", ""))
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setValue(int(config_data.get("port", 563)))
+        self.use_ssl = QCheckBox("Use SSL/TLS")
+        self.use_ssl.setChecked(bool(config_data.get("ssl", True)))
+        self.connections = QSpinBox()
+        self.connections.setRange(1, 16)
+        self.connections.setValue(int(config_data.get("connections", 4)))
+        self.username = QLineEdit(config_data.get("username", ""))
+        self.password = QLineEdit(config_data.get("password", ""))
+        self.password.setEchoMode(QLineEdit.Password)
+        form.addRow("Provider", self.preset)
+        form.addRow("Server address", self.host)
+        form.addRow("Port", self.port)
+        form.addRow("", self.use_ssl)
+        form.addRow("Parallel connections", self.connections)
+        form.addRow("Username", self.username)
+        form.addRow("Password", self.password)
+        layout.addLayout(form)
+        self.test_btn = QPushButton("Test connection")
+        self.status = QLabel("Pick a provider or enter your server details.")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.test_btn)
+        layout.addWidget(self.status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.preset.currentIndexChanged.connect(self._preset_changed)
+        self.test_btn.clicked.connect(self._test_connection)
+
+    def _preset_changed(self, index):
+        _name, host, port, ssl, connections = PROVIDER_PRESETS[index]
+        if not host:
+            return
+        self.host.setText(host)
+        self.use_ssl.setChecked(ssl)
+        self.port.setValue(port)
+        self.connections.setValue(connections)
+
+    def get_server(self):
+        return {
+            "name": self.host.text().strip() or "Primary",
+            "host": self.host.text().strip(),
+            "port": self.port.value(),
+            "ssl": self.use_ssl.isChecked(),
+            "username": self.username.text().strip(),
+            "password": self.password.text(),
+            "connections": self.connections.value(),
+            "priority": 0,
+            "enabled": True,
+            "proxy": {},
+        }
+
+    def _test_connection(self):
+        cfg = self.get_server()
+        if not cfg["host"]:
+            self.status.setText("Enter your server address first.")
+            return
+        if self.job is not None and self.job.isRunning():
+            return
+        self.test_btn.setEnabled(False)
+        self.status.setText("Connecting…")
+        self.job = ServerJob(cfg, "test", self)
+        self.job.progress.connect(self.status.setText)
+        self.job.succeeded.connect(self._test_done)
+        self.job.failed.connect(self._test_failed)
+        self.job.start()
+
+    def _test_done(self, message):
+        self.test_btn.setEnabled(True)
+        self.status.setText(message)
+
+    def _test_failed(self, message):
+        self.test_btn.setEnabled(True)
+        self.status.setText(message)
+
+    def reject(self):
+        if self.job is not None and self.job.isRunning():
+            return
+        super().reject()
+
+
+class StatisticsDialog(QDialog):
+    """Monthly data usage and per-server totals."""
+
+    def __init__(self, months, servers, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Statistics")
+        self.setMinimumSize(640, 520)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("<b>Data used per month</b>"))
+        self.month_table = QTableWidget(len(months), 2)
+        self.month_table.setHorizontalHeaderLabels(["Month", "Data used"])
+        self.month_table.verticalHeader().hide()
+        self.month_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.month_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.month_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        total = 0
+        for row, (month, nbytes) in enumerate(months):
+            total += int(nbytes or 0)
+            self.month_table.setItem(row, 0, QTableWidgetItem(str(month)))
+            self.month_table.setItem(row, 1, QTableWidgetItem(human_size(nbytes)))
+        layout.addWidget(self.month_table)
+        self.month_total = QLabel(f"Total: {human_size(total)}")
+        layout.addWidget(self.month_total)
+
+        layout.addWidget(QLabel("<b>Per server</b>"))
+        entries = list(servers.items())
+        self.server_table = QTableWidget(len(entries), 5)
+        self.server_table.setHorizontalHeaderLabels(
+            ["Server", "Articles", "Failures", "Data", "Avg speed"]
+        )
+        self.server_table.verticalHeader().hide()
+        self.server_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.server_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for row, (server, stats) in enumerate(entries):
+            seconds = stats.get("seconds") or 0
+            speed = (stats.get("bytes", 0) / seconds) if seconds else 0
+            values = [
+                server, f"{stats.get('articles', 0):,}", f"{stats.get('failures', 0):,}",
+                human_size(stats.get("bytes", 0)),
+                f"{speed / 1024:,.1f} KB/s" if speed else "—",
+            ]
+            for column, value in enumerate(values):
+                self.server_table.setItem(row, column, QTableWidgetItem(value))
+        layout.addWidget(self.server_table)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+def redact_secrets(text):
+    """Hide credentials that might have slipped into a log line."""
+    text = re.sub(
+        r"(?i)(password|passwd|apikey|api_key|token)(\s*[=:]\s*)\S+", r"\1\2***", text
+    )
+    return re.sub(r"(?i)(AUTHINFO PASS)\s+\S+", r"\1 ***", text)
+
+
+class LogViewerDialog(QDialog):
+    """Filterable activity log with a diagnostics export."""
+
+    def __init__(self, lines, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Activity log")
+        self.setMinimumSize(780, 540)
+        self.lines = list(lines)
+        layout = QVBoxLayout(self)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filter…")
+        layout.addWidget(self.filter)
+        self.view = QPlainTextEdit()
+        self.view.setReadOnly(True)
+        font = QFont("Monospace")
+        font.setStyleHint(QFont.TypeWriter)
+        font.setPointSize(9)
+        self.view.setFont(font)
+        layout.addWidget(self.view, 1)
+        actions = QHBoxLayout()
+        self.copy_btn = QPushButton("Copy all")
+        self.diagnostics_btn = QPushButton("Copy diagnostics")
+        actions.addWidget(self.copy_btn)
+        actions.addWidget(self.diagnostics_btn)
+        actions.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        actions.addWidget(buttons)
+        layout.addLayout(actions)
+        self.filter.textChanged.connect(self._refresh)
+        self.copy_btn.clicked.connect(self._copy_all)
+        self.diagnostics_btn.clicked.connect(self._copy_diagnostics)
+        self._refresh()
+
+    def visible_lines(self):
+        term = self.filter.text().lower()
+        return [line for line in self.lines if term in line.lower()]
+
+    def _refresh(self):
+        self.view.setPlainText(redact_secrets("\n".join(self.visible_lines())))
+
+    def _copy_all(self):
+        QGuiApplication.clipboard().setText(self.view.toPlainText())
+
+    def diagnostics_text(self):
+        import platform
+        from PySide6 import __version__ as pyside_version
+        header = [
+            "Trawler diagnostics",
+            f"Platform: {platform.platform()}",
+            f"Python: {platform.python_version()}",
+            f"PySide6: {pyside_version}",
+            "",
+            "--- activity log ---",
+        ]
+        return redact_secrets("\n".join(header + self.visible_lines()))
+
+    def _copy_diagnostics(self):
+        QGuiApplication.clipboard().setText(self.diagnostics_text())

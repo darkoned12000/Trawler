@@ -241,8 +241,9 @@ class ArticleFetchJob(QThread):
             self.progress.emit("Connecting to fetch the article…")
             client.connect()
             client.login(cfg["username"], cfg["password"])
-            _headers, text = client.article(self.message_id)
-            self.succeeded.emit(self.message_id, text)
+            headers, body = client.article_raw(self.message_id)
+            preview = codec.preview_article(headers, body)
+            self.succeeded.emit(self.message_id, codec.format_preview(preview))
         except NNTPError as e:
             if not self._stop:
                 self.failed.emit(self.message_id, str(e))

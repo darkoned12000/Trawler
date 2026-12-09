@@ -52,6 +52,8 @@ DEFAULT_CONFIG = {
     "queue_finish_action": "",
     "webhook_url": "",
     "api_token": "",
+    "notifications_enabled": True,
+    "browse_layout": "stacked",
     "theme": "system",
 }
 

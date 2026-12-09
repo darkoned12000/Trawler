@@ -2,6 +2,7 @@
 import unittest
 from pathlib import Path
 
+from trawler import db
 from trawler.queue import QueueManager
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import FakeNNTPServer, handler_for, yenc_multipart
@@ -106,6 +107,17 @@ class QueueManagerTests(QtTestCase):
         ], "alt.test")
         self.assertTrue(process_until(self.app, lambda: len(batches) == 1, timeout=10), batches)
         self.assertTrue(all(item["status"] == "completed" for item in self.manager.items))
+
+
+    def test_completion_is_recorded_in_history(self):
+        data = bytes(range(64))
+        articles, parts = yenc_multipart(data, chunk=32)
+        self.start(articles)
+        self.enqueue(parts)
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "completed"))
+        rows = db.load_history(self.manager.server)
+        self.assertEqual(rows[0][4], "completed")
+        self.assertTrue(rows[0][5].endswith("movie.bin"))
 
     def test_priority_and_manual_reordering(self):
         articles, parts = yenc_multipart(b"abc")

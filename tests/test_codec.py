@@ -72,5 +72,37 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(decoded["data"], data)
 
 
+class PreviewTests(unittest.TestCase):
+    def test_sniff_type(self):
+        self.assertEqual(codec.sniff_type(b"Rar!\x1a\x07\x01\x00rest"), "RAR archive")
+        self.assertEqual(codec.sniff_type(b"\x89PNG\r\n\x1a\n...."), "PNG image")
+        self.assertEqual(codec.sniff_type(b"\x00\x00\x00\x18ftypmp42"), "MP4 video")
+        self.assertEqual(codec.sniff_type(b"PAR2\x00PKT"), "PAR2 recovery data")
+        self.assertEqual(codec.sniff_type(b"random"), "unknown binary data")
+        self.assertEqual(codec.sniff_type(b""), "empty")
+
+    def test_preview_binary_yenc(self):
+        payload = b"Rar!\x1a\x07\x01\x00" + b"x" * 200
+        body = yenc_encode(
+            payload, name="thing.part01.rar", size=1000, part=1, total=5,
+            begin=1, end=len(payload),
+        )
+        preview = codec.preview_article(message_from_bytes(b"\r\n"), body)
+        self.assertEqual(preview["kind"], "binary")
+        self.assertEqual(preview["name"], "thing.part01.rar")
+        self.assertEqual((preview["part"], preview["total"]), (1, 5))
+        self.assertEqual(preview["detected"], "RAR archive")
+        summary = codec.format_preview(preview)
+        self.assertIn("Binary post (yEnc)", summary)
+        self.assertIn("RAR archive", summary)
+
+    def test_preview_text_article(self):
+        preview = codec.preview_article(
+            message_from_bytes(b"\r\n"), b"Hello there\r\nsecond line"
+        )
+        self.assertEqual(preview["kind"], "text")
+        self.assertEqual(preview["text"], "Hello there\nsecond line")
+
+
 if __name__ == "__main__":
     unittest.main()

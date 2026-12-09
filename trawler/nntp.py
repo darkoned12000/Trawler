@@ -392,7 +392,9 @@ class NNTPClient:
                     return name, self._read_overview()
                 if code == 420:  # no articles in that range
                     return name, []
-                if code not in (500, 501, 502):
+                # Some servers answer 400 ("unrecognized command") for OVER
+                # instead of the RFC's 500; keep trying the other commands.
+                if code not in (400, 500, 501, 502):
                     raise NNTPError(f"The server refused the header request: {text}")
         return "hdr", self._fetch_hdr_range(start, end)
 

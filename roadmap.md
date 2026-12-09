@@ -28,8 +28,10 @@ Usenet workflow taking priority over a crowded feature-rich dashboard.
   option as well as manual dark/light selection.
 - **Main navigation:** use three top-level tabs: **Browse**, **Downloads**, and
   **History**.
-- **Browse layout:** keep subscribed groups in a left sidebar, the post/header
-  list in the center, and the selected post's details in a right-side panel.
+- **Browse layout:** keep subscribed groups in a left sidebar. The selected post's
+  details sit below the post/header list by default (second column split ~60/40, like
+  an email client), with an option for the classic three-column layout (details to the
+  right) in Settings → Interface. The details panel is resizable and hideable.
 - **Post details:** selecting a post updates the right-side panel; do not open a
   separate window for ordinary post inspection. The panel should be resizable
   and hideable.
@@ -242,33 +244,32 @@ Known small items from Phase 0:
 
 ---
 
-## Phase 7 — UI/UX polish ⬜
+## Phase 7 — UI/UX polish 🚧
 
 The main navigation and workspace design are decided above. Implementation can
 be staged alongside the earlier functional phases; this phase covers the
 remaining UI/UX work.
 
-- ⬜ Implement the three top-level tabs: Browse, Downloads, and History
-- ⬜ Implement the Browse layout: groups sidebar, central post list, right-side details panel
-- ⬜ Make the post-details panel resizable and hideable; save panel and window layout between sessions
-- ⬜ Add a collapsible download-queue strip/panel at the bottom of Browse
-- ⬜ Implement coordinated dark and light themes, with follow-system and manual selection
-- 💡 Style tree/table selections, placeholders and the activity log consistently in both themes
-- ⬜ System tray icon with speed tooltip and quick pause
-- ⬜ Desktop notifications on completion and on errors
-- ⬜ Keyboard shortcuts and a shortcut help sheet
-- ⬜ Searchable History view: completed, failed and deleted items with logs, source group, size and final path
-- ⬜ Statistics dashboard: data used per day/month, per server
-- ⬜ First-run wizard: pick a provider preset, enter credentials, test the connection
-- ⬜ Provider presets (hostnames, SSL ports, connection limits) for popular providers
-- ⬜ Settings dialog with sections: Servers, Downloads, Post-processing, Bandwidth, Indexers, Interface
-- ⬜ Localization/i18n support
-- ⬜ Accessibility pass (screen reader labels, keyboard-only navigation, high contrast)
-- ⬜ Log viewer with filtering and "copy diagnostics" for bug reports (credentials redacted)
+- ✅ Implement the three top-level tabs: Browse, Downloads, and History
+- ✅ Implement the Browse layout: groups sidebar, central post list, right-side details panel
+- ✅ Make the post-details panel resizable and hideable; save panel and window layout between sessions
+- ✅ Add a collapsible download-queue strip/panel at the bottom of Browse
+- ✅ Implement coordinated dark and light themes, with follow-system and manual selection
+- ✅ Style tree/table selections, placeholders and the activity log consistently in both themes
+- ✅ System tray icon with speed tooltip and quick pause
+- ✅ Desktop notifications on completion and on errors (configurable)
+- ✅ Keyboard shortcuts and a shortcut help sheet
+- ✅ Searchable History view: completed, failed and deleted items with logs, source group, size and final path
+- 🚧 Statistics dashboard: data used per day/month, per server (monthly and per-server totals done; per-day not tracked yet)
+- ✅ First-run wizard: pick a provider preset, enter credentials, test the connection
+- ✅ Provider presets (hostnames, SSL ports, connection limits) for popular providers
+- ✅ Settings dialog with sections: Servers, Downloads, Post-processing, Bandwidth, Indexers, Interface
+- 🚧 Localization/i18n support (translation loading is wired up; no translated strings yet)
+- 🚧 Accessibility pass (screen reader labels, keyboard-only navigation, high contrast) – accessible names and shortcuts added, full pass pending
+- ✅ Log viewer with filtering and "copy diagnostics" for bug reports (credentials redacted)
 - 💡 Protocol inspector: raw NNTP conversation window with passwords redacted, for troubleshooting a new provider
 - 💡 Download heartbeat: animated per-connection speed graph while transfers run
 
----
 
 ## Phase 8 — Advanced / optional features 💡
 

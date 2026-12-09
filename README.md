@@ -46,7 +46,12 @@ niceties. Items still open are tracked in [`roadmap.md`](roadmap.md).
 - Threaded text-group view with a plain-text article preview pane.
 - Sortable posts tree with filters (size, age, completion, file type), text
   search (`-word` to exclude), read/bookmark marks and a details panel.
-- Dark, light and follow-system themes.
+- Dark, light and follow-system themes; the window, panel and column layout is remembered.
+- Tray icon with speed tooltip and quick pause, plus desktop notifications.
+- Searchable History of completed, failed and deleted downloads, and a
+  statistics view of monthly data use and per-server totals.
+- First-run setup wizard with provider presets, keyboard shortcuts and a
+  filterable activity-log viewer with a diagnostics export.
 - An activity console capturing connection, subscription and download messages,
   with a "Copy all" button for sharing errors.
 
@@ -100,6 +105,12 @@ QT_QPA_PLATFORM=offscreen python3 -m trawler
 ---
 
 ## First-time setup
+
+On the first run Trawler opens a small welcome wizard: pick a provider preset
+(or Custom), enter your credentials and press **Test connection**. You can open
+it again later from **Settings → First-run setup…**.
+
+To change things by hand:
 
 1. Click **Settings** in the top-right corner and choose **Preferences…**.
 2. In the **Server** section, enter:
@@ -165,9 +176,13 @@ warns when the cached group range is unknown.
 - In text groups the **Threads** view is on by default: replies nest under their
   parent post and the Parts column becomes a reply count. The checkbox switches
   back to the flat/collection view (and binary groups default it off).
-- Selecting a text post loads its body into the **Article preview** pane on the
-  right (single-part posts only, fetched in the background and cached).
-- Click a column header to sort. Select a row to see its details on the right.
+- Selecting a text post loads its body into the **Article preview** pane
+  (single-part posts only, fetched in the background and cached). Binary posts
+  show a summary instead of encoded gibberish: the real file name from the yEnc
+  header, the part number and the detected content type (RAR, ZIP, 7z, PNG,
+  MP4, …).
+- Click a column header to sort. Select a row to see its details in the panel below the list
+  (or to the right, if you switch the layout under **Settings → Interface**).
 - Toolbar filters: text search (all words must match, prefix a word with `-` to
   exclude it), file type, **Hide seen**, and a **Filters** panel with min/max
   size, max age and minimum completion.
@@ -290,13 +305,37 @@ python -m trawler add file.nzb
 Running `python -m trawler` (or `python3 usenet_groups.py`) with no command
 still opens the GUI.
 
+### History and statistics
+
+- The **History** tab records every completed, failed and deleted download
+  (name, group, size, status, date and final path) for the current server. The
+  filter box searches all of those columns; double-click a row to copy its path.
+  **Clear history** removes the entries (the files are untouched).
+- **Settings → Statistics…** shows data used per month and per-server totals
+  (articles, failures, data, average speed).
+
+### Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+O` / `Ctrl+E` | Import NZB / export selected as NZB |
+| `F5` | Check RSS feeds now |
+| `Ctrl+F` | Focus the search box |
+| `Ctrl+D` | Show/hide the details panel |
+| `Ctrl+L` | Show/hide the download queue |
+| `Ctrl+,` | Preferences |
+| `Ctrl+Q` | Quit |
+| `F1` | Shortcut sheet |
+
 ### Activity console
 
 Below the subscription buttons in the left panel. It records subscriptions,
 folder/favorite changes, group opens, header fetch progress, connection problems
 and errors from the Settings dialog. Select text and press `Ctrl+C`, or use
 **Copy all**, when you want to share an error with someone (or an AI assistant).
-**Clear** empties it.
+**Clear** empties it. **Help → View activity log** opens a filterable copy
+with a **Copy diagnostics** button (platform, Python/PySide6 versions and the
+log, with credentials redacted).
 
 ---
 
@@ -532,6 +571,8 @@ NewsReader/
   for older ones.
 - Packaging (desktop entry, AppImage, Flatpak, deb/rpm) is not set up yet.
 - Scripting is HTTP-based; a D-Bus interface is not implemented yet.
+- Translation loading is wired up but there are no translated strings yet, and
+  the accessibility pass is only partial (labels and shortcuts, no full audit).
 
 ---
 

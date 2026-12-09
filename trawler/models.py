@@ -756,3 +756,54 @@ class QueueModel(QAbstractTableModel):
             target -= 1
         self.rows_reordered.emit(source, target)
         return True
+
+
+class HistoryModel(QAbstractTableModel):
+    """Rows for the History tab (name, group, size, status, date, path)."""
+    HEADERS = ["Name", "Group", "Size", "Status", "Date", "Path"]
+
+    def __init__(self):
+        super().__init__()
+        self._rows = []
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self._rows = list(rows)
+        self.endResetModel()
+
+    def row_at(self, row):
+        return self._rows[row]
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self._rows[index.row()]
+        column = index.column()
+        if role == Qt.DisplayRole:
+            if column == 2:
+                return human_size(row[4])
+            if column == 5:
+                return row[5] or row[6]
+            return row[column + 1]
+        if role == Qt.TextAlignmentRole and column == 2:
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ForegroundRole and column == 3:
+            return {
+                "completed": QColor("#3f9b55"),
+                "failed": QColor("#c0392b"),
+                "deleted": QColor("#8a8f98"),
+            }.get(row[4])
+        if role == Qt.ToolTipRole:
+            return row[6] or row[5]
+        return None
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.HEADERS[section]
+        return None

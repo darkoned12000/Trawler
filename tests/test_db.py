@@ -235,5 +235,19 @@ class AutomationStateTests(DatabaseTestCase):
         self.assertEqual(names, {"alt.binaries.linux.iso", "alt.binaries.linux.tools"})
 
 
+class HistoryTests(DatabaseTestCase):
+    def test_add_search_and_clear(self):
+        db.add_history(self.key, "Movie.mkv", "alt.movies", 1000, "completed", "/dl/Movie.mkv")
+        db.add_history(self.key, "Show.rar", "alt.tv", 500, "failed", "", "missing parts")
+        rows = db.load_history(self.key)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][1], "Show.rar")  # newest first
+        self.assertEqual(len(db.load_history(self.key, "movie")), 1)
+        self.assertEqual(len(db.load_history(self.key, "alt.tv")), 1)
+        self.assertEqual(len(db.load_history(self.key, "failed")), 1)
+        db.clear_history(self.key)
+        self.assertEqual(db.load_history(self.key), [])
+
+
 if __name__ == "__main__":
     unittest.main()

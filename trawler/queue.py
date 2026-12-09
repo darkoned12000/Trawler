@@ -124,6 +124,9 @@ class QueueManager(QObject):
     def active_item(self):
         return self._active_item()
 
+    def is_paused(self):
+        return self._paused_all
+
     # -- adding work -------------------------------------------------------
     def enqueue(self, files, group_name="", download_dir=None, batch=None):
         final_dir = Path(download_dir) if download_dir else self._default_dir()
@@ -369,6 +372,8 @@ class QueueManager(QObject):
             self._fail(item, f"Downloaded, but could not move the file: {exc}")
             return
         db.queue_update(item["id"], status="completed", error=note, final_path=str(destination))
+        db.add_history(self.server, item["name"], item.get("group_name", ""),
+                       item["total_bytes"], "completed", str(destination), note)
         item["status"] = "completed"
         item["error"] = note
         self.log.emit(f"Saved {destination}." + (f" {note}" if note else ""))
@@ -388,6 +393,8 @@ class QueueManager(QObject):
             self._fail(item, f"Downloaded, but could not move the file: {exc}")
             return
         db.queue_update(item["id"], status="failed", error=note, final_path=str(destination))
+        db.add_history(self.server, item["name"], item.get("group_name", ""),
+                       item["total_bytes"], "failed", str(destination), note)
         item["status"] = "failed"
         item["error"] = note
         item["final_path"] = str(destination)
@@ -396,6 +403,8 @@ class QueueManager(QObject):
 
     def _fail(self, item, message):
         db.queue_update(item["id"], status="failed", error=message)
+        db.add_history(self.server, item["name"], item.get("group_name", ""),
+                       item["total_bytes"], "failed", item.get("final_path", ""), message)
         item["status"] = "failed"
         item["error"] = message
         self.log.emit(f"{item['name']}: {message}")
@@ -473,6 +482,10 @@ class QueueManager(QObject):
         except OSError:
             pass
         self.items = [other for other in self.items if other["id"] != item_id]
+        db.add_history(
+            self.server, item["name"], item.get("group_name", ""), item["total_bytes"],
+            "deleted", item.get("final_path", "") or item.get("temp_path", ""), "",
+        )
         self.items_changed.emit()
         self.log.emit(f"Removed {item['name']} from the queue.")
 

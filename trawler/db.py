@@ -111,6 +111,13 @@ def db_connect():
         "CREATE TABLE IF NOT EXISTS rss_seen (url TEXT PRIMARY KEY, title TEXT DEFAULT '', "
         "seen TEXT DEFAULT '')"
     )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS history ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT, name TEXT, group_name TEXT, "
+        "size INTEGER DEFAULT 0, status TEXT, path TEXT DEFAULT '', error TEXT DEFAULT '', "
+        "created TEXT DEFAULT '')"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_history_server ON history(server, id)")
     return con
 
 def save_groups(key, rows):
@@ -835,3 +842,55 @@ def queue_set_parts(entries):
             [(status, queue_id, article) for queue_id, article, status in entries],
         )
     con.close()
+
+
+# --------------------------------------------------------------------------
+# Download history
+# --------------------------------------------------------------------------
+def add_history(server, name, group_name, size, status, path="", error=""):
+    con = db_connect()
+    with con:
+        con.execute(
+            "INSERT INTO history(server, name, group_name, size, status, path, error, created) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (server, name, group_name, int(size or 0), status, path, error,
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+    con.close()
+
+
+def load_history(server, search="", limit=2000):
+    terms = (search or "").lower().split()
+    where = ["server = ?"]
+    args = [server]
+    for term in terms:
+        where.append(
+            "(LOWER(name) LIKE ? OR LOWER(group_name) LIKE ? OR LOWER(path) LIKE ? "
+            "OR LOWER(status) LIKE ?)"
+        )
+        pattern = like_pattern(term)
+        args.extend([pattern] * 4)
+    con = db_connect()
+    rows = con.execute(
+        "SELECT id, name, group_name, size, status, path, error, created FROM history "
+        f"WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?",
+        args + [limit],
+    ).fetchall()
+    con.close()
+    return rows
+
+
+def clear_history(server):
+    con = db_connect()
+    with con:
+        con.execute("DELETE FROM history WHERE server = ?", (server,))
+    con.close()
+
+
+def load_bandwidth_months():
+    con = db_connect()
+    rows = con.execute(
+        "SELECT month, bytes FROM bandwidth_usage ORDER BY month DESC"
+    ).fetchall()
+    con.close()
+    return rows

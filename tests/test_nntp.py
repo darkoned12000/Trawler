@@ -2,7 +2,9 @@
 import unittest
 
 from trawler import nntp
-from tests.nntp_server import FakeNNTPServer, FakeProxy, handler_for, sample_articles
+from tests.nntp_server import (
+    FakeNNTPServer, FakeProxy, handler_for, over_line, parse_range, sample_articles,
+)
 
 
 class HeaderProtocolTests(unittest.TestCase):
@@ -158,6 +160,31 @@ class HeaderProtocolTests(unittest.TestCase):
             finally:
                 client.quit()
         self.assertEqual((count, low, high), (1, 1, 1))
+
+    def test_falls_back_when_over_returns_400(self):
+        articles = sample_articles(3)
+
+        def handler(command, arg):
+            if command == "GROUP":
+                return "211 3 1 3 alt.test", None
+            if command == "OVER":
+                return "400 Unrecognized command", None
+            if command == "XOVER":
+                start, end = parse_range(arg)
+                return "224 overview follows", [
+                    over_line(n, articles[n]) for n in sorted(articles) if start <= n <= end
+                ]
+            return "500 command not recognised", None
+
+        with FakeNNTPServer(handler) as server:
+            client = self.connect(server)
+            try:
+                client.group("alt.test")
+                mode, rows = client.fetch_overview(1, 3)
+            finally:
+                client.quit()
+        self.assertEqual(mode, "xover")
+        self.assertEqual([row["article"] for row in rows], [1, 2, 3])
 
 
 if __name__ == "__main__":
