@@ -1,5 +1,7 @@
 """Main window and dialog smoke tests (offscreen Qt)."""
 import json
+import os
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -350,6 +352,8 @@ class MainWindowTests(QtTestCase):
         }]))
         self.win.queue_manager.pause_all()
         self.win.config["nzb_watch_folder"] = str(watch)
+        old = time.time() - 120
+        os.utime(path, (old, old))
         self.win._scan_watch_folder()
         self.assertEqual(len(self.win.queue_manager.items), 1)
         self.assertFalse(path.exists())

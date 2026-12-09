@@ -43,6 +43,8 @@ class IndexerError(Exception):
 
 def fetch_url(url, timeout=30):
     """Fetch an HTTP(S) URL (shared by Newznab searches and RSS feeds)."""
+    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+        raise IndexerError("only http and https URLs are supported")
     request = urllib.request.Request(url, headers={"User-Agent": "Trawler"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

@@ -1,9 +1,11 @@
 """Background worker threads for server requests and downloads."""
+import os
 import shutil
 import socket
 import sqlite3
 import threading
 import time
+from collections import deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
@@ -293,10 +295,7 @@ class AvailabilityJob(QThread):
             for number, message_id in enumerate(self.message_ids, 1):
                 if self._stop:
                     break
-                try:
-                    found = client.stat(message_id)
-                except NNTPError:
-                    found = False
+                found = client.stat(message_id)
                 checked = number
                 if found:
                     available += 1
@@ -312,6 +311,15 @@ class AvailabilityJob(QThread):
             else:
                 self.failed.emit(str(exc))
             return
+        except OSError as exc:
+            if self._stop:
+                self.cancelled.emit("Availability check cancelled.")
+            else:
+                self.failed.emit(f"Network error: {exc.strerror or exc}")
+            return
+        except Exception as exc:  # never leave the UI waiting
+            self.failed.emit(f"Unexpected error: {exc}")
+            return
         finally:
             client.quit()
         if self._stop:
@@ -324,7 +332,8 @@ class DownloadJob(QThread):
     """Download files part by part over pools of parallel connections.
 
     Several servers can be configured; parts the primary server no longer has
-    are retried on the backup/fill servers in priority order.
+    are retried on the backup/fill servers in priority order. A server that
+    errors is put on a short cooldown, and corrupt parts are retried elsewhere.
     """
     progress = Signal(int, int, str)   # parts done, parts total, message
     bytes_progress = Signal(int)      # wire bytes fetched in this run
@@ -338,6 +347,9 @@ class DownloadJob(QThread):
     failed = Signal(str)
     cancelled = Signal(str)
 
+    SERVER_COOLDOWN = 60.0
+    MARK_BATCH = 32
+
     def __init__(self, cfg, files, download_dir, parent=None, min_free_bytes=200 * 1024 * 1024):
         super().__init__(parent)
         self.cfg = cfg
@@ -350,11 +362,13 @@ class DownloadJob(QThread):
         self._stats = {index: {"articles": 0, "failures": 0, "bytes": 0, "seconds": 0.0}
                        for index in range(len(self.servers))}
         self._stats_lock = threading.Lock()
+        self._server_down = {}
         self._announced = set()
         self._stop = False
         self._bytes_read = 0
         self._bytes_lock = threading.Lock()
         self._last_bytes_emit = 0.0
+        self._window = 4
 
     @staticmethod
     def _server_list(cfg):
@@ -368,6 +382,7 @@ class DownloadJob(QThread):
             "connections": cfg.get("connections", 4),
             "priority": 0,
             "enabled": True,
+            "proxy": cfg.get("proxy") or {},
         }]
         entries = [entry for entry in entries if entry.get("enabled", True) and entry.get("host")]
         return sorted(entries, key=lambda entry: int(entry.get("priority", 0)))
@@ -392,6 +407,20 @@ class DownloadJob(QThread):
             stats["bytes"] += nbytes
             stats["seconds"] += seconds
 
+    def _is_down(self, index):
+        with self._stats_lock:
+            return self._server_down.get(index, 0.0) > time.monotonic()
+
+    def _mark_down(self, index, error):
+        with self._stats_lock:
+            already = self._server_down.get(index, 0.0) > time.monotonic()
+            self._server_down[index] = time.monotonic() + self.SERVER_COOLDOWN
+        if not already:
+            self.log.emit(
+                f"{server_label(self.servers[index])}: cooling down for "
+                f"{self.SERVER_COOLDOWN:.0f}s ({error})."
+            )
+
     def _persist_stats(self):
         for index, server in enumerate(self.servers):
             stats = self._stats.get(index)
@@ -411,7 +440,7 @@ class DownloadJob(QThread):
             pool.abort()
 
     def _on_bytes(self, nbytes):
-        """Called from worker threads for every line read; throttled to 5/s."""
+        """Called from worker threads for every chunk read; throttled to 5/s."""
         with self._bytes_lock:
             self._bytes_read += nbytes
             now = time.monotonic()
@@ -426,6 +455,7 @@ class DownloadJob(QThread):
             self.failed.emit("No Usenet server is configured.")
             return
         limit = max(1, int(self.servers[0].get("connections", 4)))
+        self._window = max(4, limit * 4)
         try:
             self.download_dir.mkdir(parents=True, exist_ok=True)
             total = sum(
@@ -434,12 +464,18 @@ class DownloadJob(QThread):
             )
             done = 0
             summaries = []
-            with ThreadPoolExecutor(max_workers=limit) as executor:
+            executor = ThreadPoolExecutor(max_workers=limit)
+            try:
                 for item in self.files:
                     if self._stop:
                         break
                     summary, done = self._download_file(executor, item, done, total)
                     summaries.append(summary)
+            except Exception:
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            finally:
+                executor.shutdown(wait=True)
             if self._stop:
                 self.cancelled.emit("Download cancelled. Partial files were kept.")
                 return
@@ -455,7 +491,10 @@ class DownloadJob(QThread):
             else:
                 self.failed.emit(f"Could not write the download: {e}")
         except Exception as e:  # keep the UI alive no matter what
-            self.failed.emit(f"Unexpected error: {e}")
+            if self._stop:
+                self.cancelled.emit("Download cancelled. Partial files were kept.")
+            else:
+                self.failed.emit(f"Unexpected error: {e}")
         finally:
             with self._pools_lock:
                 pools = list(self._pools.values())
@@ -463,14 +502,42 @@ class DownloadJob(QThread):
                 pool.close()
             for index, server in enumerate(self.servers):
                 self.server_status.emit(server_label(server), "idle")
-            self._persist_stats()
+            try:
+                self._persist_stats()
+            except sqlite3.Error as exc:
+                self.log.emit(f"Could not save server statistics: {exc}")
+
+    @staticmethod
+    def _valid_decoded(decoded):
+        data = decoded["data"]
+        if decoded["pcrc32"] is not None and codec.crc32(data) != decoded["pcrc32"]:
+            return False
+        if decoded["begin"] and decoded["end"] and len(data) != decoded["end"] - decoded["begin"] + 1:
+            return False
+        return True
 
     def _fetch_part(self, message_id):
+        try:
+            return self._try_servers(message_id)
+        except NNTPError as exc:
+            if self._stop or isinstance(exc, ArticleNotFound):
+                raise
+            time.sleep(1.0)  # one retry for transient failures
+            return self._try_servers(message_id)
+
+    def _try_servers(self, message_id):
         last_error = None
         for index, server in enumerate(self.servers):
             label = server_label(server)
-            pool = self._pool_for(index)
-            client = pool.acquire()
+            if self._is_down(index):
+                continue
+            try:
+                pool = self._pool_for(index)
+                client = pool.acquire()
+            except NNTPError as exc:
+                self._mark_down(index, exc)
+                last_error = exc
+                continue
             started = time.monotonic()
             try:
                 headers, body = client.article_raw(message_id)
@@ -480,25 +547,36 @@ class DownloadJob(QThread):
                 self.server_status.emit(label, "article missing")
                 last_error = exc
                 if index + 1 < len(self.servers):
-                    self.log.emit(
-                        f"Part missing on {label}; trying {server_label(self.servers[index + 1])}…"
-                    )
+                    self.log.emit(f"Part missing on {label}; trying a backup server…")
                 continue
             except NNTPError as exc:
                 pool.release(client, broken=True, error=exc)
                 self._record(index, failures=1, seconds=time.monotonic() - started)
                 self.server_status.emit(label, "connection error")
+                self._mark_down(index, exc)
                 last_error = exc
                 continue
-            except Exception:
+            except OSError as exc:
                 pool.release(client, broken=True)
-                raise
+                self._record(index, failures=1, seconds=time.monotonic() - started)
+                self.server_status.emit(label, "connection error")
+                self._mark_down(index, exc)
+                last_error = NNTPError(f"Network error: {exc.strerror or exc}")
+                continue
             pool.release(client)
             self._record(index, articles=1, nbytes=len(body), seconds=time.monotonic() - started)
-            if index and label not in self._announced:
-                self._announced.add(label)
+            decoded = codec.decode_article(headers, body)
+            if not self._valid_decoded(decoded):
+                last_error = NNTPError("The downloaded part failed its checksum.")
+                self.log.emit(f"{label}: a part failed its checksum; trying another server…")
+                continue
+            with self._stats_lock:
+                announce = bool(index) and label not in self._announced
+                if announce:
+                    self._announced.add(label)
+            if announce:
                 self.fill_report.emit(label, message_id)
-            return headers, body
+            return decoded
         if last_error is not None:
             raise last_error
         raise NNTPError("No server could fetch the article.")
@@ -520,39 +598,57 @@ class DownloadJob(QThread):
         duplicates = 0
         crc_errors = 0
         offsets = set()
-        sequential = 0
+        # For uu/base64 sets without offsets, skipped parts were already written.
+        sequential = sum(
+            part.get("bytes") or 0 for part in item["parts"] if part["article"] in skip
+        )
+        marks = []
         last_disk_check = time.monotonic()
         created = not path.exists()
 
+        def flush_marks(handle):
+            if not marks:
+                return
+            handle.flush()
+            os.fsync(handle.fileno())
+            for article, nbytes in marks:
+                self.part_done.emit(article, nbytes)
+            marks.clear()
+
         with open(path, "r+b" if not created else "wb") as handle:
-            pending = [
-                (executor.submit(self._fetch_part, part["message_id"]), part)
-                for part in parts
-            ]
-            # Results are consumed in part order (fetches still run in
-            # parallel), so uu/base64 posts without offsets are written in
-            # sequence correctly.
-            for future, part in pending:
+            queue = deque()
+            remaining = iter(parts)
+            exhausted = False
+            while queue or not exhausted:
+                while not exhausted and len(queue) < self._window:
+                    part = next(remaining, None)
+                    if part is None:
+                        exhausted = True
+                        break
+                    queue.append((executor.submit(self._fetch_part, part["message_id"]), part))
+                if not queue:
+                    break
+                future, part = queue.popleft()
                 if self._stop:
                     future.cancel()
                     continue
                 try:
-                    headers, body = future.result()
+                    decoded = future.result()
                 except CancelledError:
                     continue
-                except NNTPError as e:
-                    if self._stop:
-                        continue
+                except ArticleNotFound as e:
                     missing += 1
-                    if isinstance(e, ArticleNotFound):
-                        self.part_missing.emit(part["article"])
+                    self.part_missing.emit(part["article"])
                     done += 1
                     self.progress.emit(
                         done, total,
                         f"{name}: part {part.get('number') or '?'} unavailable ({e})",
                     )
                     continue
-                decoded = codec.decode_article(headers, body)
+                except NNTPError:
+                    if self._stop:
+                        continue
+                    raise
                 data = decoded["data"]
                 if decoded["begin"] and decoded["end"]:
                     offset = decoded["begin"] - 1          # =ypart is 1-based
@@ -561,14 +657,12 @@ class DownloadJob(QThread):
                 else:
                     offset = sequential                    # uu/base64/raw
                 file_size = max(file_size, decoded["size"])
-                if decoded["crc32"] is not None:
+                if decoded["crc32"] is not None and (
+                    not decoded["part"] or (decoded["size"] and decoded["end"] >= decoded["size"])
+                ):
                     whole_crc = decoded["crc32"]
                 if decoded["pcrc32"] is not None and codec.crc32(data) != decoded["pcrc32"]:
-                    crc_errors += 1
-                    self.progress.emit(
-                        done, total,
-                        f"{name}: CRC mismatch on part {part.get('number') or '?'}",
-                    )
+                    crc_errors += 1  # should not happen: workers validate first
                 if offset in offsets:
                     duplicates += 1
                 offsets.add(offset)
@@ -577,7 +671,9 @@ class DownloadJob(QThread):
                 sequential = max(sequential, offset + len(data))
                 written += 1
                 done += 1
-                self.part_done.emit(part["article"], len(data))
+                marks.append((part["article"], len(data)))
+                if len(marks) >= self.MARK_BATCH:
+                    flush_marks(handle)
                 self.progress.emit(
                     done, total,
                     f"{name}: part {part.get('number') or written} "
@@ -588,7 +684,8 @@ class DownloadJob(QThread):
                     free = shutil.disk_usage(path.parent).free
                     if free < self.min_free_bytes:
                         self.disk_low.emit(free)
-            final_size = file_size or sequential
+            flush_marks(handle)
+            final_size = max(file_size, sequential)
             if final_size:
                 handle.truncate(final_size)
 
@@ -676,6 +773,8 @@ class IndexerSearchJob(QThread):
                 collected.append(client.search(self.query, self.category))
             except IndexerError as exc:
                 self.log.emit(str(exc))
+            except Exception as exc:
+                self.log.emit(f"{client.name}: unexpected error ({exc})")
         self.results.emit(merge_results(*collected))
 
 
@@ -694,6 +793,8 @@ class IndexerFetchJob(QThread):
             self.succeeded.emit(self.client.get_nzb(self.url))
         except IndexerError as exc:
             self.failed.emit(str(exc))
+        except Exception as exc:
+            self.failed.emit(f"Unexpected error: {exc}")
 
 
 class PortScanJob(QThread):
@@ -736,11 +837,14 @@ class RssCheckJob(QThread):
         for feed in self.feeds:
             if not feed.get("enabled", True) or not feed.get("url"):
                 continue
-            name = feed.get("name") or feed["url"]
+            name = feed.get("name") or "RSS feed"
             try:
                 items = parse_feed(fetch_url(feed["url"]), name)
             except IndexerError as exc:
                 self.log.emit(f"RSS {name}: {exc}")
+                continue
+            except Exception as exc:  # malformed feed data must not kill the job
+                self.log.emit(f"RSS {name}: unexpected error ({exc})")
                 continue
             new = 0
             for item in items:
@@ -753,3 +857,46 @@ class RssCheckJob(QThread):
             self.log.emit(f"RSS {name}: {new} new match(es) of {len(items)} item(s).")
         self.matched.emit(matches)
         self.finished_ok.emit()
+
+
+class NzbUrlFetchJob(QThread):
+    """Downloads an NZB from a URL (used by the Sonarr/Radarr addurl hook)."""
+    succeeded = Signal(bytes)
+    failed = Signal(str)
+
+    def __init__(self, url, parent=None):
+        super().__init__(parent)
+        self.url = url
+
+    def run(self):
+        try:
+            self.succeeded.emit(fetch_url(self.url))
+        except IndexerError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # never leave the UI waiting
+            self.failed.emit(f"Unexpected error: {exc}")
+
+
+class WebhookJob(QThread):
+    """POST a JSON payload to a user-configured URL."""
+    log = Signal(str)
+
+    def __init__(self, url, payload, parent=None):
+        super().__init__(parent)
+        self.url = url
+        self.payload = payload
+
+    def run(self):
+        import json as json_module
+        import urllib.error
+        import urllib.request
+        data = json_module.dumps(self.payload).encode()
+        request = urllib.request.Request(
+            self.url, data=data, method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": "Trawler"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                self.log.emit(f"Webhook returned {response.status}.")
+        except (urllib.error.URLError, OSError) as exc:
+            self.log.emit(f"Webhook failed: {exc}")

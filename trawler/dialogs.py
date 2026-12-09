@@ -509,7 +509,10 @@ class ServerSettingsDialog(QDialog):
         self.api_port = QSpinBox()
         self.api_port.setRange(1024, 65535)
         self.api_port.setValue(int(self.config.get("api_port", 8765)))
+        self.webhook_url = QLineEdit(self.config.get("webhook_url", ""))
+        self.webhook_url.setPlaceholderText("https://example.com/hook (optional)")
         finish_form.addRow("When the queue finishes", self.finish_action)
+        finish_form.addRow("Completion webhook", self.webhook_url)
         finish_form.addRow("", self.api_enabled)
         finish_form.addRow("API port", self.api_port)
         api_note = QLabel("The API listens on 127.0.0.1 only; use `python -m trawler status` to talk to it.")
@@ -920,6 +923,7 @@ class ServerSettingsDialog(QDialog):
             "auto_rules": [dict(entry) for entry in self.auto_entries],
             "auto_poll_minutes": self.auto_poll.value(),
             "queue_finish_action": self.finish_action.currentData() or "",
+            "webhook_url": self.webhook_url.text().strip(),
             "api_enabled": self.api_enabled.isChecked(),
             "api_port": self.api_port.value(),
         }

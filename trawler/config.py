@@ -50,6 +50,8 @@ DEFAULT_CONFIG = {
     "auto_rules": [],
     "auto_poll_minutes": 10,
     "queue_finish_action": "",
+    "webhook_url": "",
+    "api_token": "",
     "theme": "system",
 }
 

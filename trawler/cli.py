@@ -24,9 +24,15 @@ def base_url(config_data=None):
 
 
 def request(path, data=None):
-    url = base_url() + path
+    settings = config.load_config()
+    url = base_url(settings) + path
+    headers = {}
+    token = settings.get("api_token")
+    if token:
+        headers["X-Api-Token"] = token
     req = urllib.request.Request(
-        url, data=data, method="POST" if data is not None else "GET"
+        url, data=data, headers=headers,
+        method="POST" if data is not None else "GET",
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as response:

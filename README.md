@@ -266,8 +266,15 @@ Everything here is in **Settings → Automation**:
 - **Auto-download rules** – scan subscribed groups for new posts matching a
   group pattern, file type, size, age and minimum completion.
 - **When the queue finishes** – do nothing, quit, suspend or shut down.
+- **Completion webhook** – POST a JSON payload to your own URL when a batch
+  finishes (event, batch, files, failures, server).
 - **Local API** – an optional JSON API on `127.0.0.1` (off by default) used by
-  the command line.
+  the command line. It also speaks a SABnzbd-compatible subset at `/api`, so
+  Sonarr/Radarr can add Trawler as a SABnzbd download client: URL
+  `http://127.0.0.1:<api port>`, and use the token from
+  `~/.config/trawler/config.json` (`api_token`) as the API key. Supported:
+  `version`, `get_config`, `addurl`, `addfile`, `queue`, `history`, `pause`,
+  `resume`, `delete`.
 
 ### Command line
 
@@ -488,7 +495,7 @@ NewsReader/
 | Indexers | `trawler/indexers.py` – `NewznabClient`, `merge_results` |
 | Bandwidth | `trawler/bandwidth.py` – `RateLimiter`, `effective_limit_kb`, `UsageMeter` |
 | Automation | `trawler/automation.py` – `download_window`, `item_matches_rules`, `scan_auto_downloads` |
-| Scripting | `trawler/api.py` – `ApiServer`; `trawler/cli.py` – `run` |
+| Scripting | `trawler/api.py` – `ApiServer` (JSON API + SABnzbd subset); `trawler/cli.py` – `run` |
 | Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob`, `DownloadJob` |
 | Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel`, `QueueModel` |
 | UI | `trawler/ui.py` – `MainWindow`; `trawler/dialogs.py` – the dialogs |

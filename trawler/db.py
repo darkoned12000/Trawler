@@ -822,3 +822,16 @@ def auto_subscribe(key, patterns):
         )
     con.close()
     return added
+
+
+def queue_set_parts(entries):
+    """Bulk-update part statuses. entries: [(queue_id, article, status)]."""
+    if not entries:
+        return
+    con = db_connect()
+    with con:
+        con.executemany(
+            "UPDATE queue_parts SET status = ? WHERE queue_id = ? AND article = ?",
+            [(status, queue_id, article) for queue_id, article, status in entries],
+        )
+    con.close()

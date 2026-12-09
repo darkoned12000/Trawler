@@ -149,7 +149,7 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
                 return "500 command not recognised", None
             field, _, rng = arg.partition(" ")
             start, end = parse_range(rng)
-            key = field.lower()
+            key = field.lower().lstrip(":")
             lines = [f"{n} {articles[n].get(key, '')}" for n in sorted(articles) if start <= n <= end]
             return "225 headers follow", lines
         if command == "STAT":

@@ -2,19 +2,22 @@
 import contextlib
 import io
 import json
+import threading
 import unittest
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from trawler import api, cli, config, db
-from tests.base import QtTestCase
+from trawler.jobs import WebhookJob
+from tests.base import QtTestCase, process_until
 
 
 class ApiTests(QtTestCase):
     def setUp(self):
         super().setUp()
-        self.server = api.ApiServer(self.key, 0)
+        self.server = api.ApiServer(self.key, 0, "secret")
         self.assertTrue(self.server.start())
         self.base = f"http://127.0.0.1:{self.server.port}"
 
@@ -26,8 +29,11 @@ class ApiTests(QtTestCase):
         with urllib.request.urlopen(self.base + path, timeout=5) as response:
             return json.loads(response.read().decode())
 
-    def post(self, path, data=b""):
-        request = urllib.request.Request(self.base + path, data=data, method="POST")
+    def post(self, path, data=b"", token="secret"):
+        headers = {"X-Api-Token": token} if token else {}
+        request = urllib.request.Request(
+            self.base + path, data=data, headers=headers, method="POST"
+        )
         with urllib.request.urlopen(request, timeout=5) as response:
             payload = json.loads(response.read().decode())
         self.app.processEvents()  # the API signals are queued to this thread
@@ -52,6 +58,92 @@ class ApiTests(QtTestCase):
         self.post("/add", b"nzb-data")
         self.assertEqual(events, ["pause", "resume", ("add", b"nzb-data")])
 
+    def test_token_is_required_for_actions(self):
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self.post("/pause", token="")
+        self.assertEqual(raised.exception.code, 403)
+
+
+    def sab(self, query, body=b"", content_type=None):
+        headers = {"Content-Type": content_type} if content_type else {}
+        request = urllib.request.Request(
+            f"{self.base}/api?{query}",
+            data=body or None,
+            headers=headers,
+            method="POST" if body else "GET",
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = json.loads(response.read().decode())
+        self.app.processEvents()
+        self.app.processEvents()  # let the queued API signal reach this thread
+        return payload
+
+    def test_sab_version_and_auth(self):
+        self.assertEqual(self.sab("mode=version&apikey=secret")["version"], "3.7.2")
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self.sab("mode=version&apikey=wrong")
+        self.assertEqual(raised.exception.code, 403)
+
+    def test_sab_addurl(self):
+        events = []
+        self.server.sab_addurl_requested.connect(lambda url, batch: events.append((url, batch)))
+        payload = self.sab("mode=addurl&name=http://example/a.nzb&apikey=secret")
+        self.assertTrue(process_until(self.app, lambda: bool(events), timeout=2))
+        self.assertTrue(payload["status"])
+        self.assertTrue(payload["nzo_ids"][0].startswith("SABnzbd_nzo_"))
+        self.assertEqual(events[0][0], "http://example/a.nzb")
+
+    def test_sab_addfile_multipart(self):
+        events = []
+        self.server.sab_add_requested.connect(lambda data, batch: events.append((data, batch)))
+        boundary = "----trawler"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="name"; filename="test.nzb"\r\n'
+            "Content-Type: application/x-nzb\r\n\r\n"
+        ).encode() + b"<nzb>data</nzb>" + f"\r\n--{boundary}--\r\n".encode()
+        payload = self.sab(
+            "mode=addfile&apikey=secret", body,
+            f"multipart/form-data; boundary={boundary}",
+        )
+        self.assertTrue(process_until(self.app, lambda: bool(events), timeout=2))
+        self.assertTrue(payload["status"])
+        self.assertEqual(events[0][0], b"<nzb>data</nzb>")
+
+    def test_sab_queue_and_history(self):
+        db.queue_insert(self.key, "g", "one.bin", "/tmp/one", "/tmp", 2, 10, 1, 0,
+                        [(1, "<a>", 1, 5)], batch="batch1")
+        payload = self.sab("mode=queue&apikey=secret")
+        self.assertEqual(payload["queue"]["slots"][0]["nzo_id"], "SABnzbd_nzo_batch1")
+        con = db.db_connect()
+        with con:
+            con.execute(
+                "UPDATE queue SET status = 'completed', final_path = '/tmp/one' "
+                "WHERE batch = 'batch1'"
+            )
+        con.close()
+        payload = self.sab("mode=history&apikey=secret")
+        self.assertEqual(payload["history"]["slots"][0]["status"], "Completed")
+        self.assertEqual(payload["history"]["slots"][0]["storage"], "/tmp/one")
+
+    def test_sab_delete(self):
+        events = []
+        self.server.sab_delete_requested.connect(events.append)
+        self.sab("mode=delete&value=SABnzbd_nzo_batch1&apikey=secret")
+        self.app.processEvents()
+        self.assertEqual(events, ["batch1"])
+
+    def test_multipart_parser(self):
+        boundary = "xyz"
+        body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"name\"; "
+            "filename=\"a.nzb\"\r\n\r\n"
+        ).encode() + b"<nzb/>" + f"\r\n--{boundary}--\r\n".encode()
+        self.assertEqual(
+            api.multipart_file(body, f"multipart/form-data; boundary={boundary}"), b"<nzb/>"
+        )
+        self.assertEqual(api.multipart_file(b"", "text/plain"), b"")
+
     def test_not_found(self):
         with self.assertRaises(urllib.error.HTTPError) as raised:
             self.get("/nope")
@@ -61,10 +153,12 @@ class ApiTests(QtTestCase):
 class CliTests(QtTestCase):
     def setUp(self):
         super().setUp()
-        self.server = api.ApiServer(self.key, 0)
+        self.server = api.ApiServer(self.key, 0, "secret")
         self.assertTrue(self.server.start())
         config.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        config.CONFIG_FILE.write_text(json.dumps({"api_port": self.server.port}))
+        config.CONFIG_FILE.write_text(
+            json.dumps({"api_port": self.server.port, "api_token": "secret"})
+        )
 
     def tearDown(self):
         self.server.stop()
@@ -95,6 +189,45 @@ class CliTests(QtTestCase):
         self.assertEqual(events, [b"<nzb/>"])
         self.run_cli(["pause"])
         self.assertEqual(events[-1], "pause")
+
+
+class WebhookTests(QtTestCase):
+    def test_posts_json_payload(self):
+        received = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                received["body"] = self.rfile.read(length)
+                received["type"] = self.headers.get("Content-Type")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            job = WebhookJob(
+                f"http://127.0.0.1:{server.server_address[1]}/hook",
+                {"event": "batch_finished", "files": ["a"]},
+            )
+            logs = []
+            job.log.connect(logs.append)
+            job.start()
+            self.assertTrue(process_until(self.app, job.isFinished))
+            self.app.processEvents()
+            job.wait()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertEqual(json.loads(received["body"]), {"event": "batch_finished", "files": ["a"]})
+        self.assertIn("application/json", received["type"])
+        self.assertTrue(any("200" in line for line in logs), logs)
 
 
 if __name__ == "__main__":

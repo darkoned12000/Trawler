@@ -1,6 +1,8 @@
 """The main window: Browse / Downloads / History."""
 import html
+import secrets
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -80,8 +82,10 @@ from .jobs import (
     HeaderFetchJob,
     IndexerFetchJob,
     IndexerSearchJob,
+    NzbUrlFetchJob,
     RssCheckJob,
     SearchIndexJob,
+    WebhookJob,
 )
 from .models import (
     FILE_TYPE_FILTERS,
@@ -164,6 +168,8 @@ class MainWindow(QMainWindow):
         self._rss_pending = []
         self._rss_fetch_job = None
         self._auto_scanning = False
+        self._postprocess_queue = []
+        self._sab_jobs = set()
         self.article_cache = {}
         self.pending_article = None
         self.preview_message_id = None
@@ -1082,7 +1088,8 @@ class MainWindow(QMainWindow):
         self.search_index_job.start()
 
     def _search_index_finished(self):
-        self.search_index_job = None
+        if not self._finished_job("search_index_job"):
+            return
 
     def _build_saved_search_menu(self):
         menu = self.saved_search_menu
@@ -1190,7 +1197,8 @@ class MainWindow(QMainWindow):
         self.indexer_job.start()
 
     def _indexer_search_finished(self):
-        self.indexer_job = None
+        if not self._finished_job("indexer_job"):
+            return
 
     def _indexer_results_ready(self, results, query):
         self.indexer_results = results
@@ -1226,7 +1234,8 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "Indexer download failed", message)
 
     def _indexer_fetch_finished(self):
-        self.indexer_fetch_job = None
+        if not self._finished_job("indexer_fetch_job"):
+            return
 
     def _clear_post_filters(self):
         widgets = (
@@ -1320,7 +1329,8 @@ class MainWindow(QMainWindow):
             self.article_preview.setPlainText(f"Could not load the article.\n\n{message}")
 
     def _article_job_finished(self):
-        self.article_job = None
+        if not self._finished_job("article_job"):
+            return
         if self.pending_article:
             self._start_next_article()
 
@@ -1488,8 +1498,7 @@ class MainWindow(QMainWindow):
 
     def _header_failed(self, message):
         self.status_label.setText(message)
-        self._log(f"Error: {message}")
-        QMessageBox.critical(self, "Header download failed", message)
+        self._log(f"Header download failed: {message}")
 
     def _header_cancelled(self, message):
         self.status_label.setText(message)
@@ -1503,7 +1512,8 @@ class MainWindow(QMainWindow):
             self._show_group(name)
 
     def _header_job_finished(self):
-        self.header_job = None
+        if not self._finished_job("header_job"):
+            return
         self._update_busy_ui()
 
     def _update_busy_ui(self):
@@ -1607,7 +1617,7 @@ class MainWindow(QMainWindow):
         for path in paths:
             self.import_nzb(path)
 
-    def import_nzb(self, source, label=None):
+    def import_nzb(self, source, label=None, batch=None):
         """Queue the files described by an NZB (path or bytes); returns how many were added."""
         if label is None:
             label = Path(source).name if isinstance(source, (str, Path)) else "NZB"
@@ -1644,7 +1654,9 @@ class MainWindow(QMainWindow):
                 "expected_parts": len(entry["segments"]),
             })
         group = files[0]["groups"][0] if files[0]["groups"] else ""
-        added = self.queue_manager.enqueue(prepared, group, self._download_dir(group or None)) if prepared else 0
+        added = self.queue_manager.enqueue(
+            prepared, group, self._download_dir(group or None), batch=batch
+        ) if prepared else 0
         self._log(f"NZB {label}: imported {added} file(s), skipped {skipped} duplicate/empty.")
         if added:
             self.queue_panel.show()
@@ -1677,23 +1689,25 @@ class MainWindow(QMainWindow):
             return
         processed = directory / "imported"
         for path in sorted(directory.glob("*.nzb")):
+            try:
+                if time.time() - path.stat().st_mtime < 30:
+                    continue  # still being written
+            except OSError:
+                continue
             self._log(f"Watch folder: importing {path.name}…")
-            self.import_nzb(path)
+            added = self.import_nzb(path)
+            if not added:
+                continue
             try:
                 processed.mkdir(exist_ok=True)
                 path.rename(processed / path.name)
             except OSError:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+                pass  # leave it; duplicate detection skips it next time
 
     # -- post-processing ---------------------------------------------------
     def _batch_finished(self, batch):
         items = queue_items(self._server_key(), batch)
-        completed = [
-            item for item in items if item["status"] == "completed" and item.get("final_path")
-        ]
+        completed = [item for item in items if item.get("final_path")]
         failed = [item for item in items if item["status"] != "completed"]
         if not completed:
             return
@@ -1702,7 +1716,25 @@ class MainWindow(QMainWindow):
             + (f", {len(failed)} failed" if failed else "")
             + "."
         )
-        self._start_postprocess([item["final_path"] for item in completed])
+        paths = [item["final_path"] for item in completed]
+        self._start_postprocess(paths)
+        self._send_webhook(batch, paths, failed)
+
+    def _send_webhook(self, batch, paths, failed):
+        url = (self.config.get("webhook_url") or "").strip()
+        if not url:
+            return
+        payload = {
+            "event": "batch_finished",
+            "batch": batch,
+            "files": paths,
+            "failed": [item["name"] for item in failed],
+            "server": self._server_key(),
+        }
+        job = WebhookJob(url, payload, self)
+        job.log.connect(self._log)
+        job.finished.connect(job.deleteLater)
+        job.start()
 
     def _postprocess_settings(self):
         return {
@@ -1722,10 +1754,17 @@ class MainWindow(QMainWindow):
         settings = self._postprocess_settings()
         if not any((settings["par2_verify"], settings["auto_extract"], settings["postprocess_script"])):
             return
+        self._postprocess_queue.append(paths)
+        self._run_next_postprocess()
+
+    def _run_next_postprocess(self):
         if self.postprocess_job is not None and self.postprocess_job.isRunning():
-            self._log("Post-processing is already running; skipping this batch.")
             return
-        self.postprocess_job = PostProcessJob(paths, settings, self)
+        if not self._postprocess_queue:
+            return
+        paths = self._postprocess_queue.pop(0)
+        self._log(f"Post-processing {len(paths)} file(s)…")
+        self.postprocess_job = PostProcessJob(paths, self._postprocess_settings(), self)
         self.postprocess_job.log.connect(self._log)
         self.postprocess_job.finished_ok.connect(self._postprocess_finished)
         self.postprocess_job.finished.connect(self._postprocess_done)
@@ -1736,7 +1775,9 @@ class MainWindow(QMainWindow):
             self._log(f"Post-processing: {line}")
 
     def _postprocess_done(self):
-        self.postprocess_job = None
+        if not self._finished_job("postprocess_job"):
+            return
+        self._run_next_postprocess()
 
     def _health_line(self, node):
         return f"Health: {node.health}% (sampled)<br>" if node.health >= 0 else ""
@@ -1871,6 +1912,7 @@ class MainWindow(QMainWindow):
         self.queue_clear_btn.clicked.connect(self.queue_manager.clear_finished)
         self.queue_table.doubleClicked.connect(self._toggle_selected_queue_item)
         self.queue_model.rows_reordered.connect(self.queue_manager.move_item_to)
+        self.queue_table.selectionModel().selectionChanged.connect(self._queue_selection_changed)
         self.queue_manager.items_changed.connect(self._refresh_queue_view)
         self.queue_manager.values_changed.connect(self._refresh_queue_values)
         self.queue_manager.speeds_changed.connect(self._queue_speed_changed)
@@ -1923,6 +1965,16 @@ class MainWindow(QMainWindow):
         item = self._selected_queue_item()
         if item is not None:
             self.queue_manager.remove_item(item["id"])
+
+    def _queue_selection_changed(self, *_):
+        item = self._selected_queue_item()
+        if item is None:
+            return
+        index = self.queue_priority.findData(int(item.get("priority", 1)))
+        if index >= 0:
+            self.queue_priority.blockSignals(True)
+            self.queue_priority.setCurrentIndex(index)
+            self.queue_priority.blockSignals(False)
 
     def _priority_changed(self, _index):
         item = self._selected_queue_item()
@@ -2040,6 +2092,22 @@ class MainWindow(QMainWindow):
         if pending:
             add_bandwidth_usage(self._current_month(), pending)
 
+    def _finished_job(self, attribute):
+        """Clear ``attribute`` only if the job that finished is the current one.
+
+        The finished signal is queued, so a stale one must never erase a newer
+        job reference. Finished jobs are also scheduled for deletion.
+        """
+        job = self.sender()
+        if getattr(self, attribute, None) is not job:
+            if job is not None:
+                job.deleteLater()
+            return False
+        setattr(self, attribute, None)
+        if job is not None:
+            job.deleteLater()
+        return True
+
     def _start_automation(self):
         self._rss_timer.setInterval(
             max(1, int(self.config.get("rss_poll_minutes", 30))) * 60_000
@@ -2065,15 +2133,47 @@ class MainWindow(QMainWindow):
 
     def _start_api(self):
         port = int(self.config.get("api_port", 8765))
-        server = ApiServer(self._server_key(), port, self)
+        token = self.config.get("api_token") or ""
+        if not token:
+            token = secrets.token_hex(16)
+            self.config["api_token"] = token
+            self._save_config()
+        server = ApiServer(self._server_key(), port, token, self)
         server.pause_requested.connect(self.queue_manager.pause_all)
         server.resume_requested.connect(self.queue_manager.resume_all)
         server.add_requested.connect(lambda data: self.import_nzb(data, label="API NZB"))
+        server.sab_add_requested.connect(self._sab_add)
+        server.sab_addurl_requested.connect(self._sab_addurl)
+        server.sab_delete_requested.connect(self._sab_delete)
         if server.start():
             self.api_server = server
             self._log(f"Local API listening on 127.0.0.1:{server.port}.")
         else:
             self._log(f"Could not start the local API on port {port} (already in use?).")
+
+    def _sab_add(self, data, batch):
+        self.import_nzb(data, label="Sonarr/Radarr upload", batch=batch)
+
+    def _sab_addurl(self, url, batch):
+        job = NzbUrlFetchJob(url, self)
+        self._sab_jobs.add(job)
+        job.succeeded.connect(
+            lambda data, current=batch: self.import_nzb(
+                data, label="Sonarr/Radarr URL", batch=current
+            )
+        )
+        job.failed.connect(lambda message: self._log(f"Could not fetch the NZB: {message}"))
+        job.finished.connect(lambda current=job: self._sab_job_finished(current))
+        job.start()
+
+    def _sab_job_finished(self, job):
+        self._sab_jobs.discard(job)
+        job.deleteLater()
+
+    def _sab_delete(self, batch):
+        for item in list(self.queue_manager.items):
+            if (item.get("batch") or "") == batch:
+                self.queue_manager.remove_item(item["id"])
 
     def _check_rss(self):
         feeds = [
@@ -2092,7 +2192,8 @@ class MainWindow(QMainWindow):
         self._rss_job.start()
 
     def _rss_job_finished(self):
-        self._rss_job = None
+        if not self._finished_job("_rss_job"):
+            return
 
     def _rss_matches(self, matches):
         if matches:
@@ -2123,7 +2224,8 @@ class MainWindow(QMainWindow):
         self._log(f"RSS download failed for {item.get('title') or item['nzb_url']}: {message}")
 
     def _rss_fetch_finished(self):
-        self._rss_fetch_job = None
+        if not self._finished_job("_rss_fetch_job"):
+            return
         self._process_rss_pending()
 
     def _run_auto_rules(self):
@@ -2134,6 +2236,8 @@ class MainWindow(QMainWindow):
             files = scan_auto_downloads(self.config, self._server_key())
         finally:
             self._auto_scanning = False
+        self._postprocess_queue = []
+        self._sab_jobs = set()
         if not files:
             return
         by_group = {}
@@ -2304,7 +2408,7 @@ class MainWindow(QMainWindow):
             self._log(f"No cached group list for {key}. Download it from Settings → Server.")
 
     def open_group_directory(self):
-        if not self.config.get("host"):
+        if not config.primary_server(self.config).get("host"):
             self._log("No server configured; open Settings first.")
             QMessageBox.information(self, "Server not configured", "Open Settings → Server and enter your provider details first.")
             self.open_settings()
@@ -2323,45 +2427,33 @@ class MainWindow(QMainWindow):
         self.toggle_queue_btn.setText("Hide queue" if visible else "Show queue")
 
     def closeEvent(self, event):
-        for job in (self.header_job, self.article_job):
-            if job and job.isRunning():
-                job.cancel()
-                if not job.wait(10000):
-                    self.status_label.setText("Waiting for the download to stop…")
-                    event.ignore()
-                    return
-        self.queue_manager.shutdown()
-        if self.search_index_job and self.search_index_job.isRunning():
-            self.search_index_job.cancel()
-            if not self.search_index_job.wait(10000):
-                event.ignore()
-                return
-        if self.availability_job and self.availability_job.isRunning():
-            self.availability_job.cancel()
-            if not self.availability_job.wait(10000):
-                event.ignore()
-                return
-        for job in (self.indexer_job, self.indexer_fetch_job):
-            if job and job.isRunning() and not job.wait(10000):
-                self.status_label.setText("Waiting for the indexer request to stop…")
-                event.ignore()
-                return
-        if self.postprocess_job and self.postprocess_job.isRunning():
-            if not self.postprocess_job.wait(10000):
-                self.status_label.setText("Waiting for post-processing to stop…")
-                event.ignore()
-                return
-        self._bandwidth_timer.stop()
-        self._watch_timer.stop()
-        self._rss_timer.stop()
-        self._auto_timer.stop()
-        if self.api_server is not None:
-            self.api_server.stop()
-            self.api_server = None
-        for job in (self._rss_job, self._rss_fetch_job):
-            if job and job.isRunning() and not job.wait(10000):
-                event.ignore()
-                return
-        self._flush_usage()
+        if not self._stop_all_jobs():
+            # Keep the window usable rather than leaving a half-stopped app.
+            self.queue_manager.start()
+            self.status_label.setText("Background work did not stop in time; try closing again.")
+            event.ignore()
+            return
         self._save_config()
         super().closeEvent(event)
+
+    def _stop_all_jobs(self, timeout_ms=10000):
+        """Cancel everything first, then wait once. True when nothing runs."""
+        for job in (self.header_job, self.article_job, self.availability_job,
+                    self.search_index_job):
+            if job and job.isRunning():
+                job.cancel()
+        self.queue_manager.shutdown()
+        running = [
+            job for job in (
+                self.header_job, self.article_job, self.availability_job,
+                self.search_index_job, self.indexer_job, self.indexer_fetch_job,
+                self.postprocess_job, self.queue_manager.job,
+            )
+            if job is not None and job.isRunning()
+        ]
+        stopped = True
+        for job in running:
+            if not job.wait(timeout_ms):
+                stopped = False
+        return stopped
+

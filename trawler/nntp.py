@@ -7,7 +7,7 @@ import ssl
 from email import message_from_bytes
 
 from . import bandwidth
-from .utils import parse_header_date
+from .utils import normalize_message_id, parse_header_date
 
 class NNTPError(Exception):
     """An error with a message that is safe to show to the user."""
@@ -15,6 +15,33 @@ class NNTPError(Exception):
 
 class ArticleNotFound(NNTPError):
     """The server no longer has the requested article."""
+
+
+class AuthenticationError(NNTPError):
+    """The server rejected the username or password."""
+
+
+class TooManyConnections(NNTPError):
+    """The provider refused because the connection limit is reached."""
+
+
+def is_too_many_connections_text(text):
+    lowered = (text or "").lower()
+    return any(
+        phrase in lowered
+        for phrase in ("too many connections", "connection limit", "maximum connections", "max connections")
+    )
+
+
+_SSL_CONTEXT = None
+
+
+def _ssl_context():
+    """One verified SSL context for the whole process (it is expensive to build)."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
 
 def header_record(article, subject, author, date, message_id, references, size, lines):
     """Normalise one overview/HDR result into a dict used by the database layer."""
@@ -70,14 +97,17 @@ def _proxy_tunnel(sock, proxy, host, port):
             token = base64.b64encode(f"{username}:{password}".encode()).decode()
             lines.append(f"Proxy-Authorization: Basic {token}")
         sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        # Read exactly to the end of the headers: the NNTP greeting may arrive
+        # in the same packet and must not be swallowed.
         response = b""
-        while b"\r\n\r\n" not in response:
-            chunk = sock.recv(4096)
+        while not response.endswith(b"\r\n\r\n"):
+            chunk = sock.recv(1)
             if not chunk:
                 break
             response += chunk
         status = response.split(b"\r\n", 1)[0].decode("utf-8", "replace")
-        if " 200" not in status:
+        fields = status.split()
+        if len(fields) < 2 or fields[1] != "200":
             raise NNTPError(f"The HTTP proxy refused the connection ({status}).")
         return
     if kind != "socks5":
@@ -145,6 +175,7 @@ class NNTPClient:
             target = f"{host}:{port}"
         try:
             raw = socket.create_connection((connect_host, connect_port), timeout=self.timeout)
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except socket.gaierror:
             raise NNTPError(
                 f"Could not find a server called '{connect_host}'. "
@@ -174,7 +205,7 @@ class NNTPClient:
                 raise NNTPError(f"The proxy connection failed: {exc}") from None
 
         if self.use_ssl:
-            ctx = ssl.create_default_context()
+            ctx = _ssl_context()
             try:
                 self.sock = ctx.wrap_socket(raw, server_hostname=host)
             except ssl.SSLCertVerificationError as e:
@@ -184,8 +215,13 @@ class NNTPClient:
                     "Check that the server address matches your provider's and that your "
                     "system clock is correct."
                 ) from None
-            except (ssl.SSLError, OSError):
+            except (ssl.SSLError, OSError) as e:
                 raw.close()
+                if isinstance(e, TimeoutError):
+                    raise NNTPError(
+                        "Timed out during the SSL handshake. Check the port and whether "
+                        "the server needs SSL."
+                    ) from None
                 raise NNTPError(
                     "SSL handshake failed. This usually means the port does not use SSL. "
                     "Use port 563 with 'Use SSL' checked, or port 119 with it unchecked."
@@ -198,11 +234,15 @@ class NNTPClient:
         try:
             code, text = self._response()
         except TimeoutError:
+            self.quit()
             raise NNTPError(
                 "Connected, but the server never sent a greeting. If you are using "
                 "port 563, make sure 'Use SSL' is checked."
             ) from None
         if code not in (200, 201):
+            self.quit()
+            if is_too_many_connections_text(text):
+                raise TooManyConnections(f"The server refused the connection: {text}")
             raise NNTPError(f"The server did not accept the connection: {text}")
         self.greeting = text
 
@@ -213,7 +253,7 @@ class NNTPClient:
         if code == 381:
             code, text = self.command(f"AUTHINFO PASS {password}")
         if code != 281:
-            raise NNTPError(
+            raise AuthenticationError(
                 f"Login failed ({text}). Check your Usenet username and password - "
                 "these can differ from your provider's website login."
             )
@@ -245,6 +285,8 @@ class NNTPClient:
         line = self.rfile.readline(65536)
         if not line:
             raise NNTPError("The server closed the connection unexpectedly.")
+        if not line.endswith(b"\n"):
+            raise NNTPError("The server sent an incomplete response.")
         text = line.decode("utf-8", "replace").rstrip("\r\n")
         try:
             code = int(text[:3])
@@ -258,21 +300,29 @@ class NNTPClient:
             yield line.decode("utf-8", "replace")
 
     def _raw_lines(self):
-        """Yield raw byte lines of a multi-line response until the lone '.'."""
+        """Yield raw byte lines of a multi-line response until the lone '.'.
+
+        Reads in bulk and splits afterwards: a line-at-a-time loop costs a full
+        core per gigabit before any decoding starts.
+        """
+        pending = b""
         while True:
-            line = self.rfile.readline(65536)
-            if not line:
+            data = self.rfile.read1(65536)
+            if not data:
                 raise NNTPError("The connection dropped while waiting for the server's response.")
-            line = line.rstrip(b"\r\n")
-            if line == b".":
-                return
-            if line.startswith(b".."):
-                line = line[1:]
-            bandwidth.limiter.consume(len(line))
-            bandwidth.meter.add(len(line))
-            if self.on_bytes is not None:
-                self.on_bytes(len(line))
-            yield line
+            pending += data
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                line = line.rstrip(b"\r")
+                if line == b".":
+                    return
+                if line.startswith(b".."):
+                    line = line[1:]
+                bandwidth.limiter.consume(len(line))
+                bandwidth.meter.add(len(line))
+                if self.on_bytes is not None:
+                    self.on_bytes(len(line))
+                yield line
 
     # -- group list --------------------------------------------------------
     def list_active(self):
@@ -337,11 +387,13 @@ class NNTPClient:
             if mode in ("over", "xover"):
                 commands.sort(key=lambda pair: pair[0] != mode)
             for name, command in commands:
-                code, _ = self.command(f"{command} {start}-{end}")
+                code, text = self.command(f"{command} {start}-{end}")
                 if code == 224:
                     return name, self._read_overview()
                 if code == 420:  # no articles in that range
                     return name, []
+                if code not in (500, 501, 502):
+                    raise NNTPError(f"The server refused the header request: {text}")
         return "hdr", self._fetch_hdr_range(start, end)
 
     def _read_overview(self):
@@ -355,7 +407,8 @@ class NNTPClient:
     def _fetch_hdr_range(self, start, end):
         collected = {}
         for field in self.HDR_FIELDS:
-            code, _ = self.command(f"HDR {field} {start}-{end}")
+            field_name = { "Bytes": ":bytes", "Lines": ":lines" }.get(field, field)
+            code, _ = self.command(f"HDR {field_name} {start}-{end}")
             if code != 225:
                 raise NNTPError(
                     "This server does not support header retrieval (OVER, XOVER or HDR). "
@@ -386,7 +439,7 @@ class NNTPClient:
     # -- full articles -----------------------------------------------------
     def stat(self, message_id):
         """True when the server still has the article, False when it is gone."""
-        code, text = self.command(f"STAT {message_id}")
+        code, text = self.command(f"STAT {normalize_message_id(message_id)}")
         if code == 223:
             return True
         if code == 430:
@@ -399,7 +452,7 @@ class NNTPClient:
         The body keeps its wire line endings so binary/yEnc payloads decode
         exactly; text callers can normalise afterwards.
         """
-        code, text = self.command(f"ARTICLE {message_id}")
+        code, text = self.command(f"ARTICLE {normalize_message_id(message_id)}")
         if code == 430:
             raise ArticleNotFound("The article is no longer available on the server.")
         if code != 220:

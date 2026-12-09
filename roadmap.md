@@ -238,7 +238,7 @@ Known small items from Phase 0:
 - 🚧 Local API / D-Bus interface for scripting and integration with other apps (local HTTP API done; D-Bus not implemented)
 - ✅ Shut down, suspend, or quit when the queue finishes (optional)
 - 💡 Optional headless/daemon mode with a minimal web UI for remote machines
-- 💡 Sonarr/Radarr-style integration hooks
+- ✅ Sonarr/Radarr-style integration hooks (SABnzbd-compatible API subset + completion webhook)
 
 ---
 
@@ -369,6 +369,24 @@ trawler/
 - Validate file names and paths from posts and NZBs (no path traversal)
 - Treat downloaded archives and executables as untrusted; never auto-run anything
 - Verify external tool paths before invoking; pass arguments as lists, never via the shell
+
+---
+
+### Code review follow-ups (2026-12-08)
+
+Deferred architectural improvements from the external review – not bugs, but
+worth doing before the engine grows further:
+
+- ⬜ Long-lived connection pools owned by the queue instead of one pool per downloaded file
+- ⬜ One global part queue across files so small files do not leave connections idle
+- ⬜ Pipeline `STAT` requests in the availability check
+- ⬜ Move NZB import, the watch-folder scan and auto-download scanning off the UI thread
+- ⬜ Separate user-paused items from globally paused ones (and persist that state)
+- ⬜ Byte-accurate progress: decoded bytes for items vs. wire bytes for the meter
+- ⬜ Use `BODY` on the download path to skip the email parser
+- ⬜ Persist a batch-finished flag so post-processing can never run twice
+- ⬜ Guard the details panel when an availability result arrives for a node no longer in the model
+- ⬜ Only mark RSS items seen after a successful import decision
 
 ---
 
