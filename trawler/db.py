@@ -16,6 +16,8 @@ def db_connect():
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(config.DATA_DIR / "groups.db", timeout=10)
     con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout = 10000")
+    con.execute("PRAGMA synchronous = NORMAL")
     con.execute("CREATE TABLE IF NOT EXISTS groups (server TEXT, name TEXT, count INTEGER, descr TEXT)")
     group_columns = {row[1] for row in con.execute("PRAGMA table_info(groups)")}
     for column, decl in (("posting", "TEXT DEFAULT ''"), ("high", "INTEGER DEFAULT 0"), ("low", "INTEGER DEFAULT 0")):
@@ -23,6 +25,14 @@ def db_connect():
             con.execute(f"ALTER TABLE groups ADD COLUMN {column} {decl}")
     con.execute("CREATE TABLE IF NOT EXISTS meta (server TEXT PRIMARY KEY, updated TEXT)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_groups_server ON groups(server)")
+    if not con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_groups_server_name'"
+    ).fetchone():
+        con.execute(
+            "DELETE FROM groups WHERE rowid NOT IN "
+            "(SELECT MIN(rowid) FROM groups GROUP BY server, name)"
+        )
+        con.execute("CREATE UNIQUE INDEX idx_groups_server_name ON groups(server, name)")
     con.execute("CREATE TABLE IF NOT EXISTS subscriptions (server TEXT, name TEXT, PRIMARY KEY(server, name))")
     subscription_columns = {row[1] for row in con.execute("PRAGMA table_info(subscriptions)")}
     for column, decl in (("folder", "TEXT DEFAULT ''"), ("favorite", "INTEGER DEFAULT 0"), ("added", "TEXT DEFAULT ''")):
@@ -47,9 +57,17 @@ def db_connect():
     for column in ("seen", "bookmarked"):
         if column not in header_columns:
             con.execute(f"ALTER TABLE headers ADD COLUMN {column} INTEGER DEFAULT 0")
+    for column in ("tag", "note"):
+        if column not in header_columns:
+            con.execute(f"ALTER TABLE headers ADD COLUMN {column} TEXT DEFAULT ''")
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_article ON headers(server, group_name, article)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_date ON headers(server, group_name, timestamp)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_subject ON headers(server, group_name, subject)")
+    con.execute("DROP INDEX IF EXISTS idx_headers_group_subject")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_headers_author ON headers(server, author)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS article_cache (message_id TEXT PRIMARY KEY, "
+        "body BLOB, created TEXT DEFAULT '')"
+    )
     # Full-text search over cached headers (external content, kept in sync by triggers).
     con.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS headers_fts USING fts5("
@@ -98,6 +116,7 @@ def db_connect():
     )
     con.execute("CREATE INDEX IF NOT EXISTS idx_queue_server ON queue(server, status)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_queue_parts_item ON queue_parts(queue_id, status)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_queue_parts_message ON queue_parts(message_id)")
     con.execute(
         "CREATE TABLE IF NOT EXISTS bandwidth_usage "
         "(month TEXT PRIMARY KEY, bytes INTEGER DEFAULT 0)"
@@ -112,6 +131,10 @@ def db_connect():
         "seen TEXT DEFAULT '')"
     )
     con.execute(
+        "CREATE TABLE IF NOT EXISTS auto_subscribed (server TEXT, name TEXT, "
+        "PRIMARY KEY(server, name))"
+    )
+    con.execute(
         "CREATE TABLE IF NOT EXISTS history ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT, name TEXT, group_name TEXT, "
         "size INTEGER DEFAULT 0, status TEXT, path TEXT DEFAULT '', error TEXT DEFAULT '', "
@@ -121,6 +144,10 @@ def db_connect():
     return con
 
 def save_groups(key, rows):
+    unique = {}
+    for row in rows:
+        unique[row[0]] = row  # one row per group name (server is the same key)
+    rows = list(unique.values())
     con = db_connect()
     with con:
         con.execute("DELETE FROM groups WHERE server = ?", (key,))
@@ -291,7 +318,8 @@ def load_group_headers(key, group_name, limit, search_text="", min_size=0, max_s
     """Newest headers for a group matching the SQL-side filters.
 
     Returns (rows, total) where rows are
-    (article, subject, author, date, timestamp, bytes, message_id, lines, seen, bookmarked, refs).
+    (article, subject, author, date, timestamp, bytes, message_id, lines,
+    seen, bookmarked, refs, tag, note).
     """
     include, exclude = parse_search_query(search_text)
     where = ["server = ?", "group_name = ?"]
@@ -314,7 +342,7 @@ def load_group_headers(key, group_name, limit, search_text="", min_size=0, max_s
     clause = " AND ".join(where)
     con = db_connect()
     rows = con.execute(
-        "SELECT article, subject, author, date, timestamp, bytes, message_id, lines, seen, bookmarked, refs "
+        "SELECT article, subject, author, date, timestamp, bytes, message_id, lines, seen, bookmarked, refs, tag, note "
         f"FROM headers WHERE {clause} ORDER BY article DESC LIMIT ?",
         args + [limit],
     ).fetchall()
@@ -379,7 +407,7 @@ def queue_insert(server, group_name, name, temp_path, final_dir, expected_parts,
         )
         queue_id = cursor.lastrowid
         con.executemany(
-            "INSERT INTO queue_parts (queue_id, article, message_id, part_number, bytes) "
+            "INSERT OR IGNORE INTO queue_parts (queue_id, article, message_id, part_number, bytes) "
             "VALUES (?, ?, ?, ?, ?)",
             [(queue_id, part[0], part[1], part[2], part[3]) for part in parts],
         )
@@ -642,7 +670,9 @@ def search_headers(key, text, limit, group_name="", min_size=0, max_size=0,
             f"WHERE headers_fts MATCH ? AND {clause}",
             [query] + args,
         ).fetchone()[0]
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower():
+            raise
         rows, total = [], 0
     con.close()
     return rows, total
@@ -662,7 +692,9 @@ def search_max_rowid(key, text, group_name="", min_size=0, max_size=0, max_age_d
             [query] + args,
         ).fetchone()
         result = row[0] if row else 0
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower():
+            raise
         result = 0
     con.close()
     return result
@@ -743,7 +775,9 @@ def search_headers_regex(key, pattern, limit, group_name="", min_size=0,
                 f"FROM headers h WHERE {clause} ORDER BY h.timestamp DESC LIMIT ?",
                 args + [REGEX_SCAN_LIMIT],
             ).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower():
+            raise
         rows = []
     con.close()
     matched = [row for row in rows if regex.search(row[1] or "")]
@@ -818,14 +852,29 @@ def auto_subscribe(key, patterns):
                 "SELECT name FROM subscriptions WHERE server = ?", (key,)
             )
         }
+        already = {
+            row[0] for row in con.execute(
+                "SELECT name FROM auto_subscribed WHERE server = ?", (key,)
+            )
+        }
         matches = [
             row[0] for row in con.execute("SELECT name FROM groups WHERE server = ?", (key,))
             if any(fnmatch.fnmatch(row[0], pattern) for pattern in values)
         ]
-        added = [name for name in matches if name not in existing]
+        # Remember auto-added groups: unsubscribing must not bring them back.
+        added = [name for name in matches if name not in existing and name not in already]
         con.executemany(
             "INSERT OR IGNORE INTO subscriptions(server, name) VALUES (?, ?)",
             [(key, name) for name in added],
+        )
+        con.executemany(
+            "INSERT OR IGNORE INTO auto_subscribed(server, name) VALUES (?, ?)",
+            [(key, name) for name in added],
+        )
+        con.executemany(
+            "INSERT OR IGNORE INTO group_state(server, name, last_seen) "
+            "SELECT ?, ?, COALESCE(high, 0) FROM groups WHERE server = ? AND name = ?",
+            [(key, name, key, name) for name in added],
         )
     con.close()
     return added
@@ -891,6 +940,143 @@ def load_bandwidth_months():
     con = db_connect()
     rows = con.execute(
         "SELECT month, bytes FROM bandwidth_usage ORDER BY month DESC"
+    ).fetchall()
+    con.close()
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Tags, notes, article cache, activity and discovery
+# --------------------------------------------------------------------------
+def set_headers_tag(key, group_name, articles, tag):
+    if not articles:
+        return
+    con = db_connect()
+    with con:
+        con.executemany(
+            "UPDATE headers SET tag = ? WHERE server = ? AND group_name = ? AND article = ?",
+            [(tag, key, group_name, article) for article in articles],
+        )
+    con.close()
+
+
+def set_headers_note(key, group_name, articles, note):
+    if not articles:
+        return
+    con = db_connect()
+    with con:
+        con.executemany(
+            "UPDATE headers SET note = ? WHERE server = ? AND group_name = ? AND article = ?",
+            [(note, key, group_name, article) for article in articles],
+        )
+    con.close()
+
+
+def get_cached_article(message_id):
+    con = db_connect()
+    row = con.execute(
+        "SELECT body FROM article_cache WHERE message_id = ?", (message_id,)
+    ).fetchone()
+    con.close()
+    return bytes(row[0]) if row and row[0] is not None else None
+
+
+def cache_article(message_id, body, keep=500, max_bytes=200 * 1024 * 1024):
+    con = db_connect()
+    with con:
+        con.execute(
+            "INSERT OR REPLACE INTO article_cache(message_id, body, created) VALUES (?, ?, ?)",
+            (message_id, body, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        con.execute(
+            "DELETE FROM article_cache WHERE rowid NOT IN "
+            "(SELECT rowid FROM article_cache ORDER BY rowid DESC LIMIT ?)",
+            (int(keep),),
+        )
+        while con.execute(
+            "SELECT COALESCE(SUM(LENGTH(body)), 0) FROM article_cache"
+        ).fetchone()[0] > int(max_bytes):
+            con.execute(
+                "DELETE FROM article_cache WHERE rowid = (SELECT MIN(rowid) FROM article_cache)"
+            )
+    con.close()
+
+
+def group_activity(key, days=30):
+    """{group: [posts per day]} for the last N days, oldest first."""
+    cutoff = int(time.time()) - days * 86400
+    con = db_connect()
+    rows = con.execute(
+        "SELECT group_name, CAST(timestamp / 86400 AS INTEGER) AS day, COUNT(*) "
+        "FROM headers WHERE server = ? AND timestamp >= ? GROUP BY group_name, day",
+        (key, cutoff),
+    ).fetchall()
+    con.close()
+    today = int(time.time() // 86400)
+    activity = {}
+    for group, day, count in rows:
+        series = activity.setdefault(group, [0] * days)
+        offset = days - 1 - (today - int(day))
+        if 0 <= offset < days:
+            series[offset] += count
+    return activity
+
+
+def suggest_groups(key, limit=50):
+    """Groups related to the subscriptions by name pattern or shared posters."""
+    con = db_connect()
+    subscribed = [row[0] for row in con.execute(
+        "SELECT name FROM subscriptions WHERE server = ?", (key,)
+    )]
+    if not subscribed:
+        con.close()
+        return []
+    known = set(subscribed)
+    scores = {}
+    # name patterns: same parent hierarchy (drop the last component)
+    for group in subscribed:
+        prefix = group.rsplit(".", 1)[0] + "." if "." in group else ""
+        if not prefix:
+            continue
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        for (name,) in con.execute(
+            "SELECT name FROM groups WHERE server = ? AND name LIKE ? ESCAPE '\\' LIMIT 500",
+            (key, escaped + "%"),
+        ):
+            if name not in known:
+                scores[name] = scores.get(name, 0) + 1
+    # cross-posting: posters that appear in a subscription and another group
+    placeholders = ",".join("?" for _ in subscribed)
+    rows = con.execute(
+        "SELECT other.group_name, COUNT(*) AS shared "
+        "FROM (SELECT DISTINCT author FROM headers "
+        f"WHERE server = ? AND group_name IN ({placeholders})) mine "
+        "JOIN (SELECT DISTINCT author, group_name FROM headers WHERE server = ?) other "
+        "ON other.author = mine.author "
+        "GROUP BY other.group_name ORDER BY shared DESC LIMIT ?",
+        [key] + subscribed + [key, limit],
+    ).fetchall()
+    for name, shared in rows:
+        if name not in known:
+            scores[name] = scores.get(name, 0) + int(shared) * 10
+    counts = dict(con.execute(
+        "SELECT name, count FROM groups WHERE server = ?", (key,)
+    ).fetchall())
+    con.close()
+    ranked = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)[:limit]
+    return [
+        {"name": name, "score": score, "count": counts.get(name, 0)}
+        for name, score in ranked
+    ]
+
+
+def poster_posts(key, author, limit=500):
+    """Cached posts by one poster, newest first."""
+    con = db_connect()
+    rows = con.execute(
+        "SELECT group_name, article, subject, date, timestamp, bytes, lines "
+        "FROM headers WHERE server = ? AND author = ? ORDER BY timestamp DESC LIMIT ?",
+        (key, author, limit),
     ).fetchall()
     con.close()
     return rows

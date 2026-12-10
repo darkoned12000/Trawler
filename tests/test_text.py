@@ -1,8 +1,13 @@
 """Text articles: ARTICLE parsing, threading and the preview pane."""
 import base64
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from PySide6.QtCore import Qt
+from unittest.mock import patch
 
 from trawler import db, jobs, models, nntp, ui
 from tests.base import QtTestCase, process_until
@@ -138,6 +143,85 @@ class ThreadingTests(unittest.TestCase):
 
 
 class ArticleFetchJobTests(QtTestCase):
+
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+    def test_video_article_emits_a_frame(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clip = Path(folder) / "clip.mp4"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                 "testsrc=duration=1:size=64x48:rate=10", str(clip)],
+                check=True,
+            )
+            data = clip.read_bytes()
+        articles = sample_articles(1)
+        articles[1]["body_bytes"] = yenc_encode(data, name="clip.mp4")
+        with FakeNNTPServer(handler_for(articles)) as server:
+            cfg = {
+                "host": "127.0.0.1", "port": server.port, "ssl": False,
+                "username": "", "password": "",
+            }
+            job = jobs.ArticleFetchJob(cfg, "<msg1@example.com>")
+            images = []
+            result = {}
+            job.image_ready.connect(lambda mid, image: images.append(image))
+            job.succeeded.connect(lambda mid, text: result.setdefault("ok", text))
+            job.start()
+            self.assertTrue(process_until(self.app, job.isFinished))
+            self.app.processEvents()
+            job.wait()
+        self.assertIn("MP4 video", result["ok"])
+        self.assertTrue(images)
+        self.assertFalse(images[0].isNull())
+
+    def test_video_without_ffmpeg_is_still_described(self):
+        articles = sample_articles(1)
+        fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"x" * 100
+        articles[1]["body_bytes"] = yenc_encode(fake_mp4, name="clip.mp4")
+        with FakeNNTPServer(handler_for(articles)) as server:
+            cfg = {
+                "host": "127.0.0.1", "port": server.port, "ssl": False,
+                "username": "", "password": "",
+            }
+            job = jobs.ArticleFetchJob(cfg, "<msg1@example.com>")
+            images = []
+            result = {}
+            job.image_ready.connect(lambda mid, image: images.append(image))
+            job.succeeded.connect(lambda mid, text: result.setdefault("ok", text))
+            with patch.object(jobs.shutil, "which", return_value=None):
+                job.start()
+                self.assertTrue(process_until(self.app, job.isFinished))
+                self.app.processEvents()
+                job.wait()
+        self.assertIn("MP4 video", result["ok"])
+        self.assertEqual(images, [])
+
+    def test_image_article_emits_a_thumbnail(self):
+        png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        articles = sample_articles(1)
+        articles[1]["body_bytes"] = yenc_encode(png, name="picture.png")
+        with FakeNNTPServer(handler_for(articles)) as server:
+            cfg = {
+                "host": "127.0.0.1", "port": server.port, "ssl": False,
+                "username": "", "password": "",
+            }
+            job = jobs.ArticleFetchJob(cfg, "<msg1@example.com>")
+            images = []
+            result = {}
+            job.image_ready.connect(lambda mid, image: images.append(image))
+            job.succeeded.connect(lambda mid, text: result.setdefault("ok", text))
+            job.start()
+            self.assertTrue(process_until(self.app, job.isFinished))
+            self.app.processEvents()
+            job.wait()
+        self.assertIn("PNG image", result["ok"])
+        self.assertTrue(images)
+        self.assertFalse(images[0].isNull())
 
     def test_binary_article_preview_is_a_summary(self):
         articles = sample_articles(1)

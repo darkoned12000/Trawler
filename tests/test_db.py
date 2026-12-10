@@ -1,5 +1,6 @@
 """SQLite schema, subscriptions and the header cache."""
 import sqlite3
+import time
 import unittest
 from datetime import datetime, timezone
 from email.utils import format_datetime
@@ -247,6 +248,92 @@ class HistoryTests(DatabaseTestCase):
         self.assertEqual(len(db.load_history(self.key, "failed")), 1)
         db.clear_history(self.key)
         self.assertEqual(db.load_history(self.key), [])
+
+
+class Phase8StorageTests(DatabaseTestCase):
+    def setUp(self):
+        super().setUp()
+        db.save_groups(self.key, [
+            ("alt.binaries.linux.iso", 3, "linux", "y", 3, 1),
+            ("alt.binaries.linux.tools", 2, "tools", "y", 2, 1),
+            ("alt.binaries.movies", 1, "movies", "y", 1, 1),
+        ])
+
+    def test_tags_and_notes(self):
+        db.save_header_chunk(self.key, "alt.binaries.linux.iso", [
+            nntp.header_record(1, "Post", "a@b", "Mon, 07 Dec 2026 10:00:00 +0000", "<m1>", "", 10, 1),
+        ], 1)
+        db.set_headers_tag(self.key, "alt.binaries.linux.iso", [1], "watch")
+        db.set_headers_note(self.key, "alt.binaries.linux.iso", [1], "check later")
+        rows, _ = db.load_group_headers(self.key, "alt.binaries.linux.iso", 10)
+        self.assertEqual(rows[0][11], "watch")
+        self.assertEqual(rows[0][12], "check later")
+
+    def test_article_cache_is_trimmed(self):
+        self.assertIsNone(db.get_cached_article("<a>"))
+        db.cache_article("<a>", b"hello")
+        self.assertEqual(db.get_cached_article("<a>"), b"hello")
+        for number in range(5):
+            db.cache_article(f"<{number}>", b"x")
+        db.cache_article("<last>", b"y", keep=3)
+        self.assertIsNotNone(db.get_cached_article("<last>"))
+        self.assertIsNone(db.get_cached_article("<a>"))
+
+    def test_group_activity(self):
+        now = int(time.time())
+        rows = [
+            nntp.header_record(
+                n, f"Post {n}", "a@b",
+                format_datetime(datetime.fromtimestamp(now - offset, timezone.utc)),
+                f"<m{n}>", "", 10, 1,
+            )
+            for n, offset in ((1, 0), (2, 0), (3, 86400), (4, 10 * 86400))
+        ]
+        db.save_header_chunk(self.key, "alt.binaries.movies", rows, 4)
+        series = db.group_activity(self.key, days=30)["alt.binaries.movies"]
+        self.assertEqual(len(series), 30)
+        self.assertEqual(series[-1], 2)   # today
+        self.assertEqual(series[-2], 1)   # yesterday
+        self.assertEqual(sum(series), 4)
+
+    def test_suggest_groups(self):
+        db.set_subscription(self.key, "alt.binaries.linux.iso", True)
+        names = [entry["name"] for entry in db.suggest_groups(self.key)]
+        self.assertIn("alt.binaries.linux.tools", names)
+        self.assertNotIn("alt.binaries.linux.iso", names)
+
+    def test_poster_posts(self):
+        db.save_header_chunk(self.key, "alt.binaries.movies", [
+            nntp.header_record(1, "Older", "alice@example.com", "Mon, 07 Dec 2026 09:00:00 +0000", "<a1>", "", 10, 1),
+            nntp.header_record(2, "Newer", "alice@example.com", "Mon, 07 Dec 2026 10:00:00 +0000", "<a2>", "", 20, 1),
+            nntp.header_record(3, "Other", "bob@example.com", "Mon, 07 Dec 2026 11:00:00 +0000", "<b1>", "", 30, 1),
+        ], 3)
+        rows = db.poster_posts(self.key, "alice@example.com")
+        self.assertEqual([row[2] for row in rows], ["Newer", "Older"])
+
+    def test_duplicate_group_rows_are_collapsed(self):
+        db.save_groups(self.key, [
+            ("alt.dup", 1, "", "y", 1, 1),
+            ("alt.dup", 2, "", "y", 2, 2),
+        ])
+        rows, _ = db.load_groups(self.key)
+        self.assertEqual(len(rows), 1)
+
+    def test_auto_subscribe_does_not_resurrect_unsubscribed_groups(self):
+        db.save_groups(self.key, [("alt.auto.one", 5, "", "y", 5, 1)])
+        self.assertEqual(db.auto_subscribe(self.key, ["alt.auto.*"]), ["alt.auto.one"])
+        db.set_subscription(self.key, "alt.auto.one", False)
+        self.assertEqual(db.auto_subscribe(self.key, ["alt.auto.*"]), [])
+        # It seeded reading state, so the "new" count starts at zero.
+        state = db.load_group_state(self.key, "alt.auto.one")
+        self.assertEqual(state[0], 5)
+
+    def test_queue_insert_ignores_duplicate_segment_numbers(self):
+        queue_id = db.queue_insert(
+            self.key, "g", "file.bin", "/tmp/f", "/tmp", 2, 10, 1, 0,
+            [(1, "<a>", 1, 5), (1, "<a>", 1, 5), (2, "<b>", 2, 5)],
+        )
+        self.assertEqual(len(db.queue_parts(queue_id)), 2)
 
 
 if __name__ == "__main__":

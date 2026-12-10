@@ -1,6 +1,7 @@
 """Config loading, saving and the legacy-directory migration."""
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -29,6 +30,60 @@ class ConfigTests(DatabaseTestCase):
 
 
 class LegacyMigrationTests(DatabaseTestCase):
+    def test_nested_passwords_are_scrubbed(self):
+        config.save_config({
+            "password": "top", "remember_password": False,
+            "servers": [{"host": "h", "password": "server"}],
+            "proxy": {"password": "proxy"},
+            "api_token": "keep",
+        })
+        saved = json.loads(config.CONFIG_FILE.read_text())
+        self.assertEqual(saved["password"], "")
+        self.assertEqual(saved["servers"][0]["password"], "")
+        self.assertEqual(saved["proxy"]["password"], "")
+        self.assertEqual(saved["api_token"], "keep")
+
+    def test_corrupt_config_is_moved_aside(self):
+        config.CONFIG_DIR.mkdir(parents=True)
+        config.CONFIG_FILE.write_text("{not json")
+        loaded = config.load_config()
+        self.assertEqual(loaded["port"], 563)
+        self.assertIn("unreadable", config.LAST_LOAD_ERROR)
+        self.assertTrue((config.CONFIG_DIR / "config.json.corrupt").exists())
+        self.assertFalse(config.CONFIG_FILE.exists())
+
+    def test_values_are_validated(self):
+        config.CONFIG_DIR.mkdir(parents=True)
+        config.CONFIG_FILE.write_text(json.dumps({
+            "port": "", "connections": "many", "rss_feeds": "nope", "theme": "purple",
+        }))
+        loaded = config.load_config()
+        self.assertEqual(loaded["port"], 563)
+        self.assertEqual(loaded["connections"], 4)
+        self.assertEqual(loaded["rss_feeds"], [])
+        self.assertEqual(loaded["theme"], "system")
+
+    def test_defaults_are_not_shared(self):
+        first = config.load_config()
+        first["rss_feeds"].append({"name": "x"})
+        second = config.load_config()
+        self.assertEqual(second["rss_feeds"], [])
+
+    def test_atomic_save_keeps_a_backup(self):
+        config.save_config({"host": "one"})
+        config.save_config({"host": "two"})
+        backup = config.CONFIG_FILE.with_name("config.json.bak")
+        self.assertEqual(json.loads(backup.read_text())["host"], "one")
+        self.assertEqual(json.loads(config.CONFIG_FILE.read_text())["host"], "two")
+
+    def test_available_languages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "trawler_de.qm").write_bytes(b"")
+            (folder / "trawler_fr.qm").write_bytes(b"")
+            self.assertEqual(config.available_languages(folder), ["de", "en", "fr"])
+        self.assertTrue({"de", "fr", "es"} <= set(config.available_languages()))
+
     def test_old_usenet_groups_directories_are_moved(self):
         root = Path(self._tmp.name)
         config_home = root / "xdg-config"

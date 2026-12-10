@@ -48,6 +48,20 @@ def format_duration(seconds):
         return f"{seconds // 60}m {seconds % 60:02d}s"
     return f"{seconds // 3600}h {(seconds % 3600) // 60:02d}m"
 
+def format_speed(bytes_per_second):
+    """A compact transfer-rate label, e.g. '2.3 MB/s'."""
+    try:
+        value = float(bytes_per_second)
+    except (TypeError, ValueError):
+        return "—"
+    if value <= 0:
+        return "0 KB/s"
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024
+        if value < 1024 or unit == "TB":
+            return f"{value:,.1f} {unit}/s"
+
+
 def human_size(size):
     try:
         size = float(size)
@@ -117,3 +131,17 @@ def in_time_window(now, start, end):
     if begin < finish:
         return begin <= current < finish
     return current >= begin or current < finish
+
+
+def redact_secrets(text):
+    """Hide credentials that might have slipped into a log line."""
+    text = re.sub(
+        r"(?i)((?:password|passwd|apikey|api_key|token|api)[\w\-]*[\s\"']*[=:]\s*[\"']?)"
+        r"([^\s\"',;&]+)",
+        r"\1***",
+        text,
+    )
+    text = re.sub(r"(?i)([?&](?:r|i|apikey|api_key|key|token)=)[^&\s]+", r"\1***", text)
+    text = re.sub(r"(?i)(AUTHINFO (?:USER|PASS))\s+\S+", r"\1 ***", text)
+    text = re.sub(r"(?i)(Connected as)\s+\S+", r"\1 ***", text)
+    return text

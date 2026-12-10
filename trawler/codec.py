@@ -80,6 +80,58 @@ def _as_crc(fields, key):
         return None
 
 
+def encode_yenc(data, name="", part=0, total=0, begin=0, end=0, size=0,
+                line_length=128, whole_crc=None):
+    """Encode bytes as a yEnc body (the inverse of decode_yenc)."""
+    head = [f"=ybegin line={line_length}"]
+    if part:
+        head.append(f"part={part} total={total}")
+    head.append(f"size={size or len(data)}")
+    if name:
+        head.append(f"name={name}")
+    lines = [" ".join(head)]
+    if part:
+        lines.append(f"=ypart begin={begin} end={end}")
+    out = bytearray()
+    line = bytearray()
+    column = 0
+
+    def flush():
+        nonlocal line, column
+        if line.endswith(b" ") or line.endswith(b"\t"):
+            last = line[-1]
+            line[-1:] = b"=" + bytes([(last + 64) & 0xFF])
+        out.extend(line)
+        out.extend(b"\r\n")
+        line = bytearray()
+        column = 0
+
+    for byte in data:
+        value = (byte + 42) & 0xFF
+        escape = value in (0x00, 0x0A, 0x0D, 0x3D) or (column == 0 and value == 0x2E)
+        if escape:
+            line.extend(b"=" + bytes([(value + 64) & 0xFF]))
+            column += 2
+        else:
+            line.append(value)
+            column += 1
+        if column >= line_length:
+            flush()
+    if line:
+        flush()
+    if part:
+        tail = f"=yend size={len(data)} part={part} pcrc32={crc32(data):08x}"
+        if whole_crc is not None and end >= (size or 0):
+            tail += f" crc32={whole_crc:08x}"
+    else:
+        tail = f"=yend size={len(data)} crc32={crc32(data):08x}"
+    return (
+        ("\r\n".join(lines) + "\r\n").encode("utf-8")
+        + bytes(out)
+        + (tail + "\r\n").encode("utf-8")
+    )
+
+
 def decode_yenc(data):
     begin, part_info, end = {}, {}, {}
     payload = []
@@ -99,17 +151,40 @@ def decode_yenc(data):
         else:
             payload.append(line)
     decoded = _yenc_payload(b"".join(payload))
+    size = _as_int(begin, b"size")
+    part = _as_int(begin, b"part")
+    begin_offset = _as_int(part_info, b"begin")
+    end_offset = _as_int(part_info, b"end")
+    end_size = _as_int(end, b"size")
+    pcrc = _as_crc(end, b"pcrc32")
+    whole_crc = _as_crc(end, b"crc32")
+    if part and pcrc is None and whole_crc is not None and (not end_offset or end_offset < size):
+        # Some encoders put the part checksum in crc32= on every part.
+        pcrc, whole_crc = whole_crc, None
+    errors = []
+    if not end:
+        errors.append("the article ended before =yend")
+    if end_size and end_size != len(decoded):
+        errors.append(f"=yend size {end_size} does not match {len(decoded)} decoded bytes")
+    if begin_offset and end_offset and len(decoded) != end_offset - begin_offset + 1:
+        errors.append("=ypart length does not match the decoded data")
+    if pcrc is not None and crc32(decoded) != pcrc:
+        errors.append("part CRC mismatch")
+    if not part and whole_crc is not None and crc32(decoded) != whole_crc:
+        errors.append("file CRC mismatch")
     return {
         "encoding": "yenc",
         "name": begin.get(b"name", b"").decode("utf-8", "replace"),
-        "size": _as_int(begin, b"size"),
-        "part": _as_int(begin, b"part"),
+        "size": size,
+        "part": part,
         "total": _as_int(begin, b"total"),
-        "begin": _as_int(part_info, b"begin"),
-        "end": _as_int(part_info, b"end"),
+        "begin": begin_offset,
+        "end": end_offset,
         "data": decoded,
-        "pcrc32": _as_crc(end, b"pcrc32"),
-        "crc32": _as_crc(end, b"crc32"),
+        "pcrc32": pcrc,
+        "crc32": whole_crc,
+        "complete": not errors,
+        "errors": errors,
     }
 
 
@@ -193,7 +268,6 @@ FILE_SIGNATURES = [
     (b"fLaC", "FLAC audio"),
     (b"OggS", "Ogg media"),
     (b"\x1aE\xdf\xa3", "Matroska/WebM video"),
-    (b"MZ", "Windows executable"),
     (b"\x7fELF", "ELF binary"),
 ]
 
@@ -208,11 +282,46 @@ def sniff_type(data):
             return label
     if len(data) >= 12 and data[4:8] == b"ftyp":
         return "MP4 video"
+    if head.startswith(b"MZ"):
+        # Many formats start with the letters MZ; require a DOS stub or PE header.
+        offset = int.from_bytes(data[0x3C:0x40], "little") if len(data) >= 0x40 else 0
+        if data[offset:offset + 4] == b"PE\x00\x00" or b"This program cannot be run in DOS mode" in data[:0x400]:
+            return "Windows executable"
     if head.startswith(b"PAR2"):
         return "PAR2 recovery data"
     if head.startswith(b"=ybegin"):
         return "yEnc data"
     return "unknown binary data"
+
+
+IMAGE_LABELS = ("PNG image", "JPEG image", "GIF image")
+VIDEO_LABELS = ("Matroska/WebM video", "MP4 video")
+
+TYPE_EXTENSIONS = {
+    "RAR archive": ".rar", "ZIP archive": ".zip", "7z archive": ".7z",
+    "gzip archive": ".gz", "xz archive": ".xz", "bzip2 archive": ".bz2",
+    "PNG image": ".png", "JPEG image": ".jpg", "GIF image": ".gif",
+    "PDF document": ".pdf", "MP3 audio": ".mp3", "FLAC audio": ".flac",
+    "Ogg media": ".ogg", "Matroska/WebM video": ".mkv", "MP4 video": ".mp4",
+    "PAR2 recovery data": ".par2", "Windows executable": ".exe",
+    "ELF binary": "",
+}
+
+
+def sniff_extension(data):
+    """A file extension for a payload, or '' when the type is unknown."""
+    return TYPE_EXTENSIONS.get(sniff_type(data), "")
+
+
+def _with_media(preview, data):
+    """Attach a small payload so the UI can render an image or video frame."""
+    if len(data) > 8 * 1024 * 1024:
+        return preview
+    if preview["detected"] in IMAGE_LABELS:
+        preview["image_bytes"] = data
+    elif preview["detected"] in VIDEO_LABELS:
+        preview["video_bytes"] = data
+    return preview
 
 
 def preview_article(headers, body):
@@ -222,29 +331,29 @@ def preview_article(headers, body):
     attachments as {"kind": "binary", encoding, name, part, total, size,
     data_size, detected}.
     """
-    if b"=ybegin" in body[:2048]:
+    if body.find(b"=ybegin") != -1:
         decoded = decode_yenc(body)
-        return {
+        return _with_media({
             "kind": "binary", "encoding": "yEnc",
             "name": decoded["name"], "part": decoded["part"], "total": decoded["total"],
             "size": decoded["size"], "data_size": len(decoded["data"]),
             "detected": sniff_type(decoded["data"]),
-        }
+        }, decoded["data"])
     transfer = (headers.get("Content-Transfer-Encoding") or "").strip().lower()
     if transfer == "base64":
         decoded = decode_base64(body)
-        return {
+        return _with_media({
             "kind": "binary", "encoding": "base64", "name": decoded["name"],
             "part": 0, "total": 0, "size": decoded["size"],
             "data_size": len(decoded["data"]), "detected": sniff_type(decoded["data"]),
-        }
+        }, decoded["data"])
     if body.lstrip().startswith(b"begin "):
         decoded = decode_uu(body)
-        return {
+        return _with_media({
             "kind": "binary", "encoding": "uuencode", "name": decoded["name"],
             "part": 0, "total": 0, "size": decoded["size"],
             "data_size": len(decoded["data"]), "detected": sniff_type(decoded["data"]),
-        }
+        }, decoded["data"])
     if transfer == "quoted-printable":
         body = quopri.decodestring(body)
     charset = headers.get_content_charset() or "utf-8"

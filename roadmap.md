@@ -264,7 +264,7 @@ remaining UI/UX work.
 - ✅ First-run wizard: pick a provider preset, enter credentials, test the connection
 - ✅ Provider presets (hostnames, SSL ports, connection limits) for popular providers
 - ✅ Settings dialog with sections: Servers, Downloads, Post-processing, Bandwidth, Indexers, Interface
-- 🚧 Localization/i18n support (translation loading is wired up; no translated strings yet)
+- 🚧 Localization/i18n support (pipeline, language setting and a starter German catalog; most UI strings are not wrapped yet)
 - 🚧 Accessibility pass (screen reader labels, keyboard-only navigation, high contrast) – accessible names and shortcuts added, full pass pending
 - ✅ Log viewer with filtering and "copy diagnostics" for bug reports (credentials redacted)
 - 💡 Protocol inspector: raw NNTP conversation window with passwords redacted, for troubleshooting a new provider
@@ -273,25 +273,26 @@ remaining UI/UX work.
 
 ## Phase 8 — Advanced / optional features 💡
 
-- 💡 Posting binaries: yEnc encoding, splitting, PAR2 creation, NZB creation, upload queue
-- 💡 Posting and replying to text articles with identity management
-- 💡 Article caching so re-browsing a group is instant
+- ✅ Posting binaries: yEnc encoding, splitting, PAR2 creation, NZB creation, upload job (the queue is in-memory)
+- ✅ Posting and replying to text articles with identity management
+- ✅ Article caching so re-browsing a group is instant (SQLite, newest 500 articles)
 - 💡 Header compression (`XFEATURE COMPRESS GZIP` / `COMPRESS DEFLATE`) to speed up large header downloads
 - 💡 Kill-file / filters to hide spam posters or junk subjects, with a learning filter (right-click "junk" hides similar subjects or posters)
-- 💡 Poster profiles / reputation: everything a poster has posted, their typical completeness and your download history from them
-- 💡 Preview media while downloading (sequential download mode for video)
-- 💡 Thumbnail previews: fetch just the first part of an image or the first few MB of a video to show a preview before downloading the whole file
+- ✅ Poster profiles / reputation: everything a poster has posted, their typical completeness and your download history from them (cached posts; download history is not linked yet)
+- 🚧 Preview media while downloading (sequential download mode for video) – sequential downloading is a setting; the built-in player is not implemented
+- ✅ Thumbnail previews: fetch just the first part of an image or the first few MB of a video to show a preview before downloading the whole file (video frames use ffmpeg when installed)
 - 💡 Smart collections: recognize a season, album or software release spread over many posts as one expandable card
-- 💡 Group temperature: sparkline of posts per day next to each group, so you can tell which groups are alive
-- 💡 Group discovery: suggest related groups from name patterns and cross-posting overlap
+- ✅ Group temperature: sparkline of posts per day next to each group, so you can tell which groups are alive
+- ✅ Group discovery: suggest related groups from name patterns and cross-posting overlap
 - 💡 Timeline view: scrub through a group's history with posts as dots by size and date
-- 💡 Visual part-health bar per post: segmented green/red bar of parts present vs missing, with a hover breakdown
-- 💡 Tagging and notes: tag posts, keep a "to watch" list and annotate downloads
+- ✅ Visual part-health bar per post: segmented green/red bar of parts present vs missing, with a hover breakdown
+- ✅ Tagging and notes: tag posts, keep a "to watch" list and annotate downloads
 - 💡 Usenet archaeology mode: browse old text groups as a readable forum, with a "this day in Usenet history" feature
 - 💡 Group map: zoomable graph of the Usenet hierarchy with activity-sized bubbles
-- 💡 Share cards: export a post's details as text or JSON without sharing the files
-- 💡 Import settings and history from Pan, SABnzbd or GrabIt
-- 💡 Plugin system (Python plugins for post-processing and search providers)
+- ✅ Share cards: export a post's details as text or JSON without sharing the files
+- ✅ Import settings and subscriptions from Pan and SABnzbd (GrabIt import dropped 2026-12-10: unmaintained and Windows-only)
+- 💡 Import download history from Pan (its article cache) – probably not worth it
+- ✅ Plugin system (Python plugins for post-processing and search providers)
 - 💡 Multi-user / remote control via a mobile-friendly web interface
 - 💡 Sync settings between machines (encrypted export/import file)
 

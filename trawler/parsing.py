@@ -33,6 +33,9 @@ ARCHIVE_EXTENSIONS = {"rar", "zip", "7z", "tar", "gz", "bz2", "xz", "zst", "par2
 def collection_base(name):
     """A stable key used to gather related files (name.rar, name.par2, name.vol01+02.par2)."""
     value = (name or "").strip().lower()
+    # Duplicate suffixes like " (1)" / " (12)" from saved posts are not part of
+    # the release name; a 4-digit "(2024)" is (a year), so only strip 1-3 digits.
+    value = re.sub(r"\s*\(\d{1,3}\)\s*$", "", value)
     value = SPLIT_SUFFIX_RE.sub("", value)
     value = BASE_EXT_RE.sub("", value)
     value = re.sub(r"[^a-z0-9]+", ".", value).strip(".")

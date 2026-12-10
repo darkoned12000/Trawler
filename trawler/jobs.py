@@ -1,6 +1,8 @@
 """Background worker threads for server requests and downloads."""
 import os
 import shutil
+import subprocess
+import tempfile
 import socket
 import sqlite3
 import threading
@@ -10,6 +12,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
+from PySide6.QtGui import QImage
 
 from . import codec
 from .db import (
@@ -214,6 +217,7 @@ class ArticleFetchJob(QThread):
     """Download one article body for the preview pane."""
     progress = Signal(str)
     succeeded = Signal(str, str)   # message_id, text
+    image_ready = Signal(str, QImage)
     failed = Signal(str, str)      # message_id, message
 
     def __init__(self, cfg, message_id, parent=None):
@@ -233,6 +237,26 @@ class ArticleFetchJob(QThread):
             except OSError:
                 pass
 
+    @staticmethod
+    def _video_frame(data, suffix):
+        """One decoded frame from a partial video file (needs ffmpeg)."""
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return None
+        with tempfile.TemporaryDirectory(prefix="trawler-frame-") as folder:
+            source = Path(folder) / f"part{suffix}"
+            target = Path(folder) / "frame.png"
+            source.write_bytes(data)
+            try:
+                subprocess.run(
+                    [ffmpeg, "-v", "error", "-y", "-i", str(source),
+                     "-frames:v", "1", str(target)],
+                    capture_output=True, timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            return QImage(str(target)) if target.exists() else None
+
     def run(self):
         cfg = self.cfg
         client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"], proxy=cfg.get("proxy"))
@@ -244,6 +268,17 @@ class ArticleFetchJob(QThread):
             headers, body = client.article_raw(self.message_id)
             preview = codec.preview_article(headers, body)
             self.succeeded.emit(self.message_id, codec.format_preview(preview))
+            image_bytes = preview.get("image_bytes")
+            if image_bytes:
+                image = QImage.fromData(image_bytes)
+                if not image.isNull():
+                    self.image_ready.emit(self.message_id, image)
+            video_bytes = preview.get("video_bytes")
+            if video_bytes:
+                suffix = ".mp4" if preview["detected"] == "MP4 video" else ".mkv"
+                frame = self._video_frame(video_bytes, suffix)
+                if frame is not None and not frame.isNull():
+                    self.image_ready.emit(self.message_id, frame)
         except NNTPError as e:
             if not self._stop:
                 self.failed.emit(self.message_id, str(e))
@@ -342,6 +377,7 @@ class DownloadJob(QThread):
     part_missing = Signal(int)         # article number the server no longer has
     disk_low = Signal(int)             # free bytes left on the target filesystem
     fill_report = Signal(str, str)     # server label, message-ID it supplied
+    file_named = Signal(str)           # real name discovered in the article header
     server_status = Signal(str, str)   # server label, status text
     log = Signal(str)
     succeeded = Signal(str)
@@ -364,6 +400,7 @@ class DownloadJob(QThread):
                        for index in range(len(self.servers))}
         self._stats_lock = threading.Lock()
         self._server_down = {}
+        self.discovered = {}   # temp path -> real name from the article header
         self._announced = set()
         self._stop = False
         self._bytes_read = 0
@@ -456,7 +493,9 @@ class DownloadJob(QThread):
             self.failed.emit("No Usenet server is configured.")
             return
         limit = max(1, int(self.servers[0].get("connections", 4)))
-        self._window = max(4, limit * 4)
+        # A single in-flight part writes the file front-to-back, so media can
+        # be played while it downloads.
+        self._window = 1 if self.cfg.get("sequential_download") else max(4, limit * 4)
         try:
             self.download_dir.mkdir(parents=True, exist_ok=True)
             total = sum(
@@ -511,6 +550,8 @@ class DownloadJob(QThread):
     @staticmethod
     def _valid_decoded(decoded):
         data = decoded["data"]
+        if not decoded.get("complete", True):
+            return False
         if decoded["pcrc32"] is not None and codec.crc32(data) != decoded["pcrc32"]:
             return False
         if decoded["begin"] and decoded["end"] and len(data) != decoded["end"] - decoded["begin"] + 1:
@@ -604,6 +645,7 @@ class DownloadJob(QThread):
             part.get("bytes") or 0 for part in item["parts"] if part["article"] in skip
         )
         marks = []
+        binary_seen = False
         last_disk_check = time.monotonic()
         created = not path.exists()
 
@@ -651,6 +693,24 @@ class DownloadJob(QThread):
                         continue
                     raise
                 data = decoded["data"]
+                if decoded["name"] and str(path) not in self.discovered:
+                    discovered = decoded["name"]
+                    if not Path(discovered).suffix:
+                        extension = codec.sniff_extension(data)
+                        if extension:
+                            discovered += extension
+                    self.discovered[str(path)] = safe_filename(discovered)
+                    self.file_named.emit(safe_filename(discovered))
+                    self.log.emit(
+                        f"{name}: the article header names this file '{safe_filename(discovered)}'."
+                    )
+                if decoded["encoding"] in ("yenc", "uu", "base64"):
+                    binary_seen = True
+                elif binary_seen:
+                    raise NNTPError(
+                        f"{name}: part {part.get('number') or '?'} has no encoding "
+                        "(the post looks damaged)."
+                    )
                 if decoded["begin"] and decoded["end"]:
                     offset = decoded["begin"] - 1          # =ypart is 1-based
                 elif decoded["encoding"] == "yenc" and not decoded["part"]:
@@ -815,9 +875,20 @@ class PortScanJob(QThread):
         reachable = []
         for port in self.ports:
             try:
-                with socket.create_connection((self.host, port), timeout=self.timeout):
-                    reachable.append(port)
-                    self.result.emit(port, True, "open")
+                with socket.create_connection((self.host, port), timeout=self.timeout) as sock:
+                    sock.settimeout(min(3, self.timeout))
+                    try:
+                        greeting = sock.recv(512)
+                    except OSError:
+                        greeting = b""
+                if greeting[:3] in (b"200", b"201"):
+                    message = "open (NNTP)"
+                elif greeting:
+                    message = "open (not NNTP)"
+                else:
+                    message = "open (no greeting)"
+                reachable.append(port)
+                self.result.emit(port, True, message)
             except OSError as exc:
                 self.result.emit(port, False, exc.strerror or str(exc))
         self.finished_ok.emit(reachable)
@@ -901,3 +972,64 @@ class WebhookJob(QThread):
                 self.log.emit(f"Webhook returned {response.status}.")
         except (urllib.error.URLError, OSError) as exc:
             self.log.emit(f"Webhook failed: {exc}")
+
+
+class PostJob(QThread):
+    """Posts a list of composed articles over one connection."""
+    progress = Signal(int, int, str)
+    succeeded = Signal(str)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(self, cfg, articles, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.articles = articles   # [(message-ID, article bytes)]
+        self._client = None
+        self._stop = False
+
+    def cancel(self):
+        self._stop = True
+        client = self._client
+        if client and client.sock:
+            try:
+                client.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def run(self):
+        cfg = self.cfg
+        client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"], proxy=cfg.get("proxy"))
+        self._client = client
+        posted = 0
+        try:
+            self.progress.emit(0, len(self.articles), "Connecting…")
+            client.connect()
+            client.login(cfg.get("username", ""), cfg.get("password", ""))
+            for number, (_msgid, article) in enumerate(self.articles, 1):
+                if self._stop:
+                    break
+                client.post(article)
+                posted = number
+                self.progress.emit(
+                    number, len(self.articles),
+                    f"Posted {number} of {len(self.articles)} article(s)…",
+                )
+            if self._stop:
+                self.cancelled.emit(f"Cancelled after {posted} article(s).")
+            else:
+                self.succeeded.emit(f"Posted {posted} article(s).")
+        except NNTPError as exc:
+            if self._stop:
+                self.cancelled.emit(f"Cancelled after {posted} article(s).")
+            else:
+                self.failed.emit(str(exc))
+        except OSError as exc:
+            if self._stop:
+                self.cancelled.emit(f"Cancelled after {posted} article(s).")
+            else:
+                self.failed.emit(f"Network error: {exc.strerror or exc}")
+        except Exception as exc:  # keep the UI alive no matter what
+            self.failed.emit(f"Unexpected error: {exc}")
+        finally:
+            client.quit()

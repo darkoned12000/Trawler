@@ -39,6 +39,33 @@ class YencTests(unittest.TestCase):
             self.assertEqual(decoded["data"], piece)
             self.assertEqual(decoded["pcrc32"], codec.crc32(piece))
 
+    def test_truncated_article_is_reported_incomplete(self):
+        data = bytes(range(200)) * 50
+        encoded = codec.encode_yenc(data, name="x.bin")
+        decoded = codec.decode_yenc(encoded[: len(encoded) // 2])
+        self.assertFalse(decoded["complete"])
+        self.assertTrue(decoded["errors"])
+
+    def test_complete_multipart_part_is_ok(self):
+        data = b"hello world" * 100
+        encoded = codec.encode_yenc(
+            data, name="x", part=1, total=3, begin=1, end=len(data), size=10_000
+        )
+        decoded = codec.decode_yenc(encoded)
+        self.assertTrue(decoded["complete"], decoded["errors"])
+        self.assertEqual(decoded["data"], data)
+
+    def test_encoded_line_edges_are_escaped(self):
+        for data in (b".starts with a dot\n", b"trailing space \n", b"trailing tab\t\n"):
+            decoded = codec.decode_yenc(codec.encode_yenc(data))
+            self.assertEqual(decoded["data"], data)
+            payload = codec.encode_yenc(data).split(b"\r\n", 2)[2]
+            self.assertFalse(
+                any(line.startswith(b".") or line.endswith((b" ", b"\t"))
+                    for line in payload.split(b"\r\n") if line),
+                payload,
+            )
+
     def test_name_with_spaces(self):
         decoded = codec.decode_yenc(yenc_encode(b"hello", name="my file name.bin"))
         self.assertEqual(decoded["name"], "my file name.bin")
@@ -102,6 +129,12 @@ class PreviewTests(unittest.TestCase):
         )
         self.assertEqual(preview["kind"], "text")
         self.assertEqual(preview["text"], "Hello there\nsecond line")
+
+    def test_sniff_extension(self):
+        self.assertEqual(codec.sniff_extension(b"Rar!\x1a\x07\x01\x00"), ".rar")
+        self.assertEqual(codec.sniff_extension(b"\x89PNG\r\n\x1a\n...."), ".png")
+        self.assertEqual(codec.sniff_extension(b"PAR2\x00PKT"), ".par2")
+        self.assertEqual(codec.sniff_extension(b"random"), "")
 
 
 if __name__ == "__main__":

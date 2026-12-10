@@ -52,6 +52,11 @@ niceties. Items still open are tracked in [`roadmap.md`](roadmap.md).
   statistics view of monthly data use and per-server totals.
 - First-run setup wizard with provider presets, keyboard shortcuts and a
   filterable activity-log viewer with a diagnostics export.
+- Posting: text articles and replies with identity management, plus binary
+  uploads (split, yEnc, optional PAR2, generated NZB).
+- Tags and notes on posts, poster profiles, group activity sparklines, group
+  discovery, part-health bars, image thumbnails and shareable post summaries.
+- A Python plugin system and settings import from SABnzbd and Pan.
 - An activity console capturing connection, subscription and download messages,
   with a "Copy all" button for sharing errors.
 
@@ -149,7 +154,9 @@ The default port is `563` with SSL. Toggling SSL switches the port between
   - mark everything as read,
   - unsubscribe.
 - The folder dropdown above the subscribed list filters by folder or by
-  **★ Favorites**.
+  **★ Favorites**; the **Activity** column is a 30-day sparkline of posts per
+  day, and **Discover** suggests related groups (matching names and posters
+  that post in the same groups).
 - Unsubscribing asks for confirmation and offers to delete the cached posts for
   that group. Keeping them makes re-subscribing instant.
 
@@ -186,8 +193,13 @@ warns when the cached group range is unknown.
 - Toolbar filters: text search (all words must match, prefix a word with `-` to
   exclude it), file type, **Hide seen**, and a **Filters** panel with min/max
   size, max age and minimum completion.
-- Right-click a post to mark it read/unread or bookmark it (★). Click **Expand
-  all** / **Collapse all** there too.
+- Right-click a post to mark it read/unread or bookmark it (★), tag it, add a
+  note, open the **poster profile** (everything that poster has posted in your
+  cache) or copy/save a **share summary** (text or JSON, no files). Click
+  **Expand all** / **Collapse all** there too.
+- The **Health** column shows a sampled availability bar once you have checked
+  a post, and image posts get a thumbnail in the preview panel (video posts
+  get a frame when `ffmpeg` is installed).
 - Colors: green = complete, orange = incomplete, gray = already seen.
 
 ### Searching
@@ -247,6 +259,8 @@ warns when the cached group range is unknown.
   **Settings → Preferences → Bandwidth**, where you can also configure day/night
   limits and a monthly data quota. Quota usage only produces warnings, it does
   not stop downloads.
+- **Sequential download** (Settings → Downloads) fetches parts in order so the
+  file grows front to back – useful for previewing media while it downloads.
 - The collapsible **Download queue** strip at the bottom of Browse shows the
   active item's progress; the activity console keeps the full log.
 
@@ -290,6 +304,37 @@ Everything here is in **Settings → Automation**:
   `~/.config/trawler/config.json` (`api_token`) as the API key. Supported:
   `version`, `get_config`, `addurl`, `addfile`, `queue`, `history`, `pause`,
   `resume`, `delete`.
+
+### Posting
+
+**File → Post article…** (or **Reply…** in a post's right-click menu) opens the
+composer:
+
+- your name/email identity (optionally remembered),
+- one or more newsgroups, a subject,
+- a text body, or a file to upload. Files are split into parts (default
+  750 KB), yEnc-encoded and posted one by one; an `.nzb` is written next to the
+  file, and PAR2 recovery files can be created and posted too (needs `par2`).
+
+Posting needs a provider account that allows it; the activity console reports
+each article and any server rejection.
+
+### Plugins
+
+Drop Python files into `~/.config/trawler/plugins/` (the folder is created on
+demand). A plugin defines `register(manager)` and adds hooks:
+
+```python
+def register(manager):
+    manager.add_hook("batch_finished", on_batch)
+
+def on_batch(paths):
+    print("finished:", paths)
+```
+
+Available hooks: `batch_finished(paths)` after a download batch is saved and
+`postprocess(paths)`. Broken plugins or hooks are logged and skipped; reload by
+restarting Trawler.
 
 ### Command line
 
@@ -496,6 +541,9 @@ NewsReader/
 │   ├── automation.py        # RSS rules, download windows, auto-subscribe/download
 │   ├── api.py               # local HTTP API for scripting
 │   ├── cli.py               # command-line client for the API
+│   ├── posting.py           # text/binary article composition for uploads
+│   ├── plugins.py           # loads user plugins from the config folder
+│   ├── importers.py         # settings import from other Usenet apps
 │   ├── nzb.py               # NZB parsing, writing, merging and export
 │   ├── postproc.py          # PAR2 repair, deobfuscation, extraction, cleanup
 │   ├── indexers.py          # Newznab client (search results, NZB retrieval)
@@ -510,6 +558,7 @@ NewsReader/
 │   ├── trawler.desktop      # desktop-entry template for .nzb handling
 │   └── trawler-nzb.xml      # shared-mime-info template for .nzb / nzb: links
 ├── examples/                # sample NZB, PAR2 demo set, fake indexer and explanations
+├── translations/            # Qt .ts sources / .qm catalogs (see its README)
 ├── usenet_groups.py         # thin compatibility launcher
 ├── roadmap.md               # feature roadmap and design decisions
 ├── README.md                # this file
@@ -535,10 +584,13 @@ NewsReader/
 | Bandwidth | `trawler/bandwidth.py` – `RateLimiter`, `effective_limit_kb`, `UsageMeter` |
 | Automation | `trawler/automation.py` – `download_window`, `item_matches_rules`, `scan_auto_downloads` |
 | Scripting | `trawler/api.py` – `ApiServer` (JSON API + SABnzbd subset); `trawler/cli.py` – `run` |
+| Translations | `translations/` – `lupdate`, translate, `lrelease` (see `translations/README.md`) |
 | Background work | `trawler/jobs.py` – `ServerJob`, `HeaderFetchJob`, `ArticleFetchJob`, `DownloadJob` |
 | Models | `trawler/models.py` – `GroupModel`, `SubscriptionModel`, `PostNode`, `PostTreeModel`, `QueueModel` |
 | UI | `trawler/ui.py` – `MainWindow`; `trawler/dialogs.py` – the dialogs |
 | Config | `trawler/config.py` – `load_config`, `save_config`, `migrate_legacy_paths`, `server_entries`, `primary_server`, `server_label` |
+| Posting | `trawler/posting.py` – `build_text_article`, `build_binary_articles`, `nzb_entries` |
+| Plugins / import | `trawler/plugins.py` – `PluginManager`; `trawler/importers.py` – `parse_sabnzbd_ini` |
 
 ---
 

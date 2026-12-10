@@ -353,6 +353,89 @@ class MainWindowTests(QtTestCase):
         self.win.maybe_show_first_run()
         self.assertEqual(calls, [1])
 
+    def test_tag_action_persists(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        node = self.win.post_model.roots()[0]
+        with patch.object(ui.QInputDialog, "getText", return_value=("watch", True)):
+            self.win._tag_node(node)
+        self.assertEqual(node.tag, "watch")
+        rows, _ = db.load_group_headers(self.key, "alt.ui", 100)
+        self.assertTrue(any(row[11] == "watch" for row in rows))
+
+    def test_copy_summary(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        node = self.win.post_model.roots()[0]
+        self.win._copy_summary(node)
+        self.assertIn("Trawler post summary", QGuiApplication.clipboard().text())
+
+    def test_health_and_sparkline_delegates_installed(self):
+        self.assertIsInstance(self.win.post_tree.itemDelegateForColumn(7), ui.HealthDelegate)
+        self.assertIsInstance(
+            self.win.subscribed_groups_table.itemDelegateForColumn(4), ui.SparklineDelegate
+        )
+
+    def test_discovery_and_poster_dialogs(self):
+        discovery = dialogs.GroupDiscoveryDialog([{"name": "alt.new", "count": 5, "score": 3}])
+        self.assertEqual(discovery.table.rowCount(), 1)
+        discovery.table.selectRow(0)
+        self.assertEqual(discovery.selected_group(), "alt.new")
+        poster = dialogs.PosterDialog(
+            "alice@example.com",
+            [("alt.g", 1, "Subject", "date", 0, 100, 2)],
+        )
+        self.assertEqual(poster.model.rowCount(), 1)
+
+    def test_sequential_download_setting(self):
+        dialog = dialogs.ServerSettingsDialog({"sequential_download": True}, "system")
+        self.assertTrue(dialog.get_config()["sequential_download"])
+
+    def test_queue_strip_handles_files_over_two_gigabytes(self):
+        self.win.queue_manager.set_config(self.win.config)
+        db.queue_insert(
+            self.key, "g", "big.bin", "/tmp/big", "/tmp", 10, 5_000_000_000,
+            1, 0, [(1, "<a>", 1, 500_000_000)],
+        )
+        self.win.queue_manager.reload()
+        item = self.win.queue_manager.items[0]
+        item["status"] = "downloading"
+        item["progress_bytes"] = 2_500_000_000
+        self.win.queue_manager.active_id = item["id"]
+        self.win._refresh_queue_values()  # must not raise OverflowError
+        self.assertEqual(self.win.queue_progress.maximum(), 100)
+        self.assertEqual(self.win.queue_progress.value(), 50)
+
+    def test_collection_summary_and_download_labels(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        collection = next(n for n in self.win.post_model.roots() if n.kind == "collection")
+        self.win._show_node_details(collection)
+        self.assertIn("PAR2", self.win.detail_body.text())
+        self.assertEqual(self.win.download_btn.text(), "Download collection")
+        lone = next(n for n in self.win.post_model.roots() if n.kind == "file")
+        self.win._show_node_details(lone)
+        self.assertEqual(self.win.download_btn.text(), "Download file")
+
+    def test_language_setting_roundtrip(self):
+        dialog = dialogs.ServerSettingsDialog({"language": "de"}, "system")
+        self.assertEqual(dialog.get_config()["language"], "de")
+
+    def test_catalogs_translate_wrapped_strings(self):
+        from PySide6.QtCore import QCoreApplication, QTranslator
+        expected = {"de": ("Durchsuchen", "Bereit"), "fr": ("Parcourir", "Prêt"),
+                    "es": ("Explorar", "Listo")}
+        for language, (browse, ready) in expected.items():
+            with self.subTest(language=language):
+                translator = QTranslator()
+                self.assertTrue(translator.load(f"trawler_{language}", str(config.TRANSLATIONS_DIR)))
+                self.app.installTranslator(translator)
+                try:
+                    self.assertEqual(QCoreApplication.translate("MainWindow", "Browse"), browse)
+                    self.assertEqual(QCoreApplication.translate("MainWindow", "Ready"), ready)
+                finally:
+                    self.app.removeTranslator(translator)
+
     def test_column_widths_are_interactive_and_remembered(self):
         header = self.win.post_tree.header()
         for column in range(self.win.post_model.columnCount()):
@@ -674,6 +757,14 @@ class PolishTests(QtTestCase):
         )
         self.assertEqual(
             dialogs.redact_secrets("AUTHINFO PASS hunter2"), "AUTHINFO PASS ***"
+        )
+        self.assertEqual(
+            dialogs.redact_secrets("https://indexer/api?t=search&r=deadbeef&i=1"),
+            "https://indexer/api?t=search&r=***&i=***",
+        )
+        self.assertEqual(dialogs.redact_secrets("Connected as bob"), "Connected as ***")
+        self.assertEqual(
+            dialogs.redact_secrets('"password": "secret"'), '"password": "***"'
         )
 
 

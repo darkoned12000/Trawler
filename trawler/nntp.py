@@ -76,6 +76,16 @@ def parse_overview_line(line):
         return None
     return header_record(article, fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7])
 
+def dot_stuff(data):
+    """Escape an article for NNTP: CRLF line endings, dot-stuffing, terminator."""
+    data = bytes(data).replace(b"\r\n", b"\n").rstrip(b"\n").replace(b"\n", b"\r\n")
+    stuffed = b"\r\n".join(
+        (b"." + line) if line.startswith(b".") else line
+        for line in data.split(b"\r\n")
+    )
+    return stuffed + b"\r\n.\r\n"
+
+
 def _recv_exact(sock, count):
     data = b""
     while len(data) < count:
@@ -437,6 +447,17 @@ class NNTPClient:
                 values.get("lines", ""),
             ))
         return rows
+
+    def post(self, article):
+        """Post one complete article (headers + body bytes)."""
+        code, text = self.command("POST")
+        if code != 340:
+            raise NNTPError(f"The server refused the post: {text}")
+        self.sock.sendall(dot_stuff(article))
+        code, text = self._response()
+        if code != 240:
+            raise NNTPError(f"The post was rejected: {text}")
+        return text
 
     # -- full articles -----------------------------------------------------
     def stat(self, message_id):

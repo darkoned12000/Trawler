@@ -132,6 +132,8 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
     high = max(articles) if high is None else high
 
     def handler(command, arg):
+        if command == "POST":
+            return "340 send article to be posted", None
         if command == "GROUP":
             if group is None:
                 return "411 no such group", None
@@ -204,6 +206,7 @@ class FakeNNTPServer(threading.Thread):
         self.port = self._socket.getsockname()[1]
         self._running = True
         self._greetings = list(greetings or [])
+        self.posted = []
         self._lock = threading.Lock()
         self.commands = []
 
@@ -250,6 +253,18 @@ class FakeNNTPServer(threading.Thread):
                         stream.write(payload + b"\r\n")
                     stream.write(b".\r\n")
                 stream.flush()
+                if name.upper() == "POST" and reply.startswith("340"):
+                    article = []
+                    while True:
+                        line = stream.readline()
+                        if not line or line.rstrip(b"\r\n") == b".":
+                            break
+                        if line.startswith(b".."):
+                            line = line[1:]
+                        article.append(line)
+                    self.posted.append(b"".join(article))
+                    stream.write(b"240 article received\r\n")
+                    stream.flush()
         finally:
             try:
                 stream.close()

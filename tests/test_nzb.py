@@ -81,8 +81,53 @@ class FromNodesTests(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertEqual(files[0]["filename"], "movie.rar")
         self.assertEqual([segment["message_id"] for segment in files[0]["segments"]], ["<m1>", "<m2>"])
+        self.assertEqual([segment["number"] for segment in files[0]["segments"]], [1, 2])
         self.assertEqual(files[0]["groups"], ["alt.binaries.test"])
         self.assertEqual(files[0]["subject"], '"movie.rar" yEnc (1/2)')
+
+
+class RobustnessTests(unittest.TestCase):
+    def test_invalid_xml_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            nzb.parse_nzb(b"<nzb><file>")
+
+    def test_missing_file_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            nzb.parse_nzb("/nonexistent/file.nzb")
+
+    def test_password_survives_a_roundtrip(self):
+        files = nzb.parse_nzb(SAMPLE)
+        self.assertEqual(files[0]["password"], "secret")
+        again = nzb.parse_nzb(nzb.build_nzb(files, title="T"))
+        self.assertEqual(again[0]["password"], "secret")
+
+    def test_meta_is_captured(self):
+        files = nzb.parse_nzb(
+            b'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><head>'
+            b'<meta type="title">Title</meta><meta type="category">2040</meta></head>'
+            b'<file subject="x"><segments>'
+            b'<segment bytes="1" number="1">a@b</segment></segments></file></nzb>'
+        )
+        self.assertEqual(files.meta["category"], "2040")
+        self.assertEqual(files.meta["title"], "Title")
+
+    def test_title_falls_back_to_the_file_names(self):
+        files = nzb.parse_nzb(
+            b'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
+            b'<file subject="[1/2] - &quot;Fallback.bin&quot; yEnc (1/2)">'
+            b'<segments><segment bytes="1" number="1">x@y</segment></segments></file></nzb>'
+        )
+        self.assertEqual(files.title, "Fallback.bin")
+
+    def test_max_files_and_skipped_count(self):
+        document = (
+            b'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
+            b'<file subject="a"><segments><segment bytes="1" number="1">a@b</segment></segments></file>'
+            b'<file subject="b"><segments><segment bytes="1" number="1">c@d</segment></segments></file>'
+            b'<file subject="empty"></file></nzb>'
+        )
+        self.assertEqual(len(nzb.parse_nzb(document, max_files=1)), 1)
+        self.assertEqual(nzb.parse_nzb(document).skipped, 1)
 
 
 if __name__ == "__main__":

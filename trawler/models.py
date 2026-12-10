@@ -3,7 +3,10 @@ from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QMimeData, Q
 from PySide6.QtGui import QColor, QFont
 
 from .parsing import common_title, file_category, parse_subject
-from .utils import date_with_age, format_duration, human_size, normalize_message_id, parse_references
+from .utils import (
+    date_with_age, display_header_date, format_duration, format_speed, human_size,
+    normalize_message_id, parse_references,
+)
 
 class GroupModel(QAbstractTableModel):
     HEADERS = ["Newsgroup", "Articles", "Description", "Posting"]
@@ -88,7 +91,7 @@ class SubscriptionModel(QAbstractTableModel):
       0 star   1 name   2 new   3 folder   4 favorite   5 raw folder
       6 article count   7 description   8 search key
     """
-    HEADERS = ["", "Newsgroup", "New", "Folder"]
+    HEADERS = ["", "Newsgroup", "New", "Folder", "Activity"]
     FAVORITES_FILTER = "__favorites__"
 
     def __init__(self):
@@ -101,7 +104,8 @@ class SubscriptionModel(QAbstractTableModel):
     def total(self):
         return len(self._all)
 
-    def set_data(self, rows):
+    def set_data(self, rows, activity=None):
+        activity = activity or {}
         prepared = []
         for row in rows:
             name = row[0]
@@ -122,6 +126,7 @@ class SubscriptionModel(QAbstractTableModel):
                 count,
                 description,
                 f"{name} {description} {folder}".lower(),
+                activity.get(name, []),
             ))
         self._all = prepared
 
@@ -159,14 +164,18 @@ class SubscriptionModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self._rows)
 
     def columnCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else 4
+        return 0 if parent.isValid() else 5
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
             return None
         row = self._rows[index.row()]
         column = index.column()
+        if column == 4 and role == Qt.UserRole:
+            return row[9]
         if role == Qt.DisplayRole:
+            if column == 4:
+                return ""
             return f"{row[column]:,}" if column == 2 else row[column]
         if role == Qt.TextAlignmentRole and column == 2:
             return int(Qt.AlignRight | Qt.AlignVCenter)
@@ -307,6 +316,17 @@ class PostNode:
     @property
     def reply_count(self):
         return sum(1 + child.reply_count for child in self.children)
+
+    @property
+    def tag(self):
+        for part in self.all_parts:
+            if part.get("tag"):
+                return part["tag"]
+        return ""
+
+    @property
+    def notes(self):
+        return [part["note"] for part in self.all_parts if part.get("note")]
 
     @property
     def health(self):
@@ -508,7 +528,7 @@ class PostTreeModel(QAbstractItemModel):
         return len(parent.internalPointer().children)
 
     def columnCount(self, parent=QModelIndex()):
-        return len(self.HEADERS)
+        return len(self.THREAD_HEADERS if self._threaded else self.HEADERS)
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
@@ -550,6 +570,8 @@ class PostTreeModel(QAbstractItemModel):
         if column == 0:
             if node.kind == "collection":
                 count = len(node.children)
+                if node.collection_total and count < node.collection_total:
+                    return f"{star}{node.name}  ·  {count}/{node.collection_total} files"
                 return f"{star}{node.name}  ·  {count} file{'s' if count != 1 else ''}"
             return star + node.name
         if column == 1:
@@ -621,6 +643,8 @@ class PostTreeModel(QAbstractItemModel):
                 return node.reply_count if self._threaded else node.cached_parts
             if column == 5:
                 return node.completion
+            if column == 7:
+                return node.health
             return node.group.casefold()
 
         self._roots.sort(key=key, reverse=reverse)
@@ -697,7 +721,7 @@ class QueueModel(QAbstractTableModel):
                     percent = min(100, round(100 * item["done_parts"] / expected))
                 return f"{percent}% ({item['done_parts']:,}/{item['expected_parts']:,})"
             if column == 3:
-                return f"{item['speed'] / 1024:,.1f} KB/s" if item.get("speed") else "—"
+                return format_speed(item["speed"]) if item.get("speed") else "—"
             if column == 4:
                 return format_duration(item.get("eta", 0))
             if column == 5:
@@ -759,8 +783,13 @@ class QueueModel(QAbstractTableModel):
 
 
 class HistoryModel(QAbstractTableModel):
-    """Rows for the History tab (name, group, size, status, date, path)."""
+    """Rows for the History tab.
+
+    Rows are (id, name, group, size, status, path, error, created) as returned
+    by db.load_history; the column mapping is explicit below.
+    """
     HEADERS = ["Name", "Group", "Size", "Status", "Date", "Path"]
+    ID, NAME, GROUP, SIZE, STATUS, PATH, ERROR, CREATED = range(8)
 
     def __init__(self):
         super().__init__()
@@ -786,11 +815,18 @@ class HistoryModel(QAbstractTableModel):
         row = self._rows[index.row()]
         column = index.column()
         if role == Qt.DisplayRole:
+            if column == 0:
+                return row[self.NAME]
+            if column == 1:
+                return row[self.GROUP]
             if column == 2:
-                return human_size(row[4])
+                return human_size(row[self.SIZE])
+            if column == 3:
+                return row[self.STATUS]
+            if column == 4:
+                return row[self.CREATED]
             if column == 5:
-                return row[5] or row[6]
-            return row[column + 1]
+                return row[self.PATH]
         if role == Qt.TextAlignmentRole and column == 2:
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and column == 3:
@@ -798,9 +834,113 @@ class HistoryModel(QAbstractTableModel):
                 "completed": QColor("#3f9b55"),
                 "failed": QColor("#c0392b"),
                 "deleted": QColor("#8a8f98"),
-            }.get(row[4])
+            }.get(row[self.STATUS])
         if role == Qt.ToolTipRole:
-            return row[6] or row[5]
+            return row[self.ERROR] or row[self.PATH]
+        return None
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.HEADERS[section]
+        return None
+
+
+def post_summary(node):
+    """A shareable summary of a post or collection (metadata only)."""
+    file_nodes = node.children if node.kind == "collection" else [node]
+    files = []
+    for child in file_nodes:
+        articles = child.articles
+        files.append({
+            "name": child.name,
+            "category": file_category(child.name),
+            "size": child.size,
+            "parts_cached": child.cached_parts,
+            "parts_expected": child.expected_parts,
+            "completion": child.completion,
+            "first_article": min(articles) if articles else 0,
+            "last_article": max(articles) if articles else 0,
+        })
+    return {
+        "name": node.name,
+        "kind": node.kind,
+        "group": node.group,
+        "poster": node.author_label,
+        "date": node.newest_pair[0],
+        "timestamp": node.newest,
+        "size": node.size,
+        "parts_cached": node.cached_parts,
+        "parts_expected": node.expected_parts,
+        "completion": node.completion,
+        "health": node.health,
+        "tag": node.tag,
+        "files": files,
+    }
+
+
+def format_summary(summary):
+    """Human-readable text for a post_summary dict."""
+    lines = [
+        "Trawler post summary",
+        f"Name:   {summary['name']}",
+        f"Group:  {summary['group'] or 'unknown'}",
+        f"Poster: {summary['poster']}",
+        f"Date:   {summary['date'] or 'unknown'}",
+        f"Size:   {human_size(summary['size'])}",
+        f"Parts:  {summary['parts_cached']:,}/{summary['parts_expected']:,} "
+        f"({summary['completion']}%)",
+    ]
+    if summary.get("health", -1) >= 0:
+        lines.append(f"Health: {summary['health']}% (sampled)")
+    if summary.get("tag"):
+        lines.append(f"Tag:    {summary['tag']}")
+    if len(summary["files"]) > 1:
+        lines.append(f"Files:  {len(summary['files'])}")
+    for entry in summary["files"][:20]:
+        lines.append(
+            f"  - {entry['name']} ({human_size(entry['size'])}, "
+            f"{entry['parts_cached']}/{entry['parts_expected']} parts)"
+        )
+    if len(summary["files"]) > 20:
+        lines.append(f"  … and {len(summary['files']) - 20} more")
+    return "\n".join(lines)
+
+
+class PosterModel(QAbstractTableModel):
+    """Rows for the poster-profile dialog."""
+    HEADERS = ["Group", "Subject", "Date", "Size"]
+
+    def __init__(self):
+        super().__init__()
+        self._rows = []
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self._rows = list(rows)
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else 4
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self._rows[index.row()]
+        column = index.column()
+        if role == Qt.DisplayRole:
+            if column == 0:
+                return row[0]
+            if column == 1:
+                return row[2]
+            if column == 2:
+                return display_header_date(row[3], row[4])
+            if column == 3:
+                return human_size(row[5])
+        if role == Qt.TextAlignmentRole and column == 3:
+            return int(Qt.AlignRight | Qt.AlignVCenter)
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):

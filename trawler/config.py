@@ -1,18 +1,32 @@
 """Application identity, XDG paths and configuration persistence."""
+import copy
 import json
 import os
+import re
+import tempfile
 from pathlib import Path
 
 APP_TITLE = "Trawler"
 LEGACY_APP_NAME = "usenet-groups"
 
+def _xdg_base(variable, fallback):
+    """An XDG base directory: empty or relative values are ignored per the spec."""
+    value = os.environ.get(variable, "")
+    if not value or not os.path.isabs(value):
+        return Path.home() / fallback
+    return Path(value)
+
+
 APP_NAME = "trawler"
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_NAME
+CONFIG_DIR = _xdg_base("XDG_CONFIG_HOME", ".config") / APP_NAME
 
-DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / APP_NAME
+DATA_DIR = _xdg_base("XDG_DATA_HOME", ".local/share") / APP_NAME
 
 CONFIG_FILE = CONFIG_DIR / "config.json"
+PLUGIN_DIR = CONFIG_DIR / "plugins"
+TRANSLATIONS_DIR = Path(__file__).resolve().parent.parent / "translations"
+LAST_LOAD_ERROR = ""
 
 DEFAULT_CONFIG = {
     "host": "",
@@ -53,35 +67,114 @@ DEFAULT_CONFIG = {
     "webhook_url": "",
     "api_token": "",
     "notifications_enabled": True,
+    "sequential_download": False,
     "browse_layout": "stacked",
     "theme": "system",
 }
 
 
-def load_config():
-    """Read the saved config, or return the defaults."""
+def _as_int(value, default, low, high):
     try:
-        return json.loads(CONFIG_FILE.read_text())
-    except Exception:
-        return dict(DEFAULT_CONFIG)
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalise(loaded):
+    """Merge a loaded config with the defaults and validate the types."""
+    merged = copy.deepcopy(DEFAULT_CONFIG)
+    if isinstance(loaded, dict):
+        merged.update(loaded)
+    merged["port"] = _as_int(merged.get("port"), 563, 1, 65535)
+    merged["connections"] = _as_int(merged.get("connections"), 4, 1, 64)
+    merged["api_port"] = _as_int(merged.get("api_port"), 8765, 1024, 65535)
+    for key in ("rss_feeds", "auto_rules", "indexers", "download_days", "servers"):
+        if not isinstance(merged.get(key), list):
+            merged[key] = []
+    merged["servers"] = [
+        entry for entry in merged["servers"] if isinstance(entry, dict)
+    ]
+    for entry in merged["servers"]:
+        entry["port"] = _as_int(entry.get("port"), 563, 1, 65535)
+        entry["connections"] = _as_int(entry.get("connections"), 4, 1, 64)
+    if merged.get("theme") not in ("system", "light", "dark"):
+        merged["theme"] = "system"
+    for key in ("download_start", "download_end", "night_start", "night_end"):
+        if not re.match(r"^\d{1,2}:\d{2}$", str(merged.get(key) or "")):
+            merged[key] = DEFAULT_CONFIG[key]
+    return merged
+
+
+def load_config():
+    """Read the saved config, or the defaults.
+
+    An unreadable file is moved aside as config.json.corrupt (so it is never
+    silently overwritten) and LAST_LOAD_ERROR explains what happened.
+    """
+    global LAST_LOAD_ERROR
+    LAST_LOAD_ERROR = ""
+    try:
+        loaded = json.loads(CONFIG_FILE.read_text())
+    except FileNotFoundError:
+        return copy.deepcopy(DEFAULT_CONFIG)
+    except (OSError, ValueError) as exc:
+        try:
+            CONFIG_FILE.rename(CONFIG_FILE.with_name(CONFIG_FILE.name + ".corrupt"))
+            detail = "it was moved to config.json.corrupt"
+        except OSError:
+            detail = "it could not be moved aside"
+        LAST_LOAD_ERROR = f"Your settings file was unreadable ({exc}); {detail} and defaults are used."
+        return copy.deepcopy(DEFAULT_CONFIG)
+    return _normalise(loaded)
+
+
+def _scrub_passwords(value):
+    """Blank every password (nested too) when the user said not to remember it."""
+    if isinstance(value, dict):
+        return {
+            key: ("" if key == "password" else _scrub_passwords(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_passwords(item) for item in value]
+    return value
 
 
 def save_config(config):
-    """Write the config (mode 0600). Returns an error message, or None on success."""
+    """Write the config atomically (mode 0600). Returns an error message or None."""
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         payload = dict(config)
         if not payload.get("remember_password", True):
-            payload["password"] = ""
-        CONFIG_FILE.write_text(json.dumps(payload, indent=2))
-        os.chmod(CONFIG_FILE, 0o600)
+            payload = _scrub_passwords(payload)
+        data = json.dumps(payload, indent=2)
+        # Write a private temp file first, then swap it in: a crash can never
+        # leave a half-written settings file behind.
+        handle, temp_name = tempfile.mkstemp(
+            prefix=".config-", suffix=".json", dir=str(CONFIG_DIR)
+        )
+        try:
+            with os.fdopen(handle, "w") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temp_name, 0o600)
+            if CONFIG_FILE.exists():
+                try:
+                    backup = CONFIG_FILE.with_name(CONFIG_FILE.name + ".bak")
+                    backup.write_bytes(CONFIG_FILE.read_bytes())
+                except OSError:
+                    pass
+            os.replace(temp_name, CONFIG_FILE)
+        except BaseException:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
         return None
     except OSError as exc:
         return f"Could not save settings: {exc}"
-
-
-def _xdg_base(variable, fallback):
-    return Path(os.environ.get(variable, Path.home() / fallback))
 
 
 def migrate_legacy_paths():
@@ -157,3 +250,15 @@ def primary_server(config):
 def server_label(server):
     server = server or {}
     return server.get("name") or f"{server.get('host', '')}:{server.get('port', 563)}"
+
+
+def available_languages(directory=None):
+    """Locale codes with a compiled translation, plus English."""
+    directory = Path(directory) if directory else TRANSLATIONS_DIR
+    codes = {"en"}
+    if directory.is_dir():
+        for path in directory.glob("trawler_*.qm"):
+            code = path.stem[len("trawler_"):]
+            if code:
+                codes.add(code)
+    return sorted(codes)

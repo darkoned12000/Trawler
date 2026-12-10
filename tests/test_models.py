@@ -88,6 +88,37 @@ class PostTreeModelTests(QtTestCase):
         self.assertEqual(model.columnCount(), 8)
         self.assertFalse(model.parent(parent_index).isValid())
 
+    def test_history_columns_map_explicitly(self):
+        model = models.HistoryModel()
+        model.set_rows([
+            (1, "file.bin", "alt.test", 2048, "completed", "/tmp/file.bin", "", "2026-12-10 10:00")
+        ])
+        self.assertEqual(model.data(model.index(0, 0)), "file.bin")
+        self.assertEqual(model.data(model.index(0, 1)), "alt.test")
+        self.assertEqual(model.data(model.index(0, 2)), "2.0 KB")
+        self.assertEqual(model.data(model.index(0, 3)), "completed")
+        self.assertEqual(model.data(model.index(0, 4)), "2026-12-10 10:00")
+        self.assertEqual(model.data(model.index(0, 5)), "/tmp/file.bin")
+
+    def test_poster_model_shows_the_date(self):
+        model = models.PosterModel()
+        model.set_rows([
+            ("alt.test", 1, "Subject", "Mon, 07 Dec 2026 10:00:00 +0000", 1765092000, 2048, 5)
+        ])
+        self.assertEqual(model.data(model.index(0, 0)), "alt.test")
+        self.assertEqual(model.data(model.index(0, 1)), "Subject")
+        self.assertTrue(model.data(model.index(0, 2)))
+        self.assertEqual(model.data(model.index(0, 3)), "2.0 KB")
+
+    def test_sorting_by_health(self):
+        roots = models.build_post_nodes([header(1, "A"), header(2, "B")], "alt.test")
+        roots[0].health_value = 10
+        roots[1].health_value = 90
+        model = models.PostTreeModel()
+        model.set_roots(roots)
+        model.sort(7, Qt.AscendingOrder)
+        self.assertEqual([root.health for root in model.roots()], [10, 90])
+
     def test_sorting_by_size(self):
         model = models.PostTreeModel()
         model.set_roots(self.build_roots())
@@ -162,6 +193,42 @@ class QueueModelTests(QtTestCase):
         self.assertEqual(model.data(model.index(0, 7)), "")
         roots[0].health_value = 80
         self.assertEqual(model.data(model.index(0, 7)), "80%")
+
+
+class SummaryTests(QtTestCase):
+    def test_post_summary_and_text(self):
+        roots = models.build_post_nodes([
+            header(1, '"Movie.part01.rar" yEnc (1/2)', size=100),
+            header(2, '"Movie.part01.rar" yEnc (2/2)', size=100),
+        ], "alt.test")
+        summary = models.post_summary(roots[0])
+        self.assertEqual(summary["name"], "Movie.part01.rar")
+        self.assertEqual(summary["files"][0]["category"], "archive")
+        self.assertEqual(summary["parts_cached"], 2)
+        self.assertEqual(summary["files"][0]["parts_expected"], 2)
+        text = models.format_summary(summary)
+        self.assertIn("Trawler post summary", text)
+        self.assertIn("alt.test", text)
+
+
+class SubscriptionActivityTests(QtTestCase):
+    def test_activity_column(self):
+        model = models.SubscriptionModel()
+        model.set_data([("alt.one", 1, "", "y", "", 0, 0, 0)], {"alt.one": [0, 1, 2]})
+        model.apply_filter("", "")
+        self.assertEqual(model.columnCount(), 5)
+        self.assertEqual(model.index(0, 4).data(Qt.UserRole), [0, 1, 2])
+        self.assertEqual(model.data(model.index(0, 4)), "")
+
+    def test_collection_shows_the_tagged_file_count(self):
+        roots = models.build_post_nodes([
+            header(1, '[01/05] - "Show.part01.rar" yEnc (1/1)'),
+            header(2, '[02/05] - "Show.part02.rar" yEnc (1/1)'),
+            header(3, '[03/05] - "Show.part03.rar" yEnc (1/1)'),
+        ], "alt.test")
+        model = models.PostTreeModel()
+        model.set_roots(roots)
+        self.assertIn("3/5 files", model.data(model.index(0, 0)))
 
 
 if __name__ == "__main__":

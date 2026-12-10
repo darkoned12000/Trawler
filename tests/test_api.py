@@ -25,8 +25,10 @@ class ApiTests(QtTestCase):
         self.server.stop()
         super().tearDown()
 
-    def get(self, path):
-        with urllib.request.urlopen(self.base + path, timeout=5) as response:
+    def get(self, path, token="secret"):
+        headers = {"X-Api-Token": token} if token else {}
+        request = urllib.request.Request(self.base + path, headers=headers)
+        with urllib.request.urlopen(request, timeout=5) as response:
             return json.loads(response.read().decode())
 
     def post(self, path, data=b"", token="secret"):
@@ -126,6 +128,11 @@ class ApiTests(QtTestCase):
         self.assertEqual(payload["history"]["slots"][0]["status"], "Completed")
         self.assertEqual(payload["history"]["slots"][0]["storage"], "/tmp/one")
 
+    def test_sab_get_config_uses_the_download_dir(self):
+        self.server.download_dir = "/tmp/dl"
+        payload = self.sab("mode=get_config&apikey=secret")
+        self.assertEqual(payload["config"]["misc"]["complete_dir"], "/tmp/dl")
+
     def test_sab_delete(self):
         events = []
         self.server.sab_delete_requested.connect(events.append)
@@ -143,6 +150,33 @@ class ApiTests(QtTestCase):
             api.multipart_file(body, f"multipart/form-data; boundary={boundary}"), b"<nzb/>"
         )
         self.assertEqual(api.multipart_file(b"", "text/plain"), b"")
+
+    def test_status_requires_the_token(self):
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self.get("/status", token="")
+        self.assertEqual(raised.exception.code, 403)
+
+    def test_native_queue_and_history(self):
+        db.queue_insert(self.key, "g", "one.bin", "/tmp/one", "/tmp", 1, 10, 1, 0,
+                        [(1, "<a>", 1, 5)], batch="native1")
+        queue = self.get("/queue")
+        self.assertEqual(queue["queue"]["noofslots"], 1)
+        con = db.db_connect()
+        with con:
+            con.execute(
+                "UPDATE queue SET status = 'completed', final_path = '/tmp/one' "
+                "WHERE batch = 'native1'"
+            )
+        con.close()
+        history = self.get("/history")
+        self.assertEqual(history["history"]["slots"][0]["status"], "Completed")
+
+    def test_large_uploads_are_rejected(self):
+        from unittest.mock import patch
+        with patch.object(api, "MAX_BODY", 4):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                self.post("/add", b"123456789")
+        self.assertEqual(raised.exception.code, 413)
 
     def test_not_found(self):
         with self.assertRaises(urllib.error.HTTPError) as raised:
@@ -189,6 +223,47 @@ class CliTests(QtTestCase):
         self.assertEqual(events, [b"<nzb/>"])
         self.run_cli(["pause"])
         self.assertEqual(events[-1], "pause")
+
+    def test_queue_and_history(self):
+        db.queue_insert(self.key, "g", "one.bin", "/tmp/one", "/tmp", 1, 10, 1, 0,
+                        [(1, "<a>", 1, 5)], batch="cli1")
+        code, output = self.run_cli(["queue"])
+        self.assertEqual(code, 0)
+        self.assertIn("one.bin", output)
+        con = db.db_connect()
+        with con:
+            con.execute(
+                "UPDATE queue SET status = 'completed', final_path = '/tmp/one' "
+                "WHERE batch = 'cli1'"
+            )
+        con.close()
+        _code, output = self.run_cli(["history"])
+        self.assertIn("one.bin", output)
+
+    def test_add_url(self):
+        events = []
+        self.server.sab_addurl_requested.connect(lambda url, batch: events.append(url))
+        code, output = self.run_cli(["add", "--url", "http://indexer/a.nzb"])
+        self.assertEqual(code, 0)
+        self.assertIn("Queued URL", output)
+        self.assertEqual(events, ["http://indexer/a.nzb"])
+
+    def test_add_refuses_huge_files(self):
+        from unittest.mock import patch
+        path = Path(self._tmp.name) / "big.nzb"
+        path.write_bytes(b"x" * 100)
+        with patch.object(cli, "MAX_NZB_SIZE", 10):
+            with self.assertRaises(SystemExit) as raised:
+                self.run_cli(["add", str(path)])
+        self.assertIn("at most", str(raised.exception))
+
+    def test_api_errors_are_reported(self):
+        path = Path(self._tmp.name) / "empty.nzb"
+        path.write_bytes(b"")
+        with self.assertRaises(SystemExit) as raised:
+            self.run_cli(["add", str(path)])
+        self.assertEqual(str(raised.exception), "empty NZB")
+
 
 
 class WebhookTests(QtTestCase):

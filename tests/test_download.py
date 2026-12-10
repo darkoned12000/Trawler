@@ -119,6 +119,21 @@ class DownloadJobTests(QtTestCase):
         self.assertIn("ok", result, result)
         self.assertEqual((Path(self._tmp.name) / "data.bin").read_bytes(), data)
 
+    def test_file_named_signal_reports_the_header_name(self):
+        data = b"Rar!\x1a\x07\x01\x00" + b"x" * 200
+        articles, parts = yenc_multipart(data, chunk=100, name="Thing")
+        with FakeNNTPServer(handler_for(articles)) as server:
+            names = []
+            job = jobs.DownloadJob(
+                self.config(server),
+                [{"name": "obfuscated.bin", "parts": parts, "expected_parts": len(parts)}],
+                self._tmp.name,
+            )
+            job.file_named.connect(names.append)
+            result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        self.assertEqual(names[0], "Thing.rar")
+
     def test_unsafe_names_cannot_escape_the_download_folder(self):
         data = b"payload"
         articles = {1: article("<safe@test>", yenc_encode(data, name="../../evil.bin"))}

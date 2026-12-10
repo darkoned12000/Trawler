@@ -119,6 +119,18 @@ class QueueManagerTests(QtTestCase):
         self.assertEqual(rows[0][4], "completed")
         self.assertTrue(rows[0][5].endswith("movie.bin"))
 
+
+    def test_download_adopts_the_article_filename(self):
+        data = b"Rar!\x1a\x07\x01\x00" + b"x" * 400
+        articles, parts = yenc_multipart(data, chunk=200, name="RealName")
+        self.start(articles)
+        self.enqueue(parts, name="Obfuscated.Subject.bin")
+        self.assertTrue(
+            process_until(self.app, lambda: self.item()["status"] == "completed"), self.item()
+        )
+        self.assertEqual(self.item()["name"], "RealName.rar")
+        self.assertTrue((Path(self._tmp.name) / "downloads" / "RealName.rar").exists())
+
     def test_priority_and_manual_reordering(self):
         articles, parts = yenc_multipart(b"abc")
         self.start(articles)

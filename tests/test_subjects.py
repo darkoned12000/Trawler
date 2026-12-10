@@ -34,6 +34,16 @@ class ParseSubjectTests(unittest.TestCase):
         self.assertEqual(parsing.collection_base("Name.rar"), "name")
         self.assertEqual(parsing.collection_base("Movie.mkv"), "movie")
 
+    def test_duplicate_suffixes_are_not_part_of_the_base(self):
+        base = parsing.collection_base("Ghostbusters 1984 REMASTERED 1080p PANG")
+        self.assertEqual(
+            parsing.collection_base("Ghostbusters 1984 REMASTERED 1080p PANG (9)"), base
+        )
+        self.assertEqual(
+            parsing.collection_base("Ghostbusters 1984 REMASTERED 1080p PANG (12)"), base
+        )
+        self.assertNotEqual(parsing.collection_base("movie (2024)"), parsing.collection_base("movie"))
+
     def test_common_title(self):
         self.assertEqual(parsing.common_title(["Movie.part01.rar", "Movie.part02.rar"]), "Movie")
         self.assertEqual(parsing.common_title(["abc"]), "abc")
@@ -107,6 +117,14 @@ class SearchHelperTests(unittest.TestCase):
         self.assertEqual(parsed["file_type"], "video")
         self.assertEqual(parsed["max_age_days"], 3)
         self.assertEqual(parsed["text"], "movies")
+
+class FormattingTests(unittest.TestCase):
+    def test_format_speed(self):
+        self.assertEqual(utils.format_speed(0), "0 KB/s")
+        self.assertEqual(utils.format_speed(2048), "2.0 KB/s")
+        self.assertEqual(utils.format_speed(1.5 * 1024 ** 2), "1.5 MB/s")
+        self.assertEqual(utils.format_speed(1024 ** 3), "1.0 GB/s")
+        self.assertEqual(utils.format_speed("x"), "—")
 
 
 if __name__ == "__main__":

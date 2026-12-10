@@ -249,6 +249,16 @@ class QueueManager(QObject):
             return
         self.log.emit(message)
 
+    def _on_file_named(self, name):
+        if self.sender() is not self.job:
+            return
+        item = self._active_item()
+        if item is None or not name:
+            return
+        item["name"] = name
+        db.queue_update(item["id"], name=name)
+        self.values_changed.emit()
+
     def _on_fill_report(self, server, message_id):
         if self.sender() is not self.job:
             return
@@ -311,6 +321,14 @@ class QueueManager(QObject):
         if item is None:
             return
         self._flush_parts()
+        discovered = None
+        job = self.job
+        if job is not None:
+            discovered = getattr(job, "discovered", {}).get(item["temp_path"])
+        if discovered and discovered != item["name"]:
+            item["name"] = discovered
+            db.queue_update(item["id"], name=discovered)
+            self.log.emit(f"Renamed the download to '{discovered}' from its article header.")
         if item["missing_parts"] or db.queue_parts(item["id"], ("pending",)):
             temp = Path(item["temp_path"])
             if temp.exists() and temp.stat().st_size:

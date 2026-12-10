@@ -1,8 +1,9 @@
 """Settings, group directory and header fetch dialogs."""
+import html
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QTime, Qt, Signal
+from PySide6.QtCore import QLocale, QTime, Qt, Signal
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -35,12 +36,13 @@ from . import config as app_config
 from .automation import WEEKDAYS
 from .indexers import CATEGORIES as INDEXER_CATEGORIES
 from .jobs import PortScanJob, ServerJob
-from .models import FILE_TYPE_FILTERS, GroupModel
+from .models import FILE_TYPE_FILTERS, GroupModel, PosterModel
 from .postproc import find_tool
-from .utils import human_size
+from .utils import format_speed, human_size, redact_secrets
 
 class ServerSettingsDialog(QDialog):
-    activity = Signal(str)  # forwarded to the main activity console
+    activity = Signal(str)        # forwarded to the main activity console
+    groups_downloaded = Signal()  # the group list was refreshed
 
     def __init__(self, config, theme, parent=None):
         super().__init__(parent)
@@ -169,6 +171,11 @@ class ServerSettingsDialog(QDialog):
         self.watch_browse = QPushButton("Browse…")
         watch_row.addWidget(self.nzb_watch_folder, 1)
         watch_row.addWidget(self.watch_browse)
+        self.sequential_download = QCheckBox(
+            "Download sequentially (for previewing media while it downloads)"
+        )
+        self.sequential_download.setChecked(bool(self.config.get("sequential_download", False)))
+        downloads_form.addRow("", self.sequential_download)
         downloads_form.addRow("NZB watch folder", watch_row)
         watch_note = QLabel(
             "New .nzb files dropped in this folder are imported and moved to an "
@@ -313,6 +320,18 @@ class ServerSettingsDialog(QDialog):
         idx = self.theme.findData(theme)
         self.theme.setCurrentIndex(max(0, idx))
         appearance_form.addRow("Appearance", self.theme)
+        self.language = QComboBox()
+        self.language.addItem("System default", "")
+        for code in app_config.available_languages():
+            label = QLocale(code).nativeLanguageName() or code
+            self.language.addItem(label, code)
+        language_index = self.language.findData(self.config.get("language", ""))
+        self.language.setCurrentIndex(max(0, language_index))
+        appearance_form.addRow("Language", self.language)
+        language_note = QLabel("Language changes take effect after restarting Trawler.")
+        language_note.setWordWrap(True)
+        language_note.setObjectName("mutedHint")
+        appearance_form.addRow("", language_note)
         self.browse_layout = QComboBox()
         self.browse_layout.addItem("Posts above details (two columns)", "stacked")
         self.browse_layout.addItem("Details beside posts (three columns)", "classic")
@@ -821,7 +840,7 @@ class ServerSettingsDialog(QDialog):
         self.port_job = PortScanJob(host, parent=self)
         self.port_job.result.connect(
             lambda port, ok, message: self.activity.emit(
-                f"Port {port}: " + ("open" if ok else f"closed ({message})")
+                f"Port {port}: " + (message if ok else f"closed ({message})")
             )
         )
         self.port_job.finished_ok.connect(self._ports_scanned)
@@ -919,6 +938,7 @@ class ServerSettingsDialog(QDialog):
             "night_end": self.night_end.time().toString("HH:mm"),
             "monthly_quota_gb": self.monthly_quota_gb.value(),
             "nzb_watch_folder": self.nzb_watch_folder.text().strip(),
+            "sequential_download": self.sequential_download.isChecked(),
             "par2_verify": self.par2_verify.isChecked(),
             "auto_extract": self.auto_extract.isChecked(),
             "delete_after_extract": self.delete_after_extract.isChecked(),
@@ -942,6 +962,7 @@ class ServerSettingsDialog(QDialog):
             "api_enabled": self.api_enabled.isChecked(),
             "api_port": self.api_port.value(),
             "theme": self.theme.currentData() or "system",
+            "language": self.language.currentData() or "",
             "notifications_enabled": self.notifications_enabled.isChecked(),
             "browse_layout": self.browse_layout.currentData() or "stacked",
         }
@@ -978,6 +999,17 @@ class ServerSettingsDialog(QDialog):
         self.server_status.setText(message)
         if mode == "test":
             QMessageBox.information(self, "Connection successful", message)
+        else:
+            self.groups_downloaded.emit()
+
+    def accept(self):
+        if self.job and self.job.isRunning():
+            QMessageBox.information(self, "Request in progress", "Wait for the server request to finish before saving.")
+            return
+        if self.port_job is not None and self.port_job.isRunning():
+            self.server_status.setText("Wait for the port scan to finish.")
+            return
+        super().accept()
 
     def reject(self):
         if self.job and self.job.isRunning():
@@ -1310,8 +1342,18 @@ class FirstRunDialog(QDialog):
         self.test_btn.setEnabled(True)
         self.status.setText(message)
 
+    def accept(self):
+        if self.job is not None and self.job.isRunning():
+            self.status.setText("Wait for the connection test to finish before saving.")
+            return
+        if not self.host.text().strip():
+            self.status.setText("Enter your server address first.")
+            return
+        super().accept()
+
     def reject(self):
         if self.job is not None and self.job.isRunning():
+            self.status.setText("Finishing the connection test before closing…")
             return
         super().reject()
 
@@ -1355,7 +1397,7 @@ class StatisticsDialog(QDialog):
             values = [
                 server, f"{stats.get('articles', 0):,}", f"{stats.get('failures', 0):,}",
                 human_size(stats.get("bytes", 0)),
-                f"{speed / 1024:,.1f} KB/s" if speed else "—",
+                format_speed(speed) if speed else "—",
             ]
             for column, value in enumerate(values):
                 self.server_table.setItem(row, column, QTableWidgetItem(value))
@@ -1363,14 +1405,6 @@ class StatisticsDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-
-
-def redact_secrets(text):
-    """Hide credentials that might have slipped into a log line."""
-    text = re.sub(
-        r"(?i)(password|passwd|apikey|api_key|token)(\s*[=:]\s*)\S+", r"\1\2***", text
-    )
-    return re.sub(r"(?i)(AUTHINFO PASS)\s+\S+", r"\1 ***", text)
 
 
 class LogViewerDialog(QDialog):
@@ -1432,3 +1466,207 @@ class LogViewerDialog(QDialog):
 
     def _copy_diagnostics(self):
         QGuiApplication.clipboard().setText(self.diagnostics_text())
+
+
+class PosterDialog(QDialog):
+    """Everything one poster has posted in the cached headers."""
+
+    def __init__(self, author, rows, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Poster · {author}")
+        self.setMinimumSize(780, 540)
+        layout = QVBoxLayout(self)
+        groups = {row[0] for row in rows}
+        total = sum(row[5] for row in rows)
+        heading = QLabel(
+            f"<b>{html.escape(author)}</b><br>{len(rows):,} cached post(s) in "
+            f"{len(groups):,} group(s), {human_size(total)} total."
+        )
+        heading.setWordWrap(True)
+        layout.addWidget(heading)
+        self.model = PosterModel()
+        self.model.set_rows(rows)
+        table = QTableView()
+        table.setModel(self.model)
+        table.setSelectionBehavior(QTableView.SelectRows)
+        table.setEditTriggers(QTableView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().hide()
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        layout.addWidget(table, 1)
+        note = QLabel("Showing the newest cached posts by this poster from your local headers.")
+        note.setObjectName("mutedHint")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+class GroupDiscoveryDialog(QDialog):
+    """Suggested groups from name patterns and shared posters."""
+    subscribe_requested = Signal(str)
+
+    def __init__(self, suggestions, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Discover groups")
+        self.setMinimumSize(700, 500)
+        self.suggestions = list(suggestions)
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Groups related to your subscriptions, by matching names and posters "
+            "that post in the same places."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.table = QTableWidget(len(self.suggestions), 3)
+        self.table.setHorizontalHeaderLabels(["Group", "Articles", "Score"])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        for row, entry in enumerate(self.suggestions):
+            self.table.setItem(row, 0, QTableWidgetItem(entry["name"]))
+            self.table.setItem(row, 1, QTableWidgetItem(f"{entry.get('count', 0):,}"))
+            self.table.setItem(row, 2, QTableWidgetItem(str(entry.get("score", 0))))
+        layout.addWidget(self.table, 1)
+        actions = QHBoxLayout()
+        self.subscribe_btn = QPushButton("Subscribe to selected")
+        self.subscribe_btn.setEnabled(False)
+        actions.addWidget(self.subscribe_btn)
+        actions.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        actions.addWidget(buttons)
+        layout.addLayout(actions)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        self.table.doubleClicked.connect(lambda _index: self._subscribe())
+        self.subscribe_btn.clicked.connect(self._subscribe)
+
+    def _selection_changed(self):
+        self.subscribe_btn.setEnabled(bool(self.selected_group()))
+
+    def selected_group(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(self.suggestions):
+            return self.suggestions[row]["name"]
+        return ""
+
+    def _subscribe(self):
+        name = self.selected_group()
+        if name:
+            self.subscribe_requested.emit(name)
+
+
+class PostDialog(QDialog):
+    """Compose a text or binary post."""
+
+    def __init__(self, config_data, default_group="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Post to Usenet")
+        self.setMinimumSize(720, 620)
+        self.reply_references = ""
+        identity = config_data.get("posting_identity") or {}
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.poster_name = QLineEdit(identity.get("name", ""))
+        self.poster_email = QLineEdit(identity.get("email", ""))
+        self.groups = QLineEdit(default_group)
+        self.groups.setPlaceholderText("alt.binaries.test, alt.test")
+        self.subject = QLineEdit()
+        self.kind = QComboBox()
+        self.kind.addItem("Text post", "text")
+        self.kind.addItem("File (split + yEnc)", "file")
+        form.addRow("Your name", self.poster_name)
+        form.addRow("Email", self.poster_email)
+        form.addRow("Newsgroup(s)", self.groups)
+        form.addRow("Subject", self.subject)
+        form.addRow("Post type", self.kind)
+        layout.addLayout(form)
+
+        self.text_page = QWidget()
+        text_layout = QVBoxLayout(self.text_page)
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        self.body = QPlainTextEdit()
+        self.body.setPlaceholderText("Article text…")
+        text_layout.addWidget(self.body)
+        layout.addWidget(self.text_page, 1)
+
+        self.file_page = QWidget()
+        file_form = QFormLayout(self.file_page)
+        file_row = QHBoxLayout()
+        self.file_path = QLineEdit()
+        self.file_browse = QPushButton("Browse…")
+        file_row.addWidget(self.file_path, 1)
+        file_row.addWidget(self.file_browse)
+        self.part_size = QSpinBox()
+        self.part_size.setRange(100, 10000)
+        self.part_size.setValue(750)
+        self.part_size.setSuffix(" KB per part")
+        self.create_par2 = QCheckBox(
+            "Create PAR2 recovery files (needs par2create) and post them too"
+        )
+        file_form.addRow("File", file_row)
+        file_form.addRow("Part size", self.part_size)
+        file_form.addRow("", self.create_par2)
+        layout.addWidget(self.file_page, 1)
+
+        self.remember = QCheckBox("Remember my name and email")
+        self.remember.setChecked(True)
+        layout.addWidget(self.remember)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Post")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.kind.currentIndexChanged.connect(self._kind_changed)
+        self.file_browse.clicked.connect(self._choose_file)
+        self._kind_changed()
+
+    def _kind_changed(self, *_):
+        is_file = self.kind.currentData() == "file"
+        self.text_page.setVisible(not is_file)
+        self.file_page.setVisible(is_file)
+
+    def _choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a file to post")
+        if path:
+            self.file_path.setText(path)
+            if not self.subject.text().strip():
+                self.subject.setText(Path(path).name)
+
+    def get_post(self):
+        groups = [group.strip() for group in self.groups.text().split(",") if group.strip()]
+        return {
+            "identity": {
+                "name": self.poster_name.text().strip(),
+                "email": self.poster_email.text().strip(),
+            },
+            "remember": self.remember.isChecked(),
+            "groups": groups,
+            "subject": self.subject.text().strip(),
+            "kind": self.kind.currentData(),
+            "body": self.body.toPlainText(),
+            "file": self.file_path.text().strip(),
+            "part_size": self.part_size.value() * 1024,
+            "create_par2": self.create_par2.isChecked(),
+            "references": self.reply_references,
+        }
+
+    def accept(self):
+        post = self.get_post()
+        if not post["groups"]:
+            self.status.setText("Enter at least one newsgroup.")
+            return
+        if not post["subject"]:
+            self.status.setText("Enter a subject.")
+            return
+        if post["kind"] == "file" and not Path(post["file"]).is_file():
+            self.status.setText("Choose an existing file to post.")
+            return
+        super().accept()

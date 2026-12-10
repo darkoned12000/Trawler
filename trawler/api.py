@@ -14,6 +14,9 @@ from PySide6.QtCore import QObject, Signal
 
 from . import db
 
+# NZB uploads are small; refuse anything bigger than this.
+MAX_BODY = 50 * 1024 * 1024
+
 
 class ApiServer(QObject):
     """A tiny JSON API over 127.0.0.1.
@@ -34,6 +37,7 @@ class ApiServer(QObject):
         self.token = token or ""
         self._wanted_port = int(port)
         self.port = 0
+        self.download_dir = ""
         self._httpd = None
         self._thread = None
 
@@ -62,6 +66,8 @@ class ApiServer(QObject):
         active = next((item for item in items if item["status"] == "downloading"), None)
         return {
             "server": self.server_key,
+            "port": self.port,
+            "token_required": bool(self.token),
             "items": len(items),
             "queued": sum(1 for item in items if item["status"] == "queued"),
             "paused": sum(1 for item in items if item["status"] == "paused"),
@@ -156,16 +162,23 @@ class ApiServer(QObject):
                 if parsed.path.rstrip("/") in ("/api", "/sabnzbd/api"):
                     self._sab(parsed, b"")
                     return
-                if not self._local_request():
+                if not self._authorised():
                     self._json({"error": "forbidden"}, 403)
                 elif parsed.path == "/status":
                     self._json(api.status())
+                elif parsed.path == "/queue":
+                    self._json(api.queue_payload())
+                elif parsed.path == "/history":
+                    self._json(api.history_payload())
                 else:
                     self._json({"error": "not found"}, 404)
 
             def do_POST(self):
                 parsed = urllib.parse.urlparse(self.path)
                 length = int(self.headers.get("Content-Length") or 0)
+                if length > MAX_BODY:
+                    self._json({"error": "payload too large"}, 413)
+                    return
                 body = self.rfile.read(length) if length else b""
                 if parsed.path.rstrip("/") in ("/api", "/sabnzbd/api"):
                     self._sab(parsed, body)
@@ -204,7 +217,7 @@ class ApiServer(QObject):
                 elif mode == "get_config":
                     self._json({
                         "config": {
-                            "misc": {"complete_dir": ""},
+                            "misc": {"complete_dir": getattr(api, "download_dir", "")},
                             "categories": [
                                 {"name": name} for name in
                                 ("*", "tv", "movies", "music", "books")
