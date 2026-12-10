@@ -35,6 +35,18 @@ class SearchTests(DatabaseTestCase):
         _, total = db.search_headers(self.key, "linux", 100, min_size=100_000_000)
         self.assertEqual(total, 2)
 
+    def test_several_groups_scope(self):
+        _, total = db.search_headers(
+            self.key, "linux", 100, group_names=["alt.binaries.music"]
+        )
+        self.assertEqual(total, 1)
+        _, total = db.search_headers(self.key, "linux", 100, group_names=[])
+        self.assertEqual(total, 0)
+        _, total = db.search_headers_regex(
+            self.key, r"Linux", 100, group_names=["alt.binaries.movies"]
+        )
+        self.assertEqual(total, 2)
+
     def test_exclusion(self):
         _, total = db.search_headers(self.key, "linux -music", 100)
         self.assertEqual(total, 2)

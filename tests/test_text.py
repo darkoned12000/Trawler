@@ -302,7 +302,7 @@ class TextPreviewUiTests(QtTestCase):
         root = self.win.post_model.roots()[0]
         self.assertEqual(root.name, "Root post")
         self.assertEqual(len(root.children), 1)
-        self.assertEqual(self.win.post_model.headerData(4, Qt.Horizontal), "Replies")
+        self.assertEqual(self.win.post_model.headerData(3, Qt.Horizontal), "Replies")
 
     def test_selecting_loads_the_preview(self):
         self.win._show_group("alt.text")

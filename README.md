@@ -130,8 +130,8 @@ To change things by hand:
    wrong (see [Troubleshooting](#troubleshooting)).
 4. Click **Download group list** and wait for it to finish. The list is saved
    locally, so you only need to do this again when you want fresh data.
-5. Choose **Save**, then pick a group in the **All NewsGrps** tab and click
-   **Subscribe** (or double-click it, or right-click → Subscribe).
+5. Choose **Save**, then pick a group in the **Discover** tab and click
+   **Subscribe** (or right-click → Subscribe).
 
 The default port is `563` with SSL. Toggling SSL switches the port between
 `563` and `119`.
@@ -142,21 +142,22 @@ The default port is `563` with SSL. Toggling SSL switches the port between
 
 ### Browsing and subscribing
 
-- The left panel has two tabs: **All NewsGrps** (everything the server carries)
-  and **Subscribed NewsGrps** (your subscriptions).
+- The left panel has two tabs: **Discover** (everything the server carries)
+  and **My Groups** (your subscriptions).
 - Use the filter box above them to search group names and descriptions; **Hide
   empty** removes groups with no articles.
-- Subscribe / unsubscribe with the buttons, by double-clicking a row in the
-  **All** tab, or from the right-click menu.
-- In the **Subscribed** tab, right-click a group to:
+- Subscribe / unsubscribe with the buttons or the right-click menu.
+- Single-click a group in **My Groups** to show its cached posts;
+  double-click any group to open it and fetch headers.
+- In the **My Groups** tab, right-click a group to:
   - move it into a folder (or create a new folder),
   - add/remove it from favorites,
   - mark everything as read,
   - unsubscribe.
 - The folder dropdown above the subscribed list filters by folder or by
   **★ Favorites**; the **Activity** column is a 30-day sparkline of posts per
-  day, and **Discover** suggests related groups (matching names and posters
-  that post in the same groups).
+  day, and **Related groups** suggests related groups (matching names and
+  posters that post in the same groups).
 - Unsubscribing asks for confirmation and offers to delete the cached posts for
   that group. Keeping them makes re-subscribing instant.
 

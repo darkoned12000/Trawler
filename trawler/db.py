@@ -624,10 +624,18 @@ def fts_query(text):
     return positive
 
 
-def _search_where(key, group_name="", min_size=0, max_size=0, max_age_days=0, after_rowid=0):
+def _search_where(key, group_name="", min_size=0, max_size=0, max_age_days=0, after_rowid=0,
+                  group_names=None):
     where = ["h.server = ?"]
     args = [key]
-    if group_name:
+    if group_names is not None:
+        names = list(group_names)
+        if names:
+            where.append("h.group_name IN (" + ", ".join("?" for _ in names) + ")")
+            args.extend(names)
+        else:
+            where.append("0")  # an empty scope matches nothing
+    elif group_name:
         where.append("h.group_name = ?")
         args.append(group_name)
     if min_size > 0:
@@ -646,16 +654,19 @@ def _search_where(key, group_name="", min_size=0, max_size=0, max_age_days=0, af
 
 
 def search_headers(key, text, limit, group_name="", min_size=0, max_size=0,
-                   max_age_days=0, after_rowid=0):
+                   max_age_days=0, after_rowid=0, group_names=None):
     """Full-text search across cached headers; returns (rows, total).
 
     Rows are (article, subject, author, date, timestamp, bytes, message_id,
-    lines, seen, bookmarked, refs, group_name).
+    lines, seen, bookmarked, refs, group_name). ``group_names`` limits the
+    search to several groups at once (an empty list matches nothing).
     """
     query = fts_query(text)
     if not query:
         return [], 0
-    clause, args = _search_where(key, group_name, min_size, max_size, max_age_days, after_rowid)
+    clause, args = _search_where(
+        key, group_name, min_size, max_size, max_age_days, after_rowid, group_names
+    )
     con = db_connect()
     try:
         rows = con.execute(
@@ -746,7 +757,7 @@ REGEX_SCAN_LIMIT = 50000
 
 
 def search_headers_regex(key, pattern, limit, group_name="", min_size=0,
-                         max_size=0, max_age_days=0):
+                         max_size=0, max_age_days=0, group_names=None):
     """Regex search over subjects, using the FTS index as a prefilter.
 
     Returns (rows, total) with the same row layout as search_headers.
@@ -757,7 +768,8 @@ def search_headers_regex(key, pattern, limit, group_name="", min_size=0,
     except re.error as exc:
         raise ValueError(f"Invalid regular expression: {exc}") from None
     literal = longest_literal(pattern)
-    clause, args = _search_where(key, group_name, min_size, max_size, max_age_days)
+    clause, args = _search_where(key, group_name, min_size, max_size, max_age_days,
+                                 group_names=group_names)
     con = db_connect()
     try:
         if literal:

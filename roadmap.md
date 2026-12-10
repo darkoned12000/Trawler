@@ -3,7 +3,7 @@
 **Name:** Trawler (decided 2026-12-07; logo in `assets/Trawler_Logo.jpeg`)
 **Goal:** A simple, GUI-first Usenet binary downloader for Linux in the spirit of GrabIt: add a server, browse or search groups, click a post, download the files. No web UI, no separate indexer setup required for basic use.
 **Stack (current):** Python 3.9+, PySide6 (Qt 6), SQLite, custom NNTP client (`nntplib` was removed in Python 3.13).
-**Last updated:** 2026-12-08
+**Last updated:** 2026-12-10
 
 Legend: ✅ done · 🚧 in progress · ⬜ planned · 💡 idea / maybe
 
@@ -298,6 +298,92 @@ remaining UI/UX work.
 
 ---
 
+## Phase 9 — Refinements and the Usenet learning centre 💡
+
+An external UI/product review (2026-12-10) suggested making Trawler
+"discovery-first": help people understand Usenet while they use it, instead of
+assuming they already do. This phase collects the ideas worth exploring; none
+of it is committed work.
+
+### Usenet learning centre
+- ✅ In-app help / "Usenet encyclopaedia": a **Learning Center** tab (also in
+  the Help menu) with topics for news servers, newsgroups, headers, binary
+  posts, yEnc, multipart collections, NZB, indexers, retention, completion,
+  PAR2 and how they relate, plus an A–Z glossary
+- ✅ Searchable topic list, cross-links between topics, and diagrams drawn as
+  styled HTML (flow charts, a yEnc header example, NZB structure, retention
+  timeline) so they stay crisp in both themes without image assets
+- ⬜ Contextual explanations on hover (Health, Retention, Completion, Parts,
+  Indexer, Header fetching, …)
+- ⬜ "How Usenet binaries work" short guide the first time a binary group is
+  opened (the long version of the hint already shown in the empty post list)
+- ⬜ Glossary links from technical labels in the UI
+- ⬜ Brief "Using Trawler" topics beside the Usenet explanations (search
+  scopes, filters, collections, queue and downloads, settings)
+- ⬜ Translate the Learning Center content (the tab and topic-search chrome
+  are in the de/fr/es catalogs; the articles are English-only for now)
+
+### Browse and information hierarchy
+- ✅ Search is the starting point, with a scope selector (all sources /
+  cached headers / subscribed groups / selected group / indexers)
+- ✅ Every result is labelled with its source (indexer results show
+  "Indexer · name" in the Group column; header results show their newsgroup)
+- ✅ All NewsGrps → Discover and Subscribed NewsGrps → My Groups, with the
+  Usenet terms kept in tooltips
+- ✅ Fewer equally prominent controls: Regex, Smart and the one-group limit
+  live behind one Options menu
+- ✅ Column hierarchy: subject and health first, then size, parts, completion,
+  date, poster and group, with better default widths (saved widths migrate)
+- ✅ Cached / filtered / displayed header counts are worded distinctly
+- ✅ "Load more headers" → "Show older results", with a tooltip saying it
+  does not fetch from the server
+- ✅ Consistent group selection: single click selects (and shows cached posts),
+  double click opens the group; Subscribe and Fetch headers are explicit
+  buttons/menu actions
+
+### Details panel and previews
+- ⬜ Structure the details panel as Overview / Files / Availability / Posting /
+  Download options (answer "what am I about to download?")
+- ⬜ For binary collections show a file manifest (detected files with type and
+  size, part counts, archive relationships, NFO preview, sample image preview,
+  availability) instead of "cannot be previewed as text"
+- ⬜ Tabs for Overview / Files / Article preview
+- ⬜ Collection intelligence: flag duplicates, incomplete collections, archive
+  relationships, samples/NFO/SFV/subtitles, suspicious sizes and uncertain
+  subject parsing
+
+### Workflows
+- ⬜ Wish list / saved items: keep a collection or post with notes and
+  categories, re-check availability, detect newer postings, download later
+- ⬜ Discovery centre: group directory with description, category, activity,
+  last activity, text/binary and subscription state, plus a category browser
+  derived from descriptions and activity rather than hardcoded assumptions
+- ⬜ Multi-server diagnostics panel: connected server, encryption, active
+  connections, which server supplied which articles, whether a missing article
+  may exist elsewhere, and missing vs. auth vs. connectivity failures
+- ⬜ Download post-processing timeline (downloading → verifying → repairing →
+  extracting → moving) with plain-language failure reasons and suggestions
+- ⬜ Collapse the activity log into a bottom drawer with an attention indicator
+  (keep the copy features)
+- ⬜ Move the layout selector into the View menu (it lives in Interface today)
+
+### Visual design
+- 💡 A small design system: consistent colour meanings (green available, amber
+  partial, red failed, blue selection, gray inactive), a typography scale and
+  spacing instead of a bordered box around every panel
+- 💡 Optional "terminal" theme beside dark and light
+
+### Suggested order
+Interface refinement → collection intelligence → discovery and help →
+download intelligence → advanced automation.
+
+### Already covered elsewhere
+Multi-server priorities, RSS automation, saved searches, PAR2/extraction and
+download prioritisation already exist (Phases 2–6); the review's roadmap
+suggestions largely overlap with them.
+
+---
+
 ## Architecture notes
 
 ### Suggested module layout
@@ -443,6 +529,7 @@ A Usenet client is a legitimate, general-purpose tool, like a web browser or an 
 | 7 | Remaining Phase 7 | Tray, notifications, first-run wizard, accessibility and other UI polish |
 | 8 | Packaging | AppImage/Flatpak releases |
 | 9 | Phase 6, 8 | Automation and advanced features |
+| 10 | Phase 9 | UI refinements and the Usenet learning centre |
 
 **Module split done (2026-12-07):** the single file now lives in the flat `trawler/` layout described under Architecture notes, ready for the Phase 2 download engine.
 

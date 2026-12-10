@@ -6,10 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from trawler import bandwidth, config, db, dialogs, nntp, nzb, ui
-from PySide6.QtCore import Qt
+from trawler import bandwidth, config, db, dialogs, learning, nntp, nzb, ui
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox
+from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox, QTableView
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles, yenc_multipart
 
@@ -40,7 +40,7 @@ class MainWindowTests(QtTestCase):
 
     def test_window_builds(self):
         self.assertIsNotNone(self.win.post_tree.model())
-        self.assertEqual(self.win.tabs.count(), 3)
+        self.assertEqual(self.win.tabs.count(), 4)
         self.assertEqual(self.win.post_model.rowCount(), 0)
 
     def test_group_tree_details_and_marks(self):
@@ -195,6 +195,73 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.post_model.rowCount(), 1)
         self.assertIn("Posts", self.win.posts_title.text())
 
+    def test_group_tabs_use_discover_and_my_groups(self):
+        self.assertEqual(self.win.group_tabs.tabText(0), "Discover")
+        self.assertEqual(self.win.group_tabs.tabText(1), "My Groups")
+
+    def test_double_click_opens_a_group_instead_of_subscribing(self):
+        db.save_groups(self.key, [("alt.ui", 4, "", "y", 10, 1)])
+        self.win._load_group_cache()
+        index = self.win.all_groups_model.index(0, 0)
+        with patch.object(dialogs.HeaderFetchDialog, "exec", return_value=QDialog.Rejected):
+            self.win._activate_group(self.win.all_groups_table, index)
+        self.assertEqual(self.win.current_group, "alt.ui")
+        self.assertNotIn("alt.ui", {row[0] for row in self.win.subscribed_groups})
+
+    def test_search_scope_restricts_cached_search(self):
+        db.save_groups(self.key, [
+            ("alt.one", 1, "", "y", 1, 1),
+            ("alt.two", 1, "", "y", 1, 1),
+        ])
+        date = "Mon, 07 Dec 2026 10:00:00 +0000"
+        db.save_header_chunk(self.key, "alt.one", [
+            nntp.header_record(1, "Needle in one", "a@b", date, "<a>", "", 10, 1),
+        ], 1)
+        db.save_header_chunk(self.key, "alt.two", [
+            nntp.header_record(1, "Needle in two", "c@d", date, "<b>", "", 20, 1),
+        ], 1)
+        db.set_subscription(self.key, "alt.one", True)
+        self.win._load_group_cache()
+
+        self.win.global_search.setText("needle")
+        self.win.search_scope.setCurrentIndex(self.win.search_scope.findData("subscribed"))
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertIn("subscribed groups", self.win.posts_title.text())
+
+        self.win.current_group = "alt.two"
+        self.win.search_scope.setCurrentIndex(self.win.search_scope.findData("group"))
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertEqual(self.win.post_model.roots()[0].group, "alt.two")
+
+    def test_indexer_scope_shows_and_labels_indexer_results(self):
+        result = {
+            "title": "Some.Release", "size": 1024, "pubdate": "",
+            "timestamp": 0, "group": "alt.binaries.test", "nzb_url": "http://x/1.nzb",
+            "category": "Movies", "indexer": "Test",
+        }
+        self.win.indexer_results = [result]
+        self.win.indexer_results_query = "release"
+        self.win.search_scope.setCurrentIndex(self.win.search_scope.findData("indexers"))
+        self.win.global_search.setText("release")
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        node = self.win.post_model.roots()[0]
+        self.assertEqual(node.kind, "indexer")
+        self.assertIn("Indexer", self.win.post_model.data(self.win.post_model.index(0, 7)))
+
+    def test_indexer_scope_does_not_mix_in_cached_headers(self):
+        db.save_groups(self.key, [("alt.one", 1, "", "y", 1, 1)])
+        db.save_header_chunk(self.key, "alt.one", [
+            nntp.header_record(1, "Needle in headers", "a@b", "Mon, 07 Dec 2026 10:00:00 +0000", "<a>", "", 10, 1),
+        ], 1)
+        self.win._load_group_cache()
+        self.win.search_scope.setCurrentIndex(self.win.search_scope.findData("indexers"))
+        self.win.global_search.setText("needle")
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 0)
+
     def test_indexer_result_node_details(self):
         result = {
             "title": "Some.Release", "size": 1024, "pubdate": "Mon, 07 Dec 2026 10:00:00 +0000",
@@ -338,7 +405,7 @@ class MainWindowTests(QtTestCase):
 
     def test_accessible_names(self):
         self.assertEqual(self.win.post_tree.accessibleName(), "Posts")
-        self.assertEqual(self.win.global_search.accessibleName(), "Search all groups")
+        self.assertEqual(self.win.global_search.accessibleName(), "Search Usenet")
         self.assertEqual(self.win.log_box.accessibleName(), "Activity log")
 
     def test_maybe_show_first_run_only_once(self):
@@ -371,7 +438,7 @@ class MainWindowTests(QtTestCase):
         self.assertIn("Trawler post summary", QGuiApplication.clipboard().text())
 
     def test_health_and_sparkline_delegates_installed(self):
-        self.assertIsInstance(self.win.post_tree.itemDelegateForColumn(7), ui.HealthDelegate)
+        self.assertIsInstance(self.win.post_tree.itemDelegateForColumn(1), ui.HealthDelegate)
         self.assertIsInstance(
             self.win.subscribed_groups_table.itemDelegateForColumn(4), ui.SparklineDelegate
         )
@@ -436,12 +503,37 @@ class MainWindowTests(QtTestCase):
                 finally:
                     self.app.removeTranslator(translator)
 
+    def test_learning_center_navigates_and_filters(self):
+        self.assertEqual(self.win.learning_topics.count(), len(learning.TOPICS))
+        glossary_row = next(
+            row for row, topic in enumerate(learning.TOPICS) if topic["id"] == "glossary"
+        )
+        self.win.learning_topics.setCurrentRow(1)
+        self.assertIn("Newsgroups and headers", self.win.learning_view.toPlainText())
+        self.win.learning_search.setText("glossary")
+        self.assertFalse(self.win.learning_topics.item(glossary_row).isHidden())
+        self.assertTrue(self.win.learning_topics.item(0).isHidden())
+        self.win.learning_search.setText("")
+        self.win._learning_link_clicked(QUrl("topic:glossary"))
+        self.assertEqual(self.win.learning_topics.currentRow(), glossary_row)
+
     def test_column_widths_are_interactive_and_remembered(self):
         header = self.win.post_tree.header()
         for column in range(self.win.post_model.columnCount()):
             self.assertEqual(header.sectionResizeMode(column), QHeaderView.Interactive)
         self.win.post_tree.setColumnWidth(0, 123)
         self.assertEqual(self.win.config["column_widths"]["posts"][0], 123)
+
+    def test_old_column_widths_are_remapped_to_the_new_order(self):
+        table = QTableView()
+        table.setModel(self.win.post_model)
+        self.win.config.pop("posts_columns_version", None)
+        self.win.config.setdefault("column_widths", {})["posts"] = [100, 200, 300, 400, 500, 600, 700, 800]
+        self.win._setup_columns(table, "posts", [1] * 8)
+        self.assertEqual(table.columnWidth(0), 100)  # subject
+        self.assertEqual(table.columnWidth(1), 800)  # health was last
+        self.assertEqual(table.columnWidth(2), 400)  # size was fourth
+        self.assertEqual(self.win.config["posts_columns_version"], 2)
 
     def test_download_directory_comes_from_config(self):
         self.assertEqual(self.win._download_dir(), Path.home() / "Downloads" / "Trawler")

@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
@@ -44,6 +46,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QToolButton,
     QTreeView,
     QVBoxLayout,
@@ -133,6 +136,7 @@ from .models import (
     filter_post_nodes,
     filter_thread_nodes,
 )
+from . import learning
 from .importers import parse_pan_home, parse_sabnzbd_ini
 from .parsing import file_category, parse_natural_query, parse_subject, release_metadata
 from .plugins import PluginManager
@@ -313,6 +317,7 @@ class MainWindow(QMainWindow):
         self._build_browse_tab()
         self._build_downloads_tab()
         self._build_history_tab()
+        self._build_learning_tab()
         self._build_status_bar()
         self._build_menu()
         self._apply_theme(self.theme_name)
@@ -334,20 +339,44 @@ class MainWindow(QMainWindow):
         outer = QVBoxLayout(page)
         outer.setContentsMargins(8, 8, 8, 8)
         toolbar = QHBoxLayout()
-        self.group_title = QLabel(self.tr("Browse newsgroups"))
-        self.group_title.setStyleSheet("font-size: 18px; font-weight: 600;")
+        self.search_scope = QComboBox()
+        for label, value, tip in (
+            (self.tr("All sources"), "all",
+             self.tr("Search cached headers, and query indexers when you press Enter")),
+            (self.tr("Cached headers"), "headers",
+             self.tr("Search headers already stored locally (no network)")),
+            (self.tr("Subscribed groups"), "subscribed",
+             self.tr("Search only the groups you are subscribed to")),
+            (self.tr("Selected group"), "group",
+             self.tr("Search only the group currently open")),
+            (self.tr("Indexers"), "indexers",
+             self.tr("Search configured indexers (press Enter)")),
+        ):
+            self.search_scope.addItem(label, value)
+            self.search_scope.setItemData(
+                self.search_scope.count() - 1, tip, Qt.ToolTipRole
+            )
         self.global_search = QLineEdit()
-        self.global_search.setPlaceholderText(self.tr("Search all cached groups… (Enter also queries indexers)"))
+        self.global_search.setPlaceholderText(
+            self.tr("Search cached headers… (Enter also queries indexers)")
+        )
         self.global_search.setClearButtonEnabled(True)
-        self.global_group_filter = QComboBox()
-        self.global_group_filter.addItem(self.tr("All groups"), "")
-        self.global_group_filter.setToolTip(self.tr("Limit the global search to one group"))
-        self.regex_check = QCheckBox(self.tr("Regex"))
+        self.search_group = ""
+        self.search_options_btn = QToolButton()
+        self.search_options_btn.setText(self.tr("Options ▾"))
+        self.search_options_btn.setPopupMode(QToolButton.InstantPopup)
+        self.search_options_menu = QMenu(self.search_options_btn)
+        self.regex_check = QAction(self.tr("Regex"), self, checkable=True)
         self.regex_check.setToolTip(self.tr("Treat the search text as a regular expression"))
-        self.smart_check = QCheckBox(self.tr("Smart"))
+        self.smart_check = QAction(self.tr("Smart"), self, checkable=True)
         self.smart_check.setToolTip(
             "Understand phrases like 'movies over 1 GB from last week' in the search text"
         )
+        self.search_options_menu.addAction(self.regex_check)
+        self.search_options_menu.addAction(self.smart_check)
+        self.search_options_menu.addSeparator()
+        self.search_group_menu = self.search_options_menu.addMenu(self.tr("Limit to one group"))
+        self.search_options_btn.setMenu(self.search_options_menu)
         self.saved_search_btn = QToolButton()
         self.saved_search_btn.setText(self.tr("Saved ▾"))
         self.saved_search_btn.setPopupMode(QToolButton.InstantPopup)
@@ -355,11 +384,9 @@ class MainWindow(QMainWindow):
         self.saved_search_menu.aboutToShow.connect(self._build_saved_search_menu)
         self.saved_search_btn.setMenu(self.saved_search_menu)
         self.toggle_queue_btn = QPushButton(self.tr("Show queue"))
-        toolbar.addWidget(self.group_title)
+        toolbar.addWidget(self.search_scope)
         toolbar.addWidget(self.global_search, 1)
-        toolbar.addWidget(self.global_group_filter)
-        toolbar.addWidget(self.regex_check)
-        toolbar.addWidget(self.smart_check)
+        toolbar.addWidget(self.search_options_btn)
         toolbar.addWidget(self.saved_search_btn)
         toolbar.addWidget(self.toggle_queue_btn)
         outer.addLayout(toolbar)
@@ -403,7 +430,8 @@ class MainWindow(QMainWindow):
         self.subscribed_groups_model = SubscriptionModel()
         self.all_groups_table = self._make_group_table(self.all_groups_model, "all_groups")
         self.subscribed_groups_table = self._make_subscription_table()
-        self.group_tabs.addTab(self.all_groups_table, "All NewsGrps")
+        self.group_tabs.addTab(self.all_groups_table, self.tr("Discover"))
+        self.group_tabs.setTabToolTip(0, self.tr("Browse all Usenet newsgroups"))
 
         subscribed_page = QWidget()
         subscribed_layout = QVBoxLayout(subscribed_page)
@@ -412,14 +440,15 @@ class MainWindow(QMainWindow):
         self.folder_filter = QComboBox()
         self.folder_filter.setToolTip(self.tr("Show all subscribed groups, favorites, or one folder"))
         self.discover_btn = QToolButton()
-        self.discover_btn.setText(self.tr("Discover"))
+        self.discover_btn.setText(self.tr("Related groups"))
         self.discover_btn.setToolTip(self.tr("Suggest related groups from names and shared posters"))
         self.discover_btn.clicked.connect(self._discover_groups)
         folder_row.addWidget(self.folder_filter, 1)
         folder_row.addWidget(self.discover_btn)
         subscribed_layout.addLayout(folder_row)
         subscribed_layout.addWidget(self.subscribed_groups_table, 1)
-        self.group_tabs.addTab(subscribed_page, "Subscribed NewsGrps")
+        self.group_tabs.addTab(subscribed_page, self.tr("My Groups"))
+        self.group_tabs.setTabToolTip(1, self.tr("Your subscribed newsgroups"))
         left.addWidget(self.group_tabs, 1)
 
         group_actions = QHBoxLayout()
@@ -524,16 +553,16 @@ class MainWindow(QMainWindow):
         self.post_tree = QTreeView()
         self.post_tree.setModel(self.post_model)
         self.post_tree.setSortingEnabled(True)
-        self.post_tree.sortByColumn(2, Qt.DescendingOrder)
+        self.post_tree.sortByColumn(5, Qt.DescendingOrder)
         self.post_tree.setUniformRowHeights(True)
         self.post_tree.setSelectionBehavior(QTreeView.SelectRows)
         self.post_tree.setSelectionMode(QTreeView.SingleSelection)
         self.post_tree.setEditTriggers(QTreeView.NoEditTriggers)
         self.post_tree.setAlternatingRowColors(True)
         self.post_tree.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.post_tree.setItemDelegateForColumn(7, HealthDelegate(self.post_tree))
+        self.post_tree.setItemDelegateForColumn(1, HealthDelegate(self.post_tree))
         self._setup_columns(
-            self.post_tree, "posts", [380, 170, 140, 90, 90, 80, 150, 70]
+            self.post_tree, "posts", [380, 70, 90, 70, 80, 130, 160, 140]
         )
         self.post_tree.hide()
         middle.addWidget(self.post_tree, 1)
@@ -551,7 +580,10 @@ class MainWindow(QMainWindow):
         self.headers_note.setObjectName("mutedHint")
         middle.addWidget(self.headers_note)
         load_more_row = QHBoxLayout()
-        self.load_more_btn = QPushButton(self.tr("Load more headers"))
+        self.load_more_btn = QPushButton(self.tr("Show older results"))
+        self.load_more_btn.setToolTip(
+            self.tr("Widen the local header window; this does not fetch from the server")
+        )
         self.load_more_btn.hide()
         self.load_more_label = QLabel("")
         self.load_more_label.setObjectName("mutedHint")
@@ -652,7 +684,7 @@ class MainWindow(QMainWindow):
         self.post_reload_timer.setInterval(250)
         self.post_reload_timer.timeout.connect(self._reload_posts)
         self.global_search.textChanged.connect(self._schedule_post_reload)
-        self.global_group_filter.currentIndexChanged.connect(self._schedule_post_reload)
+        self.search_scope.currentIndexChanged.connect(self._scope_changed)
         self.regex_check.toggled.connect(self._schedule_post_reload)
         self.smart_check.toggled.connect(self._schedule_post_reload)
         self.global_search.returnPressed.connect(self._run_indexer_search)
@@ -669,7 +701,7 @@ class MainWindow(QMainWindow):
         self.post_tree.setAccessibleName("Posts")
         self.all_groups_table.setAccessibleName("All newsgroups")
         self.subscribed_groups_table.setAccessibleName("Subscribed newsgroups")
-        self.global_search.setAccessibleName("Search all groups")
+        self.global_search.setAccessibleName("Search Usenet")
         self.post_search.setAccessibleName("Search posts")
         self.log_box.setAccessibleName("Activity log")
         self.post_tree.customContextMenuRequested.connect(self._show_post_context_menu)
@@ -711,6 +743,13 @@ class MainWindow(QMainWindow):
         header = table.horizontalHeader() if hasattr(table, "horizontalHeader") else table.header()
         header.setSectionResizeMode(QHeaderView.Interactive)
         saved = self.config.get("column_widths", {}).get(name) or []
+        if name == "posts" and saved and self.config.get("posts_columns_version", 1) < 2:
+            # Column order changed in the Browse refinement: remap the old widths
+            # (subject, poster, date, size, parts, complete, group, health).
+            old_order = [0, 7, 3, 4, 5, 2, 1, 6]
+            saved = [saved[column] for column in old_order if column < len(saved)]
+        if name == "posts":
+            self.config["posts_columns_version"] = 2
         for column, width in enumerate(widths):
             if column < len(saved) and saved[column] > 0:
                 width = saved[column]
@@ -767,20 +806,27 @@ class MainWindow(QMainWindow):
             self.subscribed_groups, group_activity(self._server_key())
         )
         self._refresh_folder_filter()
-        self._refresh_global_group_filter()
+        self._refresh_search_group_menu()
         self._filter_group_tables()
         self._update_group_buttons()
 
-    def _refresh_global_group_filter(self):
-        current = self.global_group_filter.currentData()
-        self.global_group_filter.blockSignals(True)
-        self.global_group_filter.clear()
-        self.global_group_filter.addItem(self.tr("All groups"), "")
+    def _refresh_search_group_menu(self):
+        menu = self.search_group_menu
+        menu.clear()
+        action = menu.addAction(self.tr("All groups"))
+        action.setCheckable(True)
+        action.setChecked(not self.search_group)
+        action.triggered.connect(lambda: self._set_search_group(""))
         for row in self.subscribed_groups:
-            self.global_group_filter.addItem(row[0], row[0])
-        index = self.global_group_filter.findData(current)
-        self.global_group_filter.setCurrentIndex(max(0, index))
-        self.global_group_filter.blockSignals(False)
+            name = row[0]
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(name == self.search_group)
+            action.triggered.connect(lambda checked=False, group=name: self._set_search_group(group))
+
+    def _set_search_group(self, name):
+        self.search_group = name
+        self._schedule_post_reload()
 
     def _group_tab_changed(self, index):
         # The search box is shared, so remember each tab's filter instead of
@@ -807,10 +853,14 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "group_tabs"):
             return
         if self.group_tabs.currentIndex() == 0:
-            model, label = self.all_groups_model, "all groups"
+            model, label = self.all_groups_model, "newsgroups"
         else:
-            model, label = self.subscribed_groups_model, "subscriptions"
-        self.group_count_label.setText(f"{model.rowCount():,} {label} shown")
+            model, label = self.subscribed_groups_model, "subscribed groups"
+        shown, total = model.rowCount(), model.total
+        if shown == total:
+            self.group_count_label.setText(f"{total:,} {label}")
+        else:
+            self.group_count_label.setText(f"{shown:,} of {total:,} {label} shown")
 
     def subscribe_selected_group(self):
         self._subscribe_name(self._current_group_selection())
@@ -965,8 +1015,13 @@ class MainWindow(QMainWindow):
             else:
                 action = menu.addAction(self.tr("Subscribe"))
                 action.triggered.connect(lambda: self._subscribe_name(name))
+            menu.addSeparator()
+            fetch = menu.addAction(self.tr("Open group / fetch headers…"))
+            fetch.triggered.connect(lambda: self._open_group(name))
         else:
             entry = self.subscribed_groups_model.entry_at(index.row())
+            fetch = menu.addAction(self.tr("Fetch headers…"))
+            fetch.triggered.connect(lambda: self._open_group(entry["name"]))
             action = menu.addAction(self.tr("Unsubscribe"))
             action.triggered.connect(lambda: self._unsubscribe_name(entry["name"]))
             menu.addSeparator()
@@ -996,16 +1051,14 @@ class MainWindow(QMainWindow):
         menu.exec(view.viewport().mapToGlobal(pos))
 
     def _activate_group(self, view, index):
+        """Double-click always opens a group; subscribing is an explicit action."""
         if not index.isValid():
             return
         if view is self.all_groups_table:
             name = self.all_groups_model.name_at(index.row())
-            if name in {row[0] for row in self.subscribed_groups}:
-                self._unsubscribe_name(name)
-            else:
-                self._subscribe_name(name)
-            return
-        self._open_group(self.subscribed_groups_model.name_at(index.row()))
+        else:
+            name = self.subscribed_groups_model.name_at(index.row())
+        self._open_group(name)
 
     def _subscribed_group_selected(self, *_):
         """Single-clicking a subscribed group shows its cached posts immediately."""
@@ -1077,6 +1130,20 @@ class MainWindow(QMainWindow):
         self.preview_message_id = None
         self.download_btn.setEnabled(False)
 
+    def _search_scope(self):
+        return self.search_scope.currentData() or "all"
+
+    def _scope_changed(self, *_):
+        placeholders = {
+            "all": self.tr("Search cached headers… (Enter also queries indexers)"),
+            "headers": self.tr("Search cached headers…"),
+            "subscribed": self.tr("Search subscribed groups…"),
+            "group": self.tr("Search the selected group…"),
+            "indexers": self.tr("Search indexers… (press Enter)"),
+        }
+        self.global_search.setPlaceholderText(placeholders[self._search_scope()])
+        self._schedule_post_reload()
+
     def _schedule_post_reload(self, *_):
         if self.global_search.text().strip():
             self.category_label = ""
@@ -1095,9 +1162,10 @@ class MainWindow(QMainWindow):
         }
 
     def _reload_posts(self):
+        scope = self._search_scope()
         query = self.global_search.text().strip()
         category_mode = bool(self.category_label and not query)
-        if not query and not category_mode and not self.current_group:
+        if scope != "indexers" and not query and not category_mode and not self.current_group:
             return
         filters = self._post_filters()
         parsed = (
@@ -1112,9 +1180,15 @@ class MainWindow(QMainWindow):
         file_type = filters["file_type"] or (parsed["file_type"] if parsed else "")
 
         try:
-            rows, total = self._fetch_posts(
-                query, effective_query, category_mode, filters, min_size, max_size, max_age
-            )
+            if scope == "indexers":
+                rows, total = [], 0
+                self.posts_title.setText(
+                    "<b>Indexer search</b>" + (f" · {html.escape(query)}" if query else "")
+                )
+            else:
+                rows, total = self._fetch_posts(
+                    query, effective_query, category_mode, filters, min_size, max_size, max_age
+                )
         except sqlite3.Error as exc:
             self._log(f"Could not load posts: {exc}")
             return
@@ -1149,7 +1223,7 @@ class MainWindow(QMainWindow):
                 filters["min_completion"],
                 filters["hide_seen"],
             )
-        show_indexer = bool(self.indexer_results) and (
+        show_indexer = scope in ("all", "indexers") and bool(self.indexer_results) and (
             (query and self.indexer_results_query == query)
             or (category_mode and self.indexer_results_query == "")
         )
@@ -1175,18 +1249,27 @@ class MainWindow(QMainWindow):
                 "Select a subscribed group to browse its posts.\n\n"
                 "Double-click a group to choose what to download."
             )
-        if total:
+        if scope == "indexers":
+            if self.indexer_results and (not query or self.indexer_results_query == query):
+                note = f"{len(self.indexer_results):,} indexer result(s) · press Enter to search again"
+            else:
+                note = "Press Enter to search the configured indexers."
+        elif total:
             if total > len(rows):
                 note = (
-                    f"Loaded the newest {len(rows):,} of {total:,} matching headers. "
-                    "Narrow the filters to reach older posts."
+                    f"Showing the newest {len(rows):,} of {total:,} matching cached headers. "
+                    "Narrow the filters or show older results to reach the rest."
                 )
             else:
-                note = f"{total:,} matching headers."
+                note = f"{total:,} matching cached headers."
             noun = "threads" if threaded else "rows after grouping"
             note += f" · {len(roots):,} {noun}"
         elif category_mode:
             note = f"Category results for {self.category_label}."
+        elif scope == "subscribed" and not self.subscribed_groups:
+            note = "No subscribed groups to search."
+        elif scope == "group" and not self.current_group:
+            note = "Select a group first."
         else:
             note = "No headers cached for this group yet."
         if parsed:
@@ -1213,11 +1296,13 @@ class MainWindow(QMainWindow):
         self.download_btn.setEnabled(False)
 
     def _load_more_posts(self):
+        if self._search_scope() == "indexers":
+            return
         if not self.current_group and not self.global_search.text().strip():
             return
         scroll = self.post_tree.verticalScrollBar().value()
         self.post_load_limit += POST_LOAD_STEP
-        self._log(f"Loading more headers for {self.current_group} (window {self.post_load_limit:,})…")
+        self._log(f"Showing older results for {self.current_group} (window {self.post_load_limit:,})…")
         self._reload_posts()
         self.post_tree.verticalScrollBar().setValue(scroll)
 
@@ -1271,10 +1356,10 @@ class MainWindow(QMainWindow):
         self.global_search.blockSignals(True)
         self.global_search.setText(search["query"])
         self.global_search.blockSignals(False)
-        self.global_group_filter.blockSignals(True)
-        index = self.global_group_filter.findData(search["group_name"])
-        self.global_group_filter.setCurrentIndex(max(0, index))
-        self.global_group_filter.blockSignals(False)
+        self.search_group = search["group_name"] or ""
+        self._refresh_search_group_menu()
+        if self.search_group and self._search_scope() not in ("all", "headers"):
+            self.search_scope.setCurrentIndex(self.search_scope.findData("headers"))
         widgets = (self.min_size, self.max_size, self.max_age)
         for widget in widgets:
             widget.blockSignals(True)
@@ -1299,7 +1384,7 @@ class MainWindow(QMainWindow):
         if not ok or not name.strip():
             return
         filters = self._post_filters()
-        group = self.global_group_filter.currentData() or ""
+        group = (self.current_group or "") if self._search_scope() == "group" else self.search_group
         save_search(
             self._server_key(), name.strip(), query, group,
             filters["min_size"], filters["max_size"], filters["max_age_days"],
@@ -1332,6 +1417,9 @@ class MainWindow(QMainWindow):
         indexers = self.config.get("indexers") or []
         category = self.indexer_category.currentData() or ""
         if (not query and not category) or not indexers:
+            return
+        if self._search_scope() not in ("all", "indexers"):
+            self._log("Switch the search scope to All sources or Indexers to query indexers.")
             return
         if self.indexer_job is not None and self.indexer_job.isRunning():
             self._log("An indexer search is already running.")
@@ -1393,13 +1481,28 @@ class MainWindow(QMainWindow):
         if category_mode:
             self.posts_title.setText(f"<b>Category</b> · {html.escape(self.category_label)}")
             return [], 0
+        scope = self._search_scope()
+        group_name = ""
+        group_names = None
+        if scope == "subscribed":
+            group_names = [row[0] for row in self.subscribed_groups]
+            if not group_names:
+                self.posts_title.setText("<b>Search</b> · no subscribed groups")
+                return [], 0
+        elif scope == "group":
+            group_name = self.current_group or ""
+            if not group_name:
+                self.posts_title.setText("<b>Search</b> · no group selected")
+                return [], 0
+        else:
+            group_name = self.search_group
         if query:
             if self.regex_check.isChecked():
                 try:
                     rows, total = search_headers_regex(
                         self._server_key(), effective_query, self.post_load_limit,
-                        self.global_group_filter.currentData() or "",
-                        min_size, max_size, max_age,
+                        group_name, min_size, max_size, max_age,
+                        group_names=group_names,
                     )
                 except ValueError as exc:
                     self._log(str(exc))
@@ -1407,16 +1510,21 @@ class MainWindow(QMainWindow):
             else:
                 rows, total = search_headers(
                     self._server_key(), effective_query, self.post_load_limit,
-                    self.global_group_filter.currentData() or "",
-                    min_size, max_size, max_age,
+                    group_name, min_size, max_size, max_age,
+                    group_names=group_names,
                 )
-            self.posts_title.setText(f"<b>Search</b> · {html.escape(query)}")
+            scope_label = {
+                "subscribed": " · subscribed groups",
+                "group": f" · {group_name}",
+                "headers": " · cached headers",
+            }.get(scope, "")
+            self.posts_title.setText(f"<b>Search</b> · {html.escape(query)}{html.escape(scope_label)}")
             return rows, total
         rows, total = load_group_headers(
             self._server_key(), self.current_group, self.post_load_limit,
             filters["search_text"], min_size, max_size, max_age,
         )
-        self.posts_title.setText(f"<b>Posts</b> · {html.escape(self.current_group)}")
+        self.posts_title.setText(f"<b>Posts</b> · {html.escape(self.current_group or '')}")
         return rows, total
 
     def _clear_post_filters(self):
@@ -2785,6 +2893,68 @@ class MainWindow(QMainWindow):
             QGuiApplication.clipboard().setText(path)
             self.status_label.setText(self.tr("Path copied to the clipboard"))
 
+    def _build_learning_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        heading = QLabel(self.tr("Learning Center"))
+        heading.setStyleSheet("font-size: 18px; font-weight: 600;")
+        layout.addWidget(heading)
+        split = QSplitter(Qt.Horizontal)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        self.learning_search = QLineEdit()
+        self.learning_search.setPlaceholderText(self.tr("Search topics…"))
+        self.learning_search.setClearButtonEnabled(True)
+        self.learning_topics = QListWidget()
+        self.learning_topics.setStyleSheet("QListWidget::item { padding: 8px 6px; }")
+        left_layout.addWidget(self.learning_search)
+        left_layout.addWidget(self.learning_topics, 1)
+        self.learning_view = QTextBrowser()
+        self.learning_view.setOpenExternalLinks(True)
+        split.addWidget(left)
+        split.addWidget(self.learning_view)
+        split.setSizes([240, 900])
+        split.setStretchFactor(1, 1)
+        layout.addWidget(split, 1)
+        self.learning_page = page
+        self.tabs.addTab(page, self.tr("Learning Center"))
+        for topic in learning.TOPICS:
+            item = QListWidgetItem(topic["title"])
+            item.setData(Qt.UserRole, topic["id"])
+            self.learning_topics.addItem(item)
+        self.learning_topics.currentRowChanged.connect(self._show_learning_topic)
+        self.learning_search.textChanged.connect(self._filter_learning_topics)
+        self.learning_view.anchorClicked.connect(self._learning_link_clicked)
+        self.learning_topics.setCurrentRow(0)
+
+    def _show_learning_topic(self, row):
+        if row < 0:
+            return
+        topic_id = self.learning_topics.item(row).data(Qt.UserRole)
+        topic = next((entry for entry in learning.TOPICS if entry["id"] == topic_id), None)
+        if topic is None:
+            return
+        self.learning_view.setHtml(
+            f"<h1>{html.escape(topic['title'])}</h1>" + topic["html"]
+        )
+
+    def _filter_learning_topics(self, text):
+        text = (text or "").lower()
+        for row in range(self.learning_topics.count()):
+            item = self.learning_topics.item(row)
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    def _learning_link_clicked(self, url):
+        if url.scheme() != "topic":
+            QGuiApplication.openUrl(url)
+            return
+        wanted = url.path() or url.toString().split(":", 1)[-1]
+        for row in range(self.learning_topics.count()):
+            if self.learning_topics.item(row).data(Qt.UserRole) == wanted:
+                self.learning_topics.setCurrentRow(row)
+                return
+
     def _build_status_bar(self):
         self.status_label = QLabel(self.tr("Ready"))
         self.progress = QProgressBar()
@@ -2846,6 +3016,11 @@ class MainWindow(QMainWindow):
         log_action = QAction("View activity log", self)
         log_action.triggered.connect(self._show_log_viewer)
         help_menu.addAction(log_action)
+        learning_action = QAction(self.tr("Learning Center"), self)
+        learning_action.triggered.connect(
+            lambda: self.tabs.setCurrentWidget(self.learning_page)
+        )
+        help_menu.addAction(learning_action)
 
         # Keep the menu bar clear on the left and place app controls at the far right.
         corner = QWidget(self.menuBar())

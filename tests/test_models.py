@@ -190,9 +190,9 @@ class QueueModelTests(QtTestCase):
         roots = models.build_post_nodes([header(1, "Post")], "alt.test")
         model = models.PostTreeModel()
         model.set_roots(roots)
-        self.assertEqual(model.data(model.index(0, 7)), "")
+        self.assertEqual(model.data(model.index(0, 1)), "")
         roots[0].health_value = 80
-        self.assertEqual(model.data(model.index(0, 7)), "80%")
+        self.assertEqual(model.data(model.index(0, 1)), "80%")
 
 
 class SummaryTests(QtTestCase):

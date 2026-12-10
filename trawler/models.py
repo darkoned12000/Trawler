@@ -464,13 +464,13 @@ def filter_thread_nodes(nodes, hide_seen=False):
 
 class PostTreeModel(QAbstractItemModel):
     """Tree of upload collections/files, or threaded text posts."""
-    HEADERS = ["Subject / file", "Poster", "Date", "Size", "Parts", "Complete", "Group", "Health"]
-    THREAD_HEADERS = ["Subject", "Poster", "Date", "Size", "Replies", "", "Group", "Health"]
+    HEADERS = ["Subject / file", "Health", "Size", "Parts", "Complete", "Date", "Poster", "Group"]
+    THREAD_HEADERS = ["Subject", "Health", "Size", "Replies", "", "Date", "Poster", "Group"]
 
     def __init__(self):
         super().__init__()
         self._roots = []
-        self._sort = (2, Qt.DescendingOrder)
+        self._sort = (5, Qt.DescendingOrder)  # newest first
         self._threaded = False
 
     def set_threaded(self, threaded):
@@ -537,7 +537,7 @@ class PostTreeModel(QAbstractItemModel):
         column = index.column()
         if role == Qt.DisplayRole:
             return self._text(node, column)
-        if role == Qt.TextAlignmentRole and column in (3, 4, 5):
+        if role == Qt.TextAlignmentRole and column in (2, 3, 4):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and column == 0:
             if node.seen:
@@ -558,14 +558,15 @@ class PostTreeModel(QAbstractItemModel):
         if node.kind == "indexer":
             if column == 0:
                 return star + node.name
-            if column == 1:
-                return node.author
             if column == 2:
-                return date_with_age(*node.newest_pair)
-            if column == 3:
                 return human_size(node.size)
+            if column == 5:
+                return date_with_age(*node.newest_pair)
             if column == 6:
-                return node.group
+                return node.author
+            if column == 7:
+                # Make it obvious this row came from an indexer, not cached headers.
+                return f"Indexer · {node.author}" if node.author else "Indexer"
             return ""
         if column == 0:
             if node.kind == "collection":
@@ -575,21 +576,21 @@ class PostTreeModel(QAbstractItemModel):
                 return f"{star}{node.name}  ·  {count} file{'s' if count != 1 else ''}"
             return star + node.name
         if column == 1:
-            return node.author_label
+            return f"{node.health}%" if node.health >= 0 else ""
         if column == 2:
-            return date_with_age(*node.newest_pair)
-        if column == 3:
             return human_size(node.size)
-        if column == 4:
+        if column == 3:
             if self._threaded:
                 return f"{node.reply_count:,}" if node.reply_count else ""
             return f"{node.cached_parts:,}/{node.expected_parts:,}"
-        if column == 5:
+        if column == 4:
             return "" if self._threaded else f"{node.completion}%"
+        if column == 5:
+            return date_with_age(*node.newest_pair)
         if column == 6:
-            return node.group
+            return node.author_label
         if column == 7:
-            return f"{node.health}%" if node.health >= 0 else ""
+            return node.group
         return ""
 
     def _tooltip(self, node):
@@ -634,17 +635,17 @@ class PostTreeModel(QAbstractItemModel):
             if column == 0:
                 return node.name.casefold()
             if column == 1:
-                return node.author_label.casefold()
-            if column == 2:
-                return node.newest
-            if column == 3:
-                return node.size
-            if column == 4:
-                return node.reply_count if self._threaded else node.cached_parts
-            if column == 5:
-                return node.completion
-            if column == 7:
                 return node.health
+            if column == 2:
+                return node.size
+            if column == 3:
+                return node.reply_count if self._threaded else node.cached_parts
+            if column == 4:
+                return node.completion
+            if column == 5:
+                return node.newest
+            if column == 6:
+                return node.author_label.casefold()
             return node.group.casefold()
 
         self._roots.sort(key=key, reverse=reverse)
