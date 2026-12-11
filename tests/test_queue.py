@@ -1,6 +1,7 @@
 """The persistent download queue: scheduling, pause/resume, retry and ordering."""
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from trawler import db
 from trawler.queue import QueueManager
@@ -107,6 +108,71 @@ class QueueManagerTests(QtTestCase):
         ], "alt.test")
         self.assertTrue(process_until(self.app, lambda: len(batches) == 1, timeout=10), batches)
         self.assertTrue(all(item["status"] == "completed" for item in self.manager.items))
+
+
+    def test_reload_flushes_pending_part_marks_first(self):
+        articles, parts = yenc_multipart(b"abc")
+        self.start(articles)
+        self.manager.pause_all()
+        self.enqueue(parts)
+        item = self.item()
+        article = parts[0]["article"]
+        self.manager._pending_parts = [(item["id"], article, "done")]
+        self.manager.reload()
+        self.assertIn(article, [row[0] for row in db.queue_parts(item["id"], ("done",))])
+
+    def test_clear_finished_removes_incomplete_folders(self):
+        articles, parts = yenc_multipart(b"abc")
+        self.start(articles)
+        self.manager.pause_all()
+        self.enqueue(parts)
+        item = self.item()
+        temp = Path(item["temp_path"])
+        temp.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_bytes(b"partial")
+        db.queue_update(item["id"], status="failed")
+        self.manager.reload()
+        self.manager.clear_finished()
+        self.assertFalse(temp.parent.exists())
+
+    def test_cleanup_paths_can_delete_the_final_file(self):
+        self.manager = QueueManager({"host": "h", "port": 563})
+        final = Path(self._tmp.name) / "kept.bin"
+        final.write_bytes(b"x")
+        temp = Path(self._tmp.name) / ".incomplete" / "1" / "part.bin"
+        temp.parent.mkdir(parents=True)
+        temp.write_bytes(b"y")
+        self.manager._cleanup_paths(
+            {"temp_path": str(temp), "final_path": str(final)}, delete_file=True
+        )
+        self.assertFalse(final.exists())
+        self.assertFalse(temp.parent.exists())
+
+    def test_third_failure_keeps_the_failed_status(self):
+        articles, parts = yenc_multipart(b"abc")
+        self.start(articles)
+        self.manager.pause_all()
+        self.enqueue(parts)
+        item = self.item()
+        self.manager.active_id = item["id"]
+        self.manager.job = object()
+        self.manager._fail(item, "boom")
+        self.manager.pause_all()
+        self.assertEqual(item["status"], "failed")
+        self.manager.active_id = None
+        self.manager.job = None
+
+    def test_schedule_waits_and_resumes(self):
+        articles, parts = yenc_multipart(b"abc")
+        self.start(articles)
+        self.manager.pause_all()
+        self.enqueue(parts)
+        with patch("trawler.queue.download_window", return_value=False):
+            self.manager.resume_all()
+            self.assertTrue(self.manager._schedule_timer.isActive())
+            self.assertIsNone(self.manager.job)
+        self.manager._maybe_start()
+        self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "completed"), self.item())
 
 
     def test_completion_is_recorded_in_history(self):

@@ -119,6 +119,71 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("with password", summary)
         self.assertEqual((self.folder / "secret.txt").read_text(), "top secret")
 
+    @unittest.skipUnless(HAS_7Z, "7z not installed")
+    def test_extracted_subfolders_are_tracked(self):
+        import zipfile
+        archive = self.folder / "bundle.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("Release/setup.exe", b"x")
+        job = postproc.PostProcessJob([archive], {"par2_verify": False, "auto_extract": True})
+        summary = job._process()
+        self.assertIn("Extracted bundle.zip", summary)
+        self.assertTrue((self.folder / "Release" / "setup.exe").exists())
+        self.assertIn("suspicious", summary)
+
+    @unittest.skipUnless(HAS_7Z, "7z not installed")
+    def test_delete_after_extract_keeps_failed_sets(self):
+        import zipfile
+        good = self.folder / "good.zip"
+        with zipfile.ZipFile(good, "w") as bundle:
+            bundle.writestr("good.txt", "ok")
+        bad = self.folder / "bad.rar"
+        bad.write_bytes(b"not really a rar")
+        job = postproc.PostProcessJob([good, bad], {
+            "par2_verify": False, "auto_extract": True, "delete_after_extract": True,
+        })
+        summary = job._process()
+        self.assertFalse(good.exists())
+        self.assertTrue(bad.exists())
+        self.assertIn("Kept the archives", summary)
+
+    @unittest.skipUnless(HAS_PAR2 and HAS_7Z, "par2/7z not installed")
+    def test_delete_after_extract_keeps_archives_when_par2_fails(self):
+        import zipfile
+        good = self.folder / "good.zip"
+        with zipfile.ZipFile(good, "w") as bundle:
+            bundle.writestr("good.txt", "ok")
+        (self.folder / "broken.par2").write_bytes(b"not a par2 index")
+        job = postproc.PostProcessJob([good, self.folder / "broken.par2"], {
+            "par2_verify": True, "auto_extract": True, "delete_after_extract": True,
+        })
+        summary = job._process()
+        self.assertTrue(good.exists())
+        self.assertIn("because verification failed", summary)
+
+
+class SfvTests(unittest.TestCase):
+    def test_parse_and_check_sfv(self):
+        import zlib
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            good = folder / "good.bin"
+            good.write_bytes(b"hello")
+            bad = folder / "bad.bin"
+            bad.write_bytes(b"changed")
+            (folder / "set.sfv").write_text(
+                "; generated\n"
+                f"good.bin {zlib.crc32(b'hello') & 0xFFFFFFFF:08X}\n"
+                f"bad.bin {zlib.crc32(b'original') & 0xFFFFFFFF:08X}\n"
+            )
+            self.assertEqual(len(postproc.parse_sfv(folder / "set.sfv")), 2)
+            job = postproc.PostProcessJob([folder / "set.sfv"], {
+                "par2_verify": True, "auto_extract": False,
+            })
+            summary = job._process()
+            self.assertIn("SFV: 1 file(s) failed", summary)
+            self.assertIn("bad.bin", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

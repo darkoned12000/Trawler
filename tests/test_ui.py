@@ -38,6 +38,13 @@ class MainWindowTests(QtTestCase):
             nntp.header_record(4, "A lone post", "carol@example.com", "Mon, 07 Dec 2026 09:03:00 +0000", "<a4>", "", 10, 1),
         ])
 
+    def test_qt_message_filter_hides_only_noise(self):
+        self.assertFalse(ui.should_show_qt_message(
+            "This plugin supports grabbing the mouse only for popup windows"
+        ))
+        self.assertFalse(ui.should_show_qt_message("qt.text.font.db: something"))
+        self.assertTrue(ui.should_show_qt_message("QObject::connect: No such signal"))
+
     def test_window_builds(self):
         self.assertIsNotNone(self.win.post_tree.model())
         self.assertEqual(self.win.tabs.count(), 4)
@@ -50,7 +57,8 @@ class MainWindowTests(QtTestCase):
         collection = next(node for node in self.win.post_model.roots() if node.kind == "collection")
         self.win._show_node_details(collection)
         self.assertIn("Collection", self.win.detail_body.text())
-        self.assertIn("PAR2: yes", self.win.detail_body.text())
+        self.assertIn("PAR2", self.win.detail_body.text())
+        self.assertIn("yes · 1 file(s)", self.win.detail_body.text())
 
         self.win._mark_node(collection, "seen", True)
         rows, _ = db.load_group_headers(self.key, "alt.ui", 100)
@@ -274,6 +282,43 @@ class MainWindowTests(QtTestCase):
         self.assertFalse(self.win.read_article_btn.isEnabled())
         self.assertIn("Indexer result", self.win.detail_body.text())
 
+    def test_wishlist_save_rebuild_and_download(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        collection = next(n for n in self.win.post_model.roots() if n.kind == "collection")
+        with patch.object(dialogs.WishlistItemDialog, "exec", return_value=QDialog.Accepted), \
+             patch.object(dialogs.WishlistItemDialog, "values", return_value=("Movies", "later")):
+            self.win._save_to_wishlist(collection)
+        items = db.load_wishlist(self.key)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["category"], "Movies")
+        self.assertEqual(items[0]["notes"], "later")
+        node = self.win._wishlist_node(items[0])
+        self.assertEqual(node.kind, "collection")
+        self.assertEqual(len(node.children), len(collection.children))
+        self.win.queue_manager.set_config(self.win.config)
+        self.win.queue_manager.pause_all()
+        self.win._download_wishlist_item(items[0])
+        self.assertEqual(self.win.queue_model.rowCount(), len(collection.children))
+
+    def test_wishlist_dialog_lists_items_and_emits_download(self):
+        item = {
+            "id": 1, "name": "X.bin", "group_name": "alt.x", "size": 10,
+            "parts_cached": 1, "parts_expected": 2,
+            "files": [{"name": "X.bin", "parts": [{"message_id": "<a>"}]}],
+            "notes": "note", "category": "Cat", "health": 50, "newest": 0,
+            "created": "now",
+        }
+        dialog = dialogs.WishlistDialog([item], {}, self.key)
+        self.assertEqual(dialog.table.rowCount(), 1)
+        self.assertEqual(dialog.table.item(0, 4).text(), "50%")
+        received = []
+        dialog.download_requested.connect(received.append)
+        dialog.table.selectRow(0)
+        dialog._download()
+        self.assertEqual(received[0]["name"], "X.bin")
+        dialog.deleteLater()
+
     def test_import_nzb_from_bytes(self):
         self.win.queue_manager.set_config(self.win.config)
         self.win.queue_manager.pause_all()
@@ -355,9 +400,41 @@ class MainWindowTests(QtTestCase):
         db.add_server_stats(self.key, articles=3, failures=1, nbytes=2048, seconds=2)
         self.win._refresh_server_table()
         self.assertEqual(self.win.server_table.rowCount(), 1)
-        self.assertEqual(self.win.server_table.item(0, 2).text(), "3")
-        self.assertEqual(self.win.server_table.item(0, 3).text(), "1")
-        self.assertEqual(self.win.server_table.item(0, 4).text(), "2.0 KB")
+        self.assertEqual(self.win.server_table.item(0, 5).text(), "3")
+        self.assertEqual(self.win.server_table.item(0, 6).text(), "1")
+        self.assertEqual(self.win.server_table.item(0, 7).text(), "2.0 KB")
+
+    def test_server_diagnostics_dialog(self):
+        entries = [
+            {"name": "Primary", "host": "news.example.com", "port": 563,
+             "ssl": True, "priority": 0, "connections": 8, "enabled": True},
+            {"name": "Backup", "host": "fill.example.com", "port": 119,
+             "ssl": False, "priority": 1, "connections": 4, "enabled": True},
+        ]
+        stats = {"news.example.com:563": {
+            "articles": 10, "failures": 2, "bytes": 2048, "seconds": 2,
+        }}
+        dialog = dialogs.ServerDiagnosticsDialog(entries, stats, {"Primary": "in use"})
+        self.assertEqual(dialog.table.rowCount(), 2)
+        self.assertEqual(dialog.table.item(0, 3).text(), "yes")
+        self.assertEqual(dialog.table.item(1, 3).text(), "no")
+        self.assertEqual(dialog.table.item(0, 8).text(), "10")
+        self.assertEqual(dialog.table.item(0, 9).text(), "2")
+        self.assertIn("Primary:", dialog.summary.text())
+        self.assertIn("Backup/fill servers:", dialog.summary.text())
+        dialog.deleteLater()
+
+    def test_postprocess_timeline_and_failure_hints(self):
+        self.win._postprocess_stages = {}
+        self.win._postprocess_stage("download", "done")
+        self.win._postprocess_stage("verify", "running")
+        self.assertIn("Verifying …", self.win.postprocess_timeline.text())
+        self.win._postprocess_stage("verify", "done")
+        self.win._postprocess_stage("repair", "failed")
+        self.win._postprocess_finished("PAR2: repair failed (not enough recovery blocks?).")
+        self.assertIn("Repairing ✗", self.win.postprocess_timeline.text())
+        self.assertIn("backup server", self.win.postprocess_note.text())
+        self.assertIn("Extracting –", self.win.postprocess_timeline.text())
 
     def test_details_panel_toggles_and_layout_is_saved(self):
         self.assertTrue(self.win.details_panel.isVisibleTo(self.win))
@@ -380,6 +457,23 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.config["browse_layout"], "classic")
         self.win._apply_browse_layout("stacked")
         self.assertEqual(self.win.content_split.orientation(), Qt.Vertical)
+
+    def test_layout_selector_lives_in_the_view_menu(self):
+        self.win._set_browse_layout("classic")
+        self.assertTrue(self.win.classic_layout_action.isChecked())
+        self.assertFalse(self.win.stacked_layout_action.isChecked())
+        self.assertEqual(self.win.config["browse_layout"], "classic")
+        self.win._set_browse_layout("stacked")
+        self.assertTrue(self.win.stacked_layout_action.isChecked())
+
+    def test_activity_drawer_collapses_and_shows_attention(self):
+        self.win._set_log_drawer_expanded(False)
+        self.assertTrue(self.win.log_box.isHidden())
+        self.win._log("something happened")
+        self.assertIn("1 new", self.win.log_attention.text())
+        self.win._set_log_drawer_expanded(True)
+        self.assertFalse(self.win.log_box.isHidden())
+        self.assertEqual(self.win.log_attention.text(), "")
 
     def test_saved_layout_is_restored(self):
         self.win.config["details_visible"] = False
@@ -420,6 +514,17 @@ class MainWindowTests(QtTestCase):
         self.win.maybe_show_first_run()
         self.assertEqual(calls, [1])
 
+    def test_binary_guide_shows_once(self):
+        self.seed_sample()
+        self.win.show()
+        calls = []
+        self.win._show_binary_guide = lambda: calls.append(1)
+        self.win._show_group("alt.ui")
+        self.assertEqual(calls, [1])
+        self.assertTrue(self.win.config["seen_binary_guide"])
+        self.win._show_group("alt.ui")
+        self.assertEqual(calls, [1])
+
     def test_tag_action_persists(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
@@ -454,6 +559,33 @@ class MainWindowTests(QtTestCase):
         )
         self.assertEqual(poster.model.rowCount(), 1)
 
+    def test_group_directory_filters_and_toggles_subscriptions(self):
+        rows = [
+            ("alt.binaries.movies", 100, "Movies here", "y", 200, 1),
+            ("comp.lang.python", 50, "Python talk", "y", 60, 1),
+            ("alt.binaries.pizza", 0, "", "y", 0, 1),
+        ]
+        dialog = dialogs.GroupDirectoryDialog(rows, "today", {"comp.lang.python"})
+        self.assertEqual(dialog.table.rowCount(), 3)
+        self.assertEqual(dialog.table.item(1, 7).text(), "Subscribed")
+        dialog.search.setText("movie")
+        self.assertEqual(dialog.table.rowCount(), 1)
+        dialog.search.setText("")
+        dialog.category.setCurrentIndex(dialog.category.findData("Binaries"))
+        self.assertEqual(dialog.table.rowCount(), 1)
+        dialog.category.setCurrentIndex(0)
+        dialog.hide_empty.setChecked(True)
+        self.assertEqual(dialog.table.rowCount(), 2)
+        dialog.hide_empty.setChecked(False)
+        received = []
+        dialog.subscription_toggled.connect(lambda name, sub: received.append((name, sub)))
+        dialog._toggle(0)
+        self.assertEqual(received, [("alt.binaries.movies", True)])
+        self.assertEqual(dialog.table.item(0, 7).text(), "Subscribed")
+        dialog._toggle(0)
+        self.assertEqual(received[-1], ("alt.binaries.movies", False))
+        dialog.deleteLater()
+
     def test_sequential_download_setting(self):
         dialog = dialogs.ServerSettingsDialog({"sequential_download": True}, "system")
         self.assertTrue(dialog.get_config()["sequential_download"])
@@ -484,6 +616,99 @@ class MainWindowTests(QtTestCase):
         self.win._show_node_details(lone)
         self.assertEqual(self.win.download_btn.text(), "Download file")
 
+    def test_details_tabs_and_file_manifest(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        collection = next(n for n in self.win.post_model.roots() if n.kind == "collection")
+        self.win._show_node_details(collection)
+        self.assertEqual(self.win.detail_tabs.count(), 5)
+        self.assertEqual(
+            [self.win.detail_tabs.tabText(index) for index in range(5)],
+            ["Overview", "Files", "Availability", "Article preview", "Post Article"],
+        )
+        self.assertEqual(self.win.file_manifest.rowCount(), len(collection.children))
+        self.assertIn("Recovery", self.win.manifest_insights.text())
+        par2_row = next(
+            row for row, node in enumerate(self.win._manifest_nodes)
+            if node.name.endswith(".par2")
+        )
+        self.win.file_manifest.selectRow(par2_row)
+        self.assertTrue(self.win.preview_file_btn.isEnabled())
+        multipart_row = next(
+            row for row, node in enumerate(self.win._manifest_nodes)
+            if node.name.endswith(".rar")
+        )
+        self.win.file_manifest.selectRow(multipart_row)
+        self.assertFalse(self.win.preview_file_btn.isEnabled())
+
+    def test_post_composer_validation_and_clear(self):
+        composer = dialogs.PostComposer({}, "alt.ui")
+        composer.groups.clear()
+        error, _post = composer.validate()
+        self.assertIn("newsgroup", error)
+        composer.groups.setText("alt.ui")
+        error, _post = composer.validate()
+        self.assertIn("subject", error)
+        composer.subject.setText("Hello")
+        error, post = composer.validate()
+        self.assertEqual(error, "")
+        self.assertEqual(post["groups"], ["alt.ui"])
+        composer.clear()
+        self.assertEqual(composer.subject.text(), "")
+
+    def test_post_article_tab_targets_the_browsed_group(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        self.assertEqual(self.win.post_composer.groups.text(), "alt.ui")
+
+    def test_post_article_tab_validates_and_starts_a_post(self):
+        sent = []
+        self.win.post_composer.remember.setChecked(False)
+        with patch.object(self.win, "_start_post", side_effect=sent.append):
+            self.win.post_composer.groups.setText("alt.ui")
+            self.win._send_post_from_tab()
+            self.assertIn("Enter a subject", self.win.post_composer.status.text())
+            self.assertEqual(sent, [])
+            self.win.post_composer.subject.setText("Hello")
+            self.win.post_composer.body.setPlainText("Body")
+            self.win._send_post_from_tab()
+        self.assertEqual(sent[0]["subject"], "Hello")
+        self.assertEqual(sent[0]["groups"], ["alt.ui"])
+        self.assertFalse(self.win.post_send_btn.isEnabled())
+        self.win._post_finished()
+        self.assertTrue(self.win.post_send_btn.isEnabled())
+
+    def test_indexer_details_disable_non_overview_tabs(self):
+        result = {
+            "title": "Some.Release", "size": 1024, "pubdate": "",
+            "timestamp": 0, "group": "alt.binaries.test", "nzb_url": "http://x/1.nzb",
+            "category": "Movies", "indexer": "Test",
+        }
+        node = self.win._indexer_node(result)
+        self.win._show_node_details(node)
+        self.assertTrue(
+            self.win.detail_tabs.isTabEnabled(self.win.detail_tabs.indexOf(self.win.overview_page))
+        )
+        self.assertFalse(
+            self.win.detail_tabs.isTabEnabled(self.win.detail_tabs.indexOf(self.win.files_page))
+        )
+        self.assertFalse(
+            self.win.detail_tabs.isTabEnabled(
+                self.win.detail_tabs.indexOf(self.win.availability_page)
+            )
+        )
+        self.assertEqual(self.win.download_btn.text(), "Download NZB")
+
+    def test_availability_tab_reports_health(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        lone = next(n for n in self.win.post_model.roots() if n.kind == "file")
+        self.win._show_node_details(lone)
+        self.assertIn("not checked yet", self.win.availability_body.text())
+        lone.health_value = 75
+        self.win._show_node_details(lone)
+        self.assertIn("75%", self.win.availability_body.text())
+
     def test_language_setting_roundtrip(self):
         dialog = dialogs.ServerSettingsDialog({"language": "de"}, "system")
         self.assertEqual(dialog.get_config()["language"], "de")
@@ -508,9 +733,10 @@ class MainWindowTests(QtTestCase):
         glossary_row = next(
             row for row, topic in enumerate(learning.TOPICS) if topic["id"] == "glossary"
         )
+        headers_title = self.win.learning_topics.item(1).text()
         self.win.learning_topics.setCurrentRow(1)
-        self.assertIn("Newsgroups and headers", self.win.learning_view.toPlainText())
-        self.win.learning_search.setText("glossary")
+        self.assertIn(headers_title, self.win.learning_view.toPlainText())
+        self.win.learning_search.setText(self.win.learning_topics.item(glossary_row).text())
         self.assertFalse(self.win.learning_topics.item(glossary_row).isHidden())
         self.assertTrue(self.win.learning_topics.item(0).isHidden())
         self.win.learning_search.setText("")
@@ -643,6 +869,14 @@ class MainWindowTests(QtTestCase):
         self.win._save_config()
         self.assertEqual(json.loads(config.CONFIG_FILE.read_text())["password"], "secret")
 
+    def test_postprocess_retry_requeues_last_batch(self):
+        self.win._last_postprocess_paths = ["/tmp/x"]
+        with patch.object(self.win, "_run_next_postprocess") as run:
+            self.win._retry_postprocess()
+        self.assertEqual(self.win._postprocess_queue[-1], ["/tmp/x"])
+        run.assert_called_once()
+        self.assertEqual(self.win._last_postprocess_paths, [])
+
     def test_saving_settings_keeps_other_config(self):
         self.win.config["column_widths"] = {"posts": [11, 12, 13, 14, 15, 16, 17]}
         server_config = {
@@ -709,16 +943,25 @@ class SettingsActivityTests(QtTestCase):
 class ServerSettingsDialogTests(QtTestCase):
     def test_interface_settings_roundtrip(self):
         dialog = dialogs.ServerSettingsDialog(
-            {"browse_layout": "classic", "notifications_enabled": False}, "system"
+            {"notifications_enabled": False}, "system"
         )
         saved = dialog.get_config()
-        self.assertEqual(saved["browse_layout"], "classic")
+        self.assertNotIn("browse_layout", saved)  # now lives in the View menu
         self.assertFalse(saved["notifications_enabled"])
-        dialog.browse_layout.setCurrentIndex(dialog.browse_layout.findData("stacked"))
         dialog.notifications_enabled.setChecked(True)
         saved = dialog.get_config()
-        self.assertEqual(saved["browse_layout"], "stacked")
         self.assertTrue(saved["notifications_enabled"])
+
+    def test_plugin_enable_list_roundtrip(self):
+        plugin_dir = Path(self._tmp.name) / "plugins"
+        plugin_dir.mkdir()
+        (plugin_dir / "one.py").write_text("")
+        (plugin_dir / "two.py").write_text("")
+        with patch.object(config, "PLUGIN_DIR", plugin_dir):
+            dialog = dialogs.ServerSettingsDialog({"enabled_plugins": ["one"]}, "system")
+            self.assertEqual(dialog.get_config()["enabled_plugins"], ["one"])
+            dialog.plugin_list.item(1).setCheckState(Qt.Checked)
+            self.assertEqual(dialog.get_config()["enabled_plugins"], ["one", "two"])
 
     def test_download_folder_setting(self):
         dialog = dialogs.ServerSettingsDialog({"download_dir": "/tmp/incoming"}, "system")

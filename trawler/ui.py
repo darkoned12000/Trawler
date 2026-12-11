@@ -9,9 +9,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QPointF, QRect, Qt, QTimer
+from PySide6.QtCore import QByteArray, QLocale, QPointF, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import (
-    QAction, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap, QPolygonF,
+    QAction, QActionGroup, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -58,6 +58,7 @@ from . import bandwidth, config, nzb
 from .automation import finish_action, scan_auto_downloads, split_words
 from .db import (
     add_bandwidth_usage,
+    add_wishlist_item,
     auto_subscribe,
     cache_article,
     get_cached_article,
@@ -75,6 +76,7 @@ from .db import (
     load_searches,
     load_server_stats,
     load_subscriptions,
+    load_wishlist,
     mark_rss_seen,
     mark_subscription_seen,
     poster_posts,
@@ -100,13 +102,17 @@ from .dialogs import (
     FirstRunDialog,
     GroupDiscoveryDialog,
     PosterDialog,
+    PostComposer,
     PostDialog,
     GroupDirectoryDialog,
     HeaderFetchDialog,
     LogViewerDialog,
+    ServerDiagnosticsDialog,
     ServerSettingsDialog,
     ShortcutDialog,
     StatisticsDialog,
+    WishlistDialog,
+    WishlistItemDialog,
 )
 from .indexers import CATEGORIES as INDEXER_CATEGORIES, NewznabClient
 from .jobs import (
@@ -129,8 +135,10 @@ from .models import (
     PostTreeModel,
     QueueModel,
     SubscriptionModel,
+    analyze_collection,
     build_post_nodes,
     build_thread_nodes,
+    file_role,
     format_summary,
     post_summary,
     filter_post_nodes,
@@ -138,9 +146,9 @@ from .models import (
 )
 from . import learning
 from .importers import parse_pan_home, parse_sabnzbd_ini
-from .parsing import file_category, parse_natural_query, parse_subject, release_metadata
+from .parsing import parse_natural_query, parse_subject, release_metadata
 from .plugins import PluginManager
-from .posting import build_binary_articles, build_text_article, nzb_entries
+from .posting import binary_subject, build_binary_articles, build_text_article, nzb_entries
 from .postproc import PostProcessJob
 from .queue import PRIORITY_LEVELS, QueueManager
 from .utils import (
@@ -151,17 +159,29 @@ from .utils import (
 _SYSTEM_PALETTE = None
 
 
+def should_show_qt_message(message):
+    """False for Qt messages that are harmless noise in this app."""
+    if message.startswith("qt.text.font.db") or "OpenType support missing" in message:
+        return False
+    # Wayland cannot grab the mouse for non-popup windows. Qt's own drag and
+    # splitter internals still ask for it, and the grab is simply skipped.
+    if "supports grabbing the mouse only for popup windows" in message:
+        return False
+    return True
+
+
 def install_qt_message_filter():
-    """Hide Qt's noisy per-script font-database warnings.
+    """Hide Qt's noisy font-database and Wayland mouse-grab warnings.
 
     Rendering arbitrary data as text makes Qt scan every installed font for
-    every Unicode script; the messages are harmless but flood the terminal.
+    every Unicode script, and Wayland reports a benign grab limitation during
+    Qt's own drag operations. Both are harmless but flood the terminal.
     """
     import sys
     from PySide6.QtCore import qInstallMessageHandler
 
     def handler(mode, context, message):
-        if message.startswith("qt.text.font.db") or "OpenType support missing" in message:
+        if not should_show_qt_message(message):
             return
         print(message, file=sys.stderr)
 
@@ -281,6 +301,9 @@ class MainWindow(QMainWindow):
         self._rss_fetch_job = None
         self._auto_scanning = False
         self._postprocess_queue = []
+        self._postprocessed_paths = set()
+        self._last_postprocess_paths = []
+        self._last_postprocess_folder = None
         self._sab_jobs = set()
         self._details_visible = True
         self._last_split_sizes = None
@@ -324,7 +347,9 @@ class MainWindow(QMainWindow):
         self._load_group_cache()
         self._restore_layout()
         self._setup_tray()
-        self.plugins = PluginManager(config.PLUGIN_DIR, self._log)
+        self.plugins = PluginManager(
+            config.PLUGIN_DIR, self._log, self.config.get("enabled_plugins")
+        )
         self.plugins.load()
         self.queue_manager.start()
         self._bandwidth_tick()
@@ -419,6 +444,13 @@ class MainWindow(QMainWindow):
         self.posting_column_action.toggled.connect(lambda visible: self._set_optional_group_column(3, visible))
         group_search_row.addWidget(self.group_search, 1)
         group_search_row.addWidget(self.hide_empty_groups)
+        self.directory_btn = QToolButton()
+        self.directory_btn.setText(self.tr("Directory"))
+        self.directory_btn.setToolTip(
+            self.tr("Browse groups by category, activity and subscription")
+        )
+        self.directory_btn.clicked.connect(self.open_group_directory)
+        group_search_row.addWidget(self.directory_btn)
         group_search_row.addWidget(self.columns_btn)
         left.addLayout(group_search_row)
 
@@ -462,35 +494,6 @@ class MainWindow(QMainWindow):
         self.group_count_label = QLabel(self.tr("No group list loaded"))
         self.group_count_label.setObjectName("mutedHint")
         left.addWidget(self.group_count_label)
-
-        log_header = QHBoxLayout()
-        log_label = QLabel(self.tr("Activity"))
-        log_label.setObjectName("mutedHint")
-        log_header.addWidget(log_label)
-        log_header.addStretch(1)
-        self.clear_log_btn = QToolButton()
-        self.clear_log_btn.setText(self.tr("Clear"))
-        log_header.addWidget(self.clear_log_btn)
-        self.copy_log_btn = QToolButton()
-        self.copy_log_btn.setText(self.tr("Copy all"))
-        self.copy_log_btn.setToolTip(
-            "Copy the whole activity log to the clipboard. You can also select text and press Ctrl+C."
-        )
-        log_header.addWidget(self.copy_log_btn)
-        left.addLayout(log_header)
-        self.log_box = QPlainTextEdit()
-        self.log_box.setReadOnly(True)
-        self.log_box.setMaximumBlockCount(500)
-        self.log_box.setMaximumHeight(200)
-        self.log_box.setPlaceholderText(self.tr("Connection and download messages appear here."))
-        self.log_box.setToolTip(self.tr("Select text and press Ctrl+C, or use 'Copy all'."))
-        log_font = QFont("Monospace")
-        log_font.setStyleHint(QFont.TypeWriter)
-        log_font.setPointSize(9)
-        self.log_box.setFont(log_font)
-        left.addWidget(self.log_box)
-        self.clear_log_btn.clicked.connect(self.log_box.clear)
-        self.copy_log_btn.clicked.connect(self._copy_log)
 
         center = QFrame()
         center.setFrameShape(QFrame.StyledPanel)
@@ -594,28 +597,89 @@ class MainWindow(QMainWindow):
         self.details_panel = right = QFrame()
         right.setFrameShape(QFrame.StyledPanel)
         detail = QVBoxLayout(right)
-        detail.addWidget(QLabel(self.tr("<b>Post details</b>")))
         self.detail_title = QLabel(self.tr("Nothing selected"))
         self.detail_title.setWordWrap(True)
         self.detail_title.setTextFormat(Qt.PlainText)
         self.detail_title.setStyleSheet("font-size: 15px; font-weight: 600;")
         detail.addWidget(self.detail_title)
+
+        self.detail_tabs = QTabWidget()
+        self.detail_tabs.setDocumentMode(True)
+
+        # Overview: metadata, what the post contains and download options.
+        self.overview_page = QWidget()
+        overview_layout = QVBoxLayout(self.overview_page)
+        overview_layout.setContentsMargins(0, 4, 0, 0)
         self.detail_body = QLabel(self.tr("Select a post to inspect its message and attached files. The details panel stays here while you browse."))
         self.detail_body.setWordWrap(True)
         self.detail_body.setTextFormat(Qt.RichText)
         self.detail_body.setObjectName("mutedHint")
+        self.detail_body.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.detail_scroll = QScrollArea()
         self.detail_scroll.setWidgetResizable(True)
         self.detail_scroll.setFrameShape(QFrame.NoFrame)
-        self.detail_scroll.setMaximumHeight(180)
         self.detail_scroll.setWidget(self.detail_body)
-        detail.addWidget(self.detail_scroll)
-        preview_label = QLabel(self.tr("<b>Article preview</b>"))
-        detail.addWidget(preview_label)
+        overview_layout.addWidget(self.detail_scroll, 1)
+        self.detail_tabs.addTab(self.overview_page, self.tr("Overview"))
+
+        # Files: the file manifest plus collection insights.
+        self.files_page = QWidget()
+        files_layout = QVBoxLayout(self.files_page)
+        files_layout.setContentsMargins(0, 4, 0, 0)
+        self.file_manifest = QTableWidget(0, 5)
+        self._manifest_nodes = []
+        self.file_manifest.setHorizontalHeaderLabels(
+            [self.tr("File"), self.tr("Role"), self.tr("Size"),
+             self.tr("Parts"), self.tr("State")]
+        )
+        self.file_manifest.verticalHeader().hide()
+        self.file_manifest.setSelectionBehavior(QTableWidget.SelectRows)
+        self.file_manifest.setSelectionMode(QTableWidget.SingleSelection)
+        self.file_manifest.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.file_manifest.setAlternatingRowColors(True)
+        manifest_header = self.file_manifest.horizontalHeader()
+        manifest_header.setSectionResizeMode(0, QHeaderView.Stretch)
+        for column in (1, 2, 3, 4):
+            manifest_header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        files_layout.addWidget(self.file_manifest, 1)
+        self.manifest_insights = QLabel("")
+        self.manifest_insights.setWordWrap(True)
+        self.manifest_insights.setTextFormat(Qt.RichText)
+        self.manifest_insights.setObjectName("mutedHint")
+        files_layout.addWidget(self.manifest_insights)
+        manifest_actions = QHBoxLayout()
+        self.preview_file_btn = QPushButton(self.tr("Preview selected file"))
+        self.preview_file_btn.setEnabled(False)
+        self.preview_file_btn.setToolTip(
+            self.tr("Show an NFO, text or image file in the Article preview tab")
+        )
+        manifest_actions.addWidget(self.preview_file_btn)
+        manifest_actions.addStretch(1)
+        files_layout.addLayout(manifest_actions)
+        self.detail_tabs.addTab(self.files_page, self.tr("Files"))
+
+        # Availability: health sampling and completion diagnostics.
+        self.availability_page = QWidget()
+        availability_layout = QVBoxLayout(self.availability_page)
+        availability_layout.setContentsMargins(0, 4, 0, 0)
+        self.availability_body = QLabel("")
+        self.availability_body.setWordWrap(True)
+        self.availability_body.setTextFormat(Qt.RichText)
+        self.availability_body.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        availability_layout.addWidget(self.availability_body)
+        self.check_availability_btn = QPushButton(self.tr("Check availability now"))
+        availability_layout.addWidget(self.check_availability_btn)
+        availability_layout.addStretch(1)
+        self.detail_tabs.addTab(self.availability_page, self.tr("Availability"))
+
+        # Article preview: text, NFO and image previews.
+        self.article_page = QWidget()
+        article_layout = QVBoxLayout(self.article_page)
+        article_layout.setContentsMargins(0, 4, 0, 0)
         self.article_image = QLabel()
         self.article_image.setAlignment(Qt.AlignCenter)
         self.article_image.hide()
-        detail.addWidget(self.article_image)
+        article_layout.addWidget(self.article_image)
         self.article_preview = QPlainTextEdit()
         self.article_preview.setReadOnly(True)
         self.article_preview.setPlaceholderText(self.tr("Select a text post to read it here."))
@@ -623,12 +687,31 @@ class MainWindow(QMainWindow):
         preview_font.setStyleHint(QFont.TypeWriter)
         preview_font.setPointSize(9)
         self.article_preview.setFont(preview_font)
-        detail.addWidget(self.article_preview, 1)
-        self.detail_actions = QHBoxLayout()
+        article_layout.addWidget(self.article_preview, 1)
         self.read_article_btn = QPushButton(self.tr("Read article"))
         self.read_article_btn.setEnabled(False)
         self.read_article_btn.setToolTip(self.tr("Load the text of the selected single-part post into the preview"))
-        self.detail_actions.addWidget(self.read_article_btn)
+        article_layout.addWidget(self.read_article_btn)
+        self.detail_tabs.addTab(self.article_page, self.tr("Article preview"))
+
+        # Post Article: always available, targeting the group being browsed.
+        self.post_page = QWidget()
+        post_layout = QVBoxLayout(self.post_page)
+        post_layout.setContentsMargins(0, 4, 0, 0)
+        self.post_composer = PostComposer(self.config, "", self.post_page)
+        post_layout.addWidget(self.post_composer, 1)
+        post_actions = QHBoxLayout()
+        self.post_send_btn = QPushButton(self.tr("Post"))
+        self.post_clear_btn = QPushButton(self.tr("Clear"))
+        post_actions.addWidget(self.post_send_btn)
+        post_actions.addWidget(self.post_clear_btn)
+        post_actions.addStretch(1)
+        post_layout.addLayout(post_actions)
+        self.detail_tabs.addTab(self.post_page, self.tr("Post Article"))
+
+        detail.addWidget(self.detail_tabs, 1)
+        self.detail_actions = QHBoxLayout()
+        self.detail_actions.addStretch(1)
         self.download_btn = QPushButton(self.tr("Download"))
         self.download_btn.setAccessibleName("Download selected")
         self.download_btn.setEnabled(False)
@@ -646,6 +729,46 @@ class MainWindow(QMainWindow):
         self.content_split.setStretchFactor(0, 3)
         self.content_split.setStretchFactor(1, 2)
         outer.addWidget(split, 1)
+
+        self.log_drawer = QWidget()
+        drawer_layout = QVBoxLayout(self.log_drawer)
+        drawer_layout.setContentsMargins(0, 0, 0, 0)
+        log_header = QHBoxLayout()
+        self.log_toggle_btn = QToolButton()
+        self.log_toggle_btn.setText(self.tr("Activity ▾"))
+        self.log_toggle_btn.setCheckable(True)
+        self.log_toggle_btn.setChecked(True)
+        self.log_toggle_btn.setToolTip(self.tr("Show or hide the activity drawer"))
+        log_header.addWidget(self.log_toggle_btn)
+        self.log_attention = QLabel("")
+        self.log_attention.setObjectName("mutedHint")
+        log_header.addWidget(self.log_attention)
+        log_header.addStretch(1)
+        self.clear_log_btn = QToolButton()
+        self.clear_log_btn.setText(self.tr("Clear"))
+        log_header.addWidget(self.clear_log_btn)
+        self.copy_log_btn = QToolButton()
+        self.copy_log_btn.setText(self.tr("Copy all"))
+        self.copy_log_btn.setToolTip(
+            "Copy the whole activity log to the clipboard. You can also select text and press Ctrl+C."
+        )
+        log_header.addWidget(self.copy_log_btn)
+        drawer_layout.addLayout(log_header)
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(500)
+        self.log_box.setMaximumHeight(160)
+        self.log_box.setPlaceholderText(self.tr("Connection and download messages appear here."))
+        self.log_box.setToolTip(self.tr("Select text and press Ctrl+C, or use 'Copy all'."))
+        log_font = QFont("Monospace")
+        log_font.setStyleHint(QFont.TypeWriter)
+        log_font.setPointSize(9)
+        self.log_box.setFont(log_font)
+        drawer_layout.addWidget(self.log_box)
+        outer.addWidget(self.log_drawer)
+        self.log_toggle_btn.toggled.connect(self._set_log_drawer_expanded)
+        self.clear_log_btn.clicked.connect(self.log_box.clear)
+        self.copy_log_btn.clicked.connect(self._copy_log)
 
         self.queue_panel = QFrame()
         self.queue_panel.setFrameShape(QFrame.StyledPanel)
@@ -708,7 +831,33 @@ class MainWindow(QMainWindow):
         self.post_tree.selectionModel().selectionChanged.connect(self._post_selected)
         self.read_article_btn.clicked.connect(self._read_selected_article)
         self.download_btn.clicked.connect(self._download_selected)
+        self.file_manifest.itemSelectionChanged.connect(self._manifest_selection_changed)
+        self.file_manifest.doubleClicked.connect(
+            lambda index: self._preview_manifest_file(index.row())
+        )
+        self.preview_file_btn.clicked.connect(
+            lambda: self._preview_manifest_file(self._selected_manifest_row())
+        )
+        self.check_availability_btn.clicked.connect(self._check_selected_availability)
+        self.post_send_btn.clicked.connect(self._send_post_from_tab)
+        self.post_clear_btn.clicked.connect(self.post_composer.clear)
+        for label in (self.detail_body, self.availability_body, self.manifest_insights):
+            label.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+            label.linkActivated.connect(self._help_link_activated)
         self.load_more_btn.clicked.connect(self._load_more_posts)
+        self.global_search.setToolTip(learning.help_text("search_scope"))
+        self.post_search.setToolTip(learning.help_text("post_search"))
+        self.min_size.setToolTip(learning.help_text("min_size"))
+        self.max_size.setToolTip(learning.help_text("max_size"))
+        self.max_age.setToolTip(learning.help_text("max_age"))
+        self.min_completion.setToolTip(learning.help_text("min_completion"))
+        self.file_type_filter.setToolTip(learning.help_text("file_type"))
+        self.hide_seen.setToolTip(learning.help_text("hide_seen"))
+        self.threads_check.setToolTip(learning.help_text("threads"))
+        self.indexer_category.setToolTip(learning.help_text("indexer_category"))
+        self.load_more_btn.setToolTip(learning.help_text("show_older"))
+        self.check_availability_btn.setToolTip(learning.help_text("health"))
+        self.file_manifest.setToolTip(learning.help_text("collection"))
 
     def _make_group_table(self, model, name):
         table = QTableView()
@@ -926,12 +1075,23 @@ class MainWindow(QMainWindow):
         self.posts_title.setText(self.tr("<b>Posts</b>"))
         self.post_search.clear()
         self.headers_note.clear()
+        self._reset_detail_panel()
+
+    def _reset_detail_panel(self):
         self.detail_title.setText(self.tr("Nothing selected"))
         self.detail_body.setText(self.tr("Select a post to inspect its headers."))
         self._clear_preview()
+        self.file_manifest.setRowCount(0)
+        self._manifest_nodes = []
+        self.manifest_insights.clear()
+        self.preview_file_btn.setEnabled(False)
+        self.availability_body.clear()
+        self.check_availability_btn.setEnabled(False)
         self.detail_node = None
         self.read_article_btn.setEnabled(False)
         self.download_btn.setEnabled(False)
+        self._set_detail_tabs()
+        self.detail_tabs.setCurrentWidget(self.overview_page)
 
     def _set_folder(self, name, folder):
         set_subscription_folder(self._server_key(), name, folder)
@@ -985,6 +1145,22 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Marked {name} as read")
         self._log(f"Marked {name} as read.")
 
+    def _set_log_drawer_expanded(self, expanded):
+        expanded = bool(expanded)
+        for widget in (self.log_toggle_btn, getattr(self, "log_drawer_action", None)):
+            if widget is None or widget.isChecked() == expanded:
+                continue
+            widget.blockSignals(True)
+            widget.setChecked(expanded)
+            widget.blockSignals(False)
+        self.log_box.setVisible(expanded)
+        self.log_toggle_btn.setText(
+            self.tr("Activity ▾") if expanded else self.tr("Activity ▸")
+        )
+        if expanded:
+            self._log_attention = 0
+            self.log_attention.clear()
+
     def _log(self, message):
         stamp = datetime.now().strftime("%H:%M:%S")
         line = f"[{stamp}] {message}"
@@ -996,6 +1172,11 @@ class MainWindow(QMainWindow):
         self.log_box.appendPlainText(line)
         if at_bottom:
             bar.setValue(bar.maximum())
+        if self.log_box.isHidden():
+            self._log_attention = getattr(self, "_log_attention", 0) + 1
+            self.log_attention.setText(
+                self.tr("● {count} new").format(count=self._log_attention)
+            )
 
     def _copy_log(self):
         QGuiApplication.clipboard().setText(redact_secrets(self.log_box.toPlainText()))
@@ -1116,19 +1297,37 @@ class MainWindow(QMainWindow):
         if self.current_group != name:
             self._threads_user_set = False
             self.post_load_limit = POST_LOAD_LIMIT
+        text_group = self._looks_text_group(name)
         if not self._threads_user_set:
             self.threads_check.blockSignals(True)
-            self.threads_check.setChecked(self._looks_text_group(name))
+            self.threads_check.setChecked(text_group)
             self.threads_check.blockSignals(False)
+        if not text_group and self.isVisible() and not self.config.get("seen_binary_guide"):
+            self.config["seen_binary_guide"] = True
+            self._save_config()
+            self._show_binary_guide()
         self.current_group = name
+        self.post_composer.set_default_group(name)
         self._reload_posts()
-        self.detail_title.setText(self.tr("Nothing selected"))
-        self.detail_body.setText(
-            "Select a post to inspect its headers. Download actions arrive with the Phase 2 engine."
-        )
-        self.article_preview.clear()
-        self.preview_message_id = None
-        self.download_btn.setEnabled(False)
+        self._reset_detail_panel()
+
+    def _show_binary_guide(self):
+        box = QMessageBox(self)
+        box.setWindowTitle(self.tr("How binary posts work"))
+        box.setTextFormat(Qt.RichText)
+        box.setText(self.tr("<b>This is a binary group.</b>"))
+        box.setInformativeText(self.tr(
+            "Posts here are files split into parts and encoded (usually yEnc). "
+            "While you browse, Trawler fetches only headers and groups the parts into "
+            "files and collections. When you queue one, it downloads the parts, verifies "
+            "and repairs them with PAR2, extracts archives and moves the result. "
+            "The Learning Center explains each step."
+        ))
+        open_btn = box.addButton(self.tr("Open Learning Center"), QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Ok)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            self._open_learning_topic("pipeline")
 
     def _search_scope(self):
         return self.search_scope.currentData() or "all"
@@ -1556,6 +1755,10 @@ class MainWindow(QMainWindow):
             return
         if self.threads_check.isChecked():
             self._load_article_for(node)
+        elif node.kind == "collection":
+            self._clear_preview("Select a file in the Files tab to preview its article.")
+            if self.detail_tabs.currentWidget() is self.article_page:
+                self.detail_tabs.setCurrentWidget(self.files_page)
         elif len(node.parts) == 1:
             self._clear_preview("Use the 'Read article' button to preview this post.")
         else:
@@ -1652,6 +1855,8 @@ class MainWindow(QMainWindow):
         label = metadata["title"]
         if metadata["year"]:
             label += f" ({metadata['year']})"
+        if metadata.get("season"):
+            label += f" S{metadata['season']:02d}E{metadata['episode']:02d}"
         return f"Release: {html.escape(label)}<br>"
 
     def _show_node_details(self, node):
@@ -1660,6 +1865,14 @@ class MainWindow(QMainWindow):
         if node.kind == "indexer":
             self.read_article_btn.setEnabled(False)
             self.download_btn.setEnabled(True)
+            self.download_btn.setText(self.tr("Download NZB"))
+            self._set_detail_tabs(files=False, availability=False, article=False)
+            self.detail_tabs.setCurrentWidget(self.overview_page)
+            self.file_manifest.setRowCount(0)
+            self._manifest_nodes = []
+            self.manifest_insights.clear()
+            self.preview_file_btn.setEnabled(False)
+            self.availability_body.clear()
             payload = node.payload or {}
             self.detail_body.setText(
                 f"<p><b>Indexer result</b><br>"
@@ -1671,57 +1884,193 @@ class MainWindow(QMainWindow):
                 f"Group: {html.escape(node.group or 'unknown')}</p>"
             )
             return
+        self._set_detail_tabs()
         self.read_article_btn.setEnabled(len(node.parts) == 1)
         self.download_btn.setEnabled(bool(node.articles))
         self.download_btn.setText(
-            "Download collection" if node.kind == "collection" else "Download file"
+            self.tr("Download collection") if node.kind == "collection"
+            else self.tr("Download file")
         )
+        self._fill_file_manifest(node)
+        self._update_availability_tab(node)
+        download_dir = self._download_dir(self.current_group or node.group)
         if node.kind == "collection":
             par2 = [child for child in node.children if child.name.lower().endswith(".par2")]
             par2_text = f"yes · {len(par2)} file(s)" if par2 else "none detected"
-            file_items = "".join(
-                f"<li>[{self._file_kind(child.name)}] {html.escape(child.name)} · "
-                f"{child.cached_parts:,}/{child.expected_parts:,} parts · "
-                f"{human_size(child.size)} · {child.completion}%</li>"
-                for child in node.children[:40]
-            )
-            if len(node.children) > 40:
-                file_items += f"<li>… and {len(node.children) - 40:,} more files</li>"
+            archives = [child for child in node.children if file_role(child.name) == "Archive"]
+            what_you_get = self.tr("What you'll get")
             self.detail_body.setText(
-                f"<p><b>Collection</b> · {len(node.children)} files<br>"
-                f"Poster: {html.escape(node.author_label)}<br>"
-                f"{self._release_line(node.name)}"
-                f"Newest post: {date_with_age(*node.newest_pair)}<br>"
-                f"Size: {human_size(node.size)}<br>"
-                f"Parts cached: {node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
-                f"{self._health_line(node)}{self._tag_line(node)}"
-                f"PAR2: {par2_text}</p>"
+                f"<h3>{self.tr('Overview')}</h3>"
+                f"<p><b>{self.tr('Collection')}</b> · {len(node.children)} {self.tr('files')}<br>"
+                f"{self.tr('Size')}: {human_size(node.size)}<br>"
+                f"<a href=\"topic:parts\">{self.tr('Parts cached')}</a>: "
+                f"{node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
+                f"{self._health_line(node)}"
+                f"<a href=\"topic:pipeline\">PAR2</a>: {par2_text}<br>"
+                f"{self.tr('Archive files')}: {len(archives)}</p>"
+                f"<h3>{self.tr('Posting')}</h3>"
+                f"<p>{self.tr('Poster')}: {html.escape(node.author_label)}<br>"
+                f"{self.tr('Newest post')}: {date_with_age(*node.newest_pair)}<br>"
+                f"{self._release_line(node.name)}</p>"
+                f"<h3>{self.tr('Download options')}</h3>"
+                f"<p>{self.tr('Saves to')}: {html.escape(str(download_dir))}<br>"
+                f"{self._tag_line(node)}</p>"
+                f"<h3>{what_you_get}</h3>"
                 f"<p>{html.escape(self._collection_summary(node))}</p>"
-                f"<ul>{file_items}</ul>"
             )
         elif node.kind == "thread":
             part = node.parts[0]
             self.detail_body.setText(
-                f"<p><b>Text post</b><br>"
-                f"Poster: {html.escape(node.author)}<br>"
-                f"Date: {date_with_age(part['date'], part['timestamp'])}<br>"
-                f"This post: {human_size(part['bytes'])} · {part['lines']:,} lines<br>"
-                f"Thread: {node.reply_count:,} replies · {human_size(node.size)}<br>"
+                f"<h3>{self.tr('Overview')}</h3>"
+                f"<p><b>{self.tr('Text post')}</b><br>"
+                f"{self.tr('This post')}: {human_size(part['bytes'])} · {part['lines']:,} lines<br>"
+                f"{self.tr('Thread')}: {node.reply_count:,} replies · {human_size(node.size)}</p>"
+                f"<h3>{self.tr('Posting')}</h3>"
+                f"<p>{self.tr('Poster')}: {html.escape(node.author)}<br>"
+                f"{self.tr('Date')}: {date_with_age(part['date'], part['timestamp'])}<br>"
+                f"{self.tr('Group')}: {html.escape(node.group or 'unknown')}<br>"
                 f"Message-ID: {html.escape(part['message_id'])}</p>"
             )
         else:
             articles = node.articles
             span = f"{min(articles):,}–{max(articles):,}" if articles else "unknown"
             self.detail_body.setText(
-                f"<p><b>File</b><br>"
-                f"Poster: {html.escape(node.author)}<br>"
-                f"{self._release_line(node.name)}"
-                f"Newest post: {date_with_age(*node.newest_pair)}<br>"
-                f"Size: {human_size(node.size)}<br>"
-                f"Parts cached: {node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
-                f"{self._health_line(node)}{self._tag_line(node)}"
-                f"Articles: {span}</p>"
+                f"<h3>{self.tr('Overview')}</h3>"
+                f"<p><b>{self.tr('File')}</b><br>"
+                f"{self.tr('Size')}: {human_size(node.size)}<br>"
+                f"<a href=\"topic:parts\">{self.tr('Parts cached')}</a>: "
+                f"{node.cached_parts:,}/{node.expected_parts:,} ({node.completion}%)<br>"
+                f"{self._health_line(node)}"
+                f"{self.tr('Articles')}: {span}</p>"
+                f"<h3>{self.tr('Posting')}</h3>"
+                f"<p>{self.tr('Poster')}: {html.escape(node.author)}<br>"
+                f"{self.tr('Newest post')}: {date_with_age(*node.newest_pair)}<br>"
+                f"{self.tr('Group')}: {html.escape(node.group or 'unknown')}<br>"
+                f"{self._release_line(node.name)}</p>"
+                f"<h3>{self.tr('Download options')}</h3>"
+                f"<p>{self.tr('Saves to')}: {html.escape(str(download_dir))}<br>"
+                f"{self._tag_line(node)}</p>"
             )
+
+    def _set_detail_tabs(self, files=True, availability=True, article=True):
+        for page, enabled in (
+            (self.files_page, files),
+            (self.availability_page, availability),
+            (self.article_page, article),
+        ):
+            self.detail_tabs.setTabEnabled(self.detail_tabs.indexOf(page), enabled)
+
+    def _fill_file_manifest(self, node):
+        self.file_manifest.setRowCount(0)
+        self._manifest_nodes = []
+        files = node.children if node.kind == "collection" else [node]
+        self.file_manifest.setRowCount(len(files))
+        for row, child in enumerate(files):
+            self._manifest_nodes.append(child)
+            state = (
+                self.tr("Complete") if child.completion >= 100
+                else f"{child.completion}% · {self.tr('incomplete')}"
+            )
+            values = [
+                child.name,
+                file_role(child.name),
+                human_size(child.size),
+                f"{child.cached_parts:,}/{child.expected_parts:,}",
+                state,
+            ]
+            tooltip = (
+                f"{child.name}\n{child.author_label}\n"
+                f"{date_with_age(*child.newest_pair)}\n{child.group or 'unknown group'}"
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(tooltip)
+                if column in (2, 3, 4):
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.file_manifest.setItem(row, column, item)
+        insights = analyze_collection(files)
+        self.manifest_insights.setText(self._format_insights(insights))
+        self._manifest_selection_changed()
+
+    def _format_insights(self, insights):
+        lines = []
+        for entry in insights["archive_sets"]:
+            lines.append(self.tr("Archive set: {name} ({volumes} volumes, {size})").format(
+                name=html.escape(entry["name"]), volumes=entry["volumes"],
+                size=human_size(entry["size"]),
+            ))
+        for entry in insights["par2_sets"]:
+            lines.append(self.tr("Recovery: {name} ({volumes} PAR2 files)").format(
+                name=html.escape(entry["name"]), volumes=entry["volumes"],
+            ))
+        extras = []
+        if insights["nfo"]:
+            extras.append(f"{len(insights['nfo'])} NFO")
+        if insights["sfv"]:
+            extras.append(f"{len(insights['sfv'])} SFV")
+        if insights["subtitles"]:
+            extras.append(f"{len(insights['subtitles'])} {self.tr('subtitles')}")
+        if insights["samples"]:
+            extras.append(f"{len(insights['samples'])} {self.tr('sample(s)')}")
+        if extras:
+            lines.append(self.tr("Extras: {items}").format(items=" · ".join(extras)))
+        if insights["incomplete"]:
+            lines.append("⚠ " + self.tr("{count} incomplete file(s)").format(
+                count=len(insights["incomplete"])
+            ))
+        if insights["duplicates"]:
+            lines.append("⚠ " + self.tr("Possible duplicates: {names}").format(
+                names=html.escape(", ".join(insights["duplicates"][:5])),
+            ))
+        if insights["suspicious"]:
+            described = ", ".join(
+                f"{html.escape(name)} ({self.tr(reason)})"
+                for name, reason in insights["suspicious"][:5]
+            )
+            lines.append("⚠ " + self.tr("Worth a look: {items}").format(items=described))
+        return "<br>".join(lines)
+
+    def _selected_manifest_row(self):
+        rows = self.file_manifest.selectionModel().selectedRows()
+        return rows[0].row() if rows else -1
+
+    def _manifest_selection_changed(self):
+        row = self._selected_manifest_row()
+        node = self._manifest_nodes[row] if 0 <= row < len(self._manifest_nodes) else None
+        previewable = bool(
+            node and len(node.parts) == 1
+            and normalize_message_id(node.parts[0].get("message_id", ""))
+        )
+        self.preview_file_btn.setEnabled(previewable)
+
+    def _preview_manifest_file(self, row):
+        if not 0 <= row < len(self._manifest_nodes):
+            return
+        self._load_article_for(self._manifest_nodes[row])
+        self.detail_tabs.setCurrentWidget(self.article_page)
+
+    def _update_availability_tab(self, node):
+        self.check_availability_btn.setEnabled(bool(node.all_parts))
+        health = (
+            f"{node.health}% ({self.tr('sampled')})" if node.health >= 0
+            else self.tr("not checked yet")
+        )
+        missing = max(0, node.expected_parts - node.cached_parts)
+        self.availability_body.setText(
+            f"<p><b>{self.tr('Availability')}</b><br>"
+            f"<a href=\"topic:retention\">{self.tr('Health')}</a>: {health}<br>"
+            f"{self.tr('Declared completion')}: {node.completion}%<br>"
+            f"{self.tr('Parts cached')}: {node.cached_parts:,}/{node.expected_parts:,}<br>"
+            f"{self.tr('Missing parts')}: {missing:,}</p>"
+            f"<p>{self.tr('Health samples a handful of parts with STAT and estimates how much of the post is still available. It is a guide, not a guarantee. PAR2 recovery blocks can repair some missing parts, and a backup server may have others.')}</p>"
+            f"<p><a href=\"topic:retention\">{self.tr('About retention and health')}</a>"
+            f" · <a href=\"topic:pipeline\">{self.tr('About PAR2 and post-processing')}</a>"
+            f" · <a href=\"topic:glossary\">{self.tr('Glossary')}</a></p>"
+        )
+
+    def _check_selected_availability(self):
+        if self.detail_node is not None:
+            self._check_availability(self.detail_node)
 
     def _tag_node(self, node):
         value, ok = QInputDialog.getText(
@@ -1761,11 +2110,11 @@ class MainWindow(QMainWindow):
         dialog = PostDialog(self.config, self.current_group or "", self)
         if reply_to is not None:
             subject = reply_to.get("subject") or ""
-            dialog.subject.setText(
+            dialog.composer.subject.setText(
                 subject if subject.lower().startswith("re:") else f"Re: {subject}"
             )
-            dialog.reply_references = normalize_message_id(reply_to.get("message_id", ""))
-            dialog.body.setPlainText(
+            dialog.composer.reply_references = normalize_message_id(reply_to.get("message_id", ""))
+            dialog.composer.body.setPlainText(
                 f"On {reply_to.get('date', '')}, {reply_to.get('author', '')} wrote:\n"
             )
         if dialog.exec() != QDialog.Accepted:
@@ -1774,6 +2123,21 @@ class MainWindow(QMainWindow):
         if request["remember"]:
             self.config["posting_identity"] = request["identity"]
             self._save_config()
+        self._start_post(request)
+
+    def _send_post_from_tab(self):
+        if self.post_job is not None and self.post_job.isRunning():
+            self.post_composer.status.setText("Wait for the current post to finish.")
+            return
+        error, request = self.post_composer.validate()
+        if error:
+            self.post_composer.status.setText(error)
+            return
+        if request["remember"]:
+            self.config["posting_identity"] = request["identity"]
+            self._save_config()
+        self.post_send_btn.setEnabled(False)
+        self.post_composer.status.setText("Posting…")
         self._start_post(request)
 
     def _create_par2_files(self, path):
@@ -1815,7 +2179,9 @@ class MainWindow(QMainWindow):
                     identity, subject, groups, data, upload.name, request["part_size"]
                 )
                 articles.extend(parts)
-                nzb_files.append(nzb_entries(identity, subject, groups, parts, upload.name))
+                nzb_files.append(
+                    nzb_entries(identity, binary_subject(upload.name), groups, parts, upload.name)
+                )
             if nzb_files:
                 nzb_path = path.with_name(path.name + ".nzb")
                 nzb.write_nzb(nzb_path, nzb_files, title=request["subject"])
@@ -1836,13 +2202,16 @@ class MainWindow(QMainWindow):
     def _post_done(self, message, nzb_path):
         self._log(message + (f" NZB saved to {nzb_path}." if nzb_path else ""))
         self.status_label.setText(message)
+        self.post_composer.status.setText("Posted.")
 
     def _post_failed(self, message):
         self._log(f"Posting failed: {message}")
+        self.post_composer.status.setText(f"Posting failed: {message}")
         QMessageBox.critical(self, "Posting failed", message)
 
     def _post_finished(self):
         self.post_job = None
+        self.post_send_btn.setEnabled(True)
 
     def _show_poster_profile(self, node):
         parts = node.all_parts
@@ -1909,6 +2278,8 @@ class MainWindow(QMainWindow):
         else:
             action = menu.addAction(self.tr("Bookmark"))
             action.triggered.connect(lambda: self._mark_node(node, "bookmarked", True))
+        wish = menu.addAction(self.tr("Save to wish list…"))
+        wish.triggered.connect(lambda: self._save_to_wishlist(node))
         if len(node.parts) == 1:
             read = menu.addAction(self.tr("Read article"))
             read.triggered.connect(lambda: self._load_article_for(node))
@@ -2066,7 +2437,7 @@ class MainWindow(QMainWindow):
         if self.detail_node is not None:
             self._start_download(self.detail_node)
 
-    def _start_download(self, node):
+    def _start_download(self, node, group_name=None):
         if node.kind == "indexer":
             self._download_indexer(node)
             return
@@ -2077,12 +2448,82 @@ class MainWindow(QMainWindow):
                 "The selected post has no message-IDs to fetch.",
             )
             return
-        directory = self._download_dir(self.current_group)
-        added = self.queue_manager.enqueue(files, self.current_group, directory)
+        group = self.current_group if group_name is None else group_name
+        directory = self._download_dir(group)
+        added = self.queue_manager.enqueue(files, group, directory)
         if added:
             self.queue_panel.show()
             self.toggle_queue_btn.setText(self.tr("Hide queue"))
             self._set_status(f"Queued {added} file(s) to {directory}", timeout=8000)
+
+    def _save_to_wishlist(self, node):
+        files = self._download_files_for(node)
+        if not files:
+            QMessageBox.information(
+                self, "Wish list", "This post has no message-IDs to save."
+            )
+            return
+        dialog = WishlistItemDialog(node.name, self)
+        if dialog.exec() != QDialog.Accepted:
+            dialog.deleteLater()
+            return
+        category, notes = dialog.values()
+        dialog.deleteLater()
+        item_id = add_wishlist_item(
+            self._server_key(), node.name, node.group or self.current_group or "",
+            node.parts[0]["subject"] if node.parts else node.name,
+            node.size, node.cached_parts, node.expected_parts, files,
+            notes=notes, category=category, newest=node.newest,
+        )
+        self._log(f"Saved '{node.name}' to the wish list (#{item_id}).")
+
+    def _open_wishlist(self):
+        dialog = WishlistDialog(
+            load_wishlist(self._server_key()), self.config, self._server_key(), self
+        )
+        dialog.download_requested.connect(self._download_wishlist_item)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _wishlist_node(self, item):
+        """Rebuild a post tree node from a saved wish-list entry."""
+        files = item.get("files") or []
+        node = PostNode("collection" if len(files) > 1 else "file", item["name"])
+        node.group = item.get("group_name") or ""
+        for entry in files:
+            child = PostNode("file", entry.get("name") or item["name"])
+            child.group = node.group
+            child.declared_total = int(
+                entry.get("expected_parts") or len(entry.get("parts") or [])
+            )
+            for part in entry.get("parts") or []:
+                child.parts.append({
+                    "article": part.get("article", 0),
+                    "subject": part.get("subject", ""),
+                    "author": "",
+                    "date": "",
+                    "timestamp": int(item.get("newest") or 0),
+                    "bytes": part.get("bytes", 0),
+                    "message_id": part.get("message_id", ""),
+                    "lines": 0,
+                    "seen": 0,
+                    "bookmarked": 0,
+                    "references": "",
+                    "group_name": node.group,
+                    "tag": "",
+                    "note": "",
+                })
+            if node.kind == "collection":
+                node.children.append(child)
+            else:
+                node.parts.extend(child.parts)
+                node.declared_total = child.declared_total
+        return node
+
+    def _download_wishlist_item(self, item):
+        node = self._wishlist_node(item)
+        self._start_download(node, group_name=item.get("group_name") or None)
+        self._log(f"Queued '{item['name']}' from the wish list.")
 
     def _set_status(self, message, timeout=0):
         self.status_label.setText(message)
@@ -2213,14 +2654,21 @@ class MainWindow(QMainWindow):
             + (f", {len(failed)} failed" if failed else "")
             + "."
         )
-        paths = [item["final_path"] for item in completed]
+        completed_paths = [item["final_path"] for item in completed if item.get("final_path")]
+        new_paths = [
+            path for path in completed_paths if path not in self._postprocessed_paths
+        ]
         self._notify(
             "Download complete",
             f"{len(completed)} file(s) finished" + (f", {len(failed)} failed" if failed else "") + ".",
         )
-        self.plugins.run_hook("batch_finished", paths)
-        self._start_postprocess(paths)
-        self._send_webhook(batch, paths, failed)
+        self.plugins.run_hook("batch_finished", completed_paths)
+        if new_paths:
+            self._postprocessed_paths.update(new_paths)
+            self._start_postprocess(new_paths)
+        elif completed_paths:
+            self._log("Post-processing already ran for this batch; skipping the repeat.")
+        self._send_webhook(batch, completed_paths, failed)
 
     def _send_webhook(self, batch, paths, failed):
         url = (self.config.get("webhook_url") or "").strip()
@@ -2265,47 +2713,133 @@ class MainWindow(QMainWindow):
         if not self._postprocess_queue:
             return
         paths = self._postprocess_queue.pop(0)
+        self._last_postprocess_paths = list(paths)
+        self._last_postprocess_folder = str(Path(paths[0]).parent) if paths else None
+        self.postprocess_cancel_btn.setEnabled(True)
+        self.postprocess_open_btn.setEnabled(bool(self._last_postprocess_folder))
+        self.postprocess_retry_btn.setEnabled(False)
         self._log(f"Post-processing {len(paths)} file(s)…")
+        self._postprocess_stages = {}
+        self._render_postprocess_timeline()
+        self.postprocess_note.clear()
         self.postprocess_job = PostProcessJob(paths, self._postprocess_settings(), self)
         self.postprocess_job.log.connect(self._log)
+        self.postprocess_job.stage.connect(self._postprocess_stage)
         self.postprocess_job.finished_ok.connect(self._postprocess_finished)
         self.postprocess_job.finished.connect(self._postprocess_done)
         self.postprocess_job.start()
 
+    def _postprocess_stage(self, stage, state):
+        self._postprocess_stages[stage] = state
+        self._render_postprocess_timeline()
+
+    def _render_postprocess_timeline(self):
+        if not self._postprocess_stages:
+            self.postprocess_timeline.setText(
+                "Idle – post-processing runs after a download batch finishes."
+            )
+            return
+        labels = [
+            ("download", "Downloading"),
+            ("verify", "Verifying"),
+            ("repair", "Repairing"),
+            ("extract", "Extracting"),
+            ("move", "Moving"),
+            ("script", "Script"),
+        ]
+        marks = {
+            "pending": "○", "running": "…", "done": "✓",
+            "failed": "✗", "skipped": "–",
+        }
+        parts = [
+            f"{label} {marks.get(self._postprocess_stages.get(stage, 'pending'), '○')}"
+            for stage, label in labels
+            if stage != "download" or "download" in self._postprocess_stages
+        ]
+        self.postprocess_timeline.setText("   ".join(parts))
+
+    def _finalize_postprocess_stages(self):
+        for stage, state in list(self._postprocess_stages.items()):
+            if state == "running":
+                self._postprocess_stages[stage] = "done"
+        for stage in ("verify", "repair", "extract", "move", "script"):
+            self._postprocess_stages.setdefault(stage, "skipped")
+        self._render_postprocess_timeline()
+
+    FAILURE_HINTS = (
+        ("recovery", "Try a backup server or re-download the missing parts."),
+        ("password", "Add the archive password in Settings → Post-processing."),
+        ("install 7z", "Install p7zip, unrar or unzip."),
+        ("could not move", "Check free space and permissions for the destination folder."),
+        ("missing parts", "Retry the download or use a backup server."),
+    )
+
+    def _failure_hint(self, text):
+        lower = (text or "").lower()
+        for needle, hint in self.FAILURE_HINTS:
+            if needle in lower:
+                return hint
+        return ""
+
     def _postprocess_finished(self, summary):
+        self._finalize_postprocess_stages()
+        hints = []
         for line in summary.splitlines():
             self._log(f"Post-processing: {line}")
+            hint = self._failure_hint(line)
+            if hint and hint not in hints:
+                hints.append(hint)
+        note = summary
+        if hints:
+            note += "\n\nWhat to try: " + " ".join(hints)
+        self.postprocess_note.setText(note)
 
     def _postprocess_done(self):
         if not self._finished_job("postprocess_job"):
             return
+        self.postprocess_cancel_btn.setEnabled(False)
+        self.postprocess_retry_btn.setEnabled(bool(self._last_postprocess_paths))
+        self._run_next_postprocess()
+
+    def _cancel_postprocess(self):
+        if self.postprocess_job is not None and self.postprocess_job.isRunning():
+            self.postprocess_job.cancel()
+            self._log("Cancelling post-processing…")
+            self.postprocess_cancel_btn.setEnabled(False)
+
+    def _open_postprocess_folder(self):
+        if self._last_postprocess_folder:
+            QGuiApplication.openUrl(QUrl.fromLocalFile(self._last_postprocess_folder))
+
+    def _retry_postprocess(self):
+        if not self._last_postprocess_paths:
+            return
+        if self.postprocess_job is not None and self.postprocess_job.isRunning():
+            self._log("Post-processing is already running.")
+            return
+        paths, self._last_postprocess_paths = self._last_postprocess_paths, []
+        self.postprocess_retry_btn.setEnabled(False)
+        self._postprocess_queue.append(paths)
         self._run_next_postprocess()
 
     def _health_line(self, node):
-        return f"Health: {node.health}% (sampled)<br>" if node.health >= 0 else ""
-
-    @staticmethod
-    def _file_kind(name):
-        lower = (name or "").lower()
-        if lower.endswith(".par2"):
-            return "PAR2"
-        if lower.endswith((".nfo", ".txt", ".sfv", ".md5", ".srt", ".sub")):
-            return "info"
-        return {
-            "video": "video", "audio": "audio", "image": "image",
-            "archive": "archive", "nzb": "NZB",
-        }.get(file_category(name), "file")
+        if node.health < 0:
+            return ""
+        return (
+            f'<a href="topic:retention">{self.tr("Health")}</a>: '
+            f"{node.health}% ({self.tr('sampled')})<br>"
+        )
 
     def _collection_summary(self, node):
         """A plain-English answer to "what will I get after post-processing?"."""
         kinds = {}
         for child in node.children:
-            kind = self._file_kind(child.name)
+            kind = file_role(child.name)
             kinds[kind] = kinds.get(kind, 0) + 1
-        has_archive = bool(kinds.get("archive") or kinds.get("PAR2"))
-        media = [child for child in node.children if self._file_kind(child.name) in ("video", "audio")]
+        has_archive = bool(kinds.get("Archive") or kinds.get("PAR2"))
+        media = [child for child in node.children if file_role(child.name) in ("Video", "Audio")]
         described = ", ".join(
-            f"{count} {kind} file(s)" for kind, count in sorted(kinds.items())
+            f"{count} {kind.lower()} file(s)" for kind, count in sorted(kinds.items())
         )
         summary = f"{len(node.children)} file(s), {human_size(node.size)}: {described}."
         if has_archive:
@@ -2365,7 +2899,8 @@ class MainWindow(QMainWindow):
         self._log(f"Availability: {available}/{checked} sampled parts found ({percent}%).")
         node.health_value = percent
         self.post_model.refresh_node(node)
-        self._show_node_details(node)
+        if self.detail_node is node:
+            self._show_node_details(node)
 
     def _build_downloads_tab(self):
         page = QWidget()
@@ -2436,20 +2971,60 @@ class MainWindow(QMainWindow):
         self.speed_graph = SpeedGraph()
         layout.addWidget(self.speed_graph)
 
+        postproc_box = QGroupBox("Post-processing")
+        postproc_layout = QVBoxLayout(postproc_box)
+        self.postprocess_timeline = QLabel(
+            "Idle – post-processing runs after a download batch finishes."
+        )
+        self.postprocess_timeline.setWordWrap(True)
+        self.postprocess_note = QLabel("")
+        self.postprocess_note.setWordWrap(True)
+        self.postprocess_note.setObjectName("mutedHint")
+        postproc_layout.addWidget(self.postprocess_timeline)
+        postproc_layout.addWidget(self.postprocess_note)
+        postproc_actions = QHBoxLayout()
+        self.postprocess_cancel_btn = QPushButton(self.tr("Cancel"))
+        self.postprocess_cancel_btn.setEnabled(False)
+        self.postprocess_open_btn = QPushButton(self.tr("Open folder"))
+        self.postprocess_open_btn.setEnabled(False)
+        self.postprocess_retry_btn = QPushButton(self.tr("Retry post-processing"))
+        self.postprocess_retry_btn.setEnabled(False)
+        postproc_actions.addWidget(self.postprocess_cancel_btn)
+        postproc_actions.addWidget(self.postprocess_open_btn)
+        postproc_actions.addWidget(self.postprocess_retry_btn)
+        postproc_actions.addStretch(1)
+        postproc_layout.addLayout(postproc_actions)
+        layout.addWidget(postproc_box)
+        self._postprocess_stages = {}
+        self.postprocess_cancel_btn.clicked.connect(self._cancel_postprocess)
+        self.postprocess_open_btn.clicked.connect(self._open_postprocess_folder)
+        self.postprocess_retry_btn.clicked.connect(self._retry_postprocess)
+
         servers_box = QGroupBox("Servers")
         servers_layout = QVBoxLayout(servers_box)
-        self.server_table = QTableWidget(0, 6)
+        server_head = QHBoxLayout()
+        server_head.addStretch(1)
+        self.server_diagnostics_btn = QPushButton(self.tr("Diagnostics…"))
+        self.server_diagnostics_btn.setToolTip(
+            self.tr("Per-server connections, usage and failure details")
+        )
+        server_head.addWidget(self.server_diagnostics_btn)
+        servers_layout.addLayout(server_head)
+        self.server_table = QTableWidget(0, 9)
         self.server_table.setHorizontalHeaderLabels(
-            ["Server", "Status", "Articles", "Failures", "Data", "Avg speed"]
+            ["Server", "Priority", "SSL", "Connections", "Status",
+             "Articles", "Failures", "Data", "Avg speed"]
         )
         self.server_table.verticalHeader().hide()
         self.server_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.server_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.server_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self._setup_columns(
+            self.server_table, "servers", [200, 60, 50, 90, 110, 80, 70, 90, 90]
+        )
         servers_layout.addWidget(self.server_table)
         layout.addWidget(servers_box)
         self.server_statuses = {}
         self.tabs.addTab(page, self.tr("Downloads"))
+        self.server_diagnostics_btn.clicked.connect(self._open_server_diagnostics)
 
         self.queue_pause_btn.clicked.connect(self.queue_manager.pause_all)
         self.queue_resume_btn.clicked.connect(self.queue_manager.resume_all)
@@ -2492,6 +3067,9 @@ class MainWindow(QMainWindow):
             speed = (data.get("bytes", 0) / seconds) if seconds else 0
             values = [
                 label,
+                str(entry.get("priority", 0)),
+                "yes" if entry.get("ssl", True) else "no",
+                str(entry.get("connections", 4)),
                 self.server_statuses.get(label, "idle"),
                 f"{data.get('articles', 0):,}",
                 f"{data.get('failures', 0):,}",
@@ -2500,6 +3078,16 @@ class MainWindow(QMainWindow):
             ]
             for column, value in enumerate(values):
                 self.server_table.setItem(row, column, QTableWidgetItem(value))
+
+    def _open_server_diagnostics(self):
+        dialog = ServerDiagnosticsDialog(
+            config.server_entries(self.config),
+            load_server_stats(),
+            dict(self.server_statuses),
+            self,
+        )
+        dialog.exec()
+        dialog.deleteLater()
 
     def _selected_queue_item(self):
         indexes = self.queue_table.selectionModel().selectedRows()
@@ -2512,8 +3100,17 @@ class MainWindow(QMainWindow):
 
     def _remove_selected_queue_item(self):
         item = self._selected_queue_item()
-        if item is not None:
-            self.queue_manager.remove_item(item["id"])
+        if item is None:
+            return
+        delete_file = False
+        final = item.get("final_path")
+        if final and Path(final).exists():
+            answer = QMessageBox.question(
+                self, "Remove download",
+                f"Also delete the downloaded file?\n\n{final}",
+            )
+            delete_file = answer == QMessageBox.Yes
+        self.queue_manager.remove_item(item["id"], delete_file=delete_file)
 
     def _queue_selection_changed(self, *_):
         item = self._selected_queue_item()
@@ -2919,7 +3516,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(split, 1)
         self.learning_page = page
         self.tabs.addTab(page, self.tr("Learning Center"))
-        for topic in learning.TOPICS:
+        for topic in learning.topics(self._learning_language()):
             item = QListWidgetItem(topic["title"])
             item.setData(Qt.UserRole, topic["id"])
             self.learning_topics.addItem(item)
@@ -2928,11 +3525,18 @@ class MainWindow(QMainWindow):
         self.learning_view.anchorClicked.connect(self._learning_link_clicked)
         self.learning_topics.setCurrentRow(0)
 
+    def _learning_language(self):
+        return self.config.get("language") or QLocale.system().name()
+
     def _show_learning_topic(self, row):
         if row < 0:
             return
         topic_id = self.learning_topics.item(row).data(Qt.UserRole)
-        topic = next((entry for entry in learning.TOPICS if entry["id"] == topic_id), None)
+        topic = next(
+            (entry for entry in learning.topics(self._learning_language())
+             if entry["id"] == topic_id),
+            None,
+        )
         if topic is None:
             return
         self.learning_view.setHtml(
@@ -2945,15 +3549,26 @@ class MainWindow(QMainWindow):
             item = self.learning_topics.item(row)
             item.setHidden(bool(text) and text not in item.text().lower())
 
+    def _open_learning_topic(self, topic_id):
+        self.tabs.setCurrentWidget(self.learning_page)
+        for row in range(self.learning_topics.count()):
+            if self.learning_topics.item(row).data(Qt.UserRole) == topic_id:
+                self.learning_topics.setCurrentRow(row)
+                return
+
     def _learning_link_clicked(self, url):
         if url.scheme() != "topic":
             QGuiApplication.openUrl(url)
             return
         wanted = url.path() or url.toString().split(":", 1)[-1]
-        for row in range(self.learning_topics.count()):
-            if self.learning_topics.item(row).data(Qt.UserRole) == wanted:
-                self.learning_topics.setCurrentRow(row)
-                return
+        self._open_learning_topic(wanted)
+
+    def _help_link_activated(self, link):
+        link = str(link)
+        if link.startswith("topic:"):
+            self._open_learning_topic(link.split(":", 1)[1])
+        elif link.startswith(("http://", "https://")):
+            QGuiApplication.openUrl(QUrl(link))
 
     def _build_status_bar(self):
         self.status_label = QLabel(self.tr("Ready"))
@@ -2978,10 +3593,6 @@ class MainWindow(QMainWindow):
         export_action.setShortcut("Ctrl+E")
         export_action.triggered.connect(self._export_nzb)
         file_menu.addAction(export_action)
-        post_action = QAction("Post article…", self)
-        post_action.setShortcut("Ctrl+P")
-        post_action.triggered.connect(lambda: self._open_post_dialog())
-        file_menu.addAction(post_action)
         rss_action = QAction("Check RSS feeds now", self)
         rss_action.setShortcut("F5")
         rss_action.triggered.connect(self._check_rss)
@@ -3007,6 +3618,30 @@ class MainWindow(QMainWindow):
         self.queue_action.setShortcut("Ctrl+L")
         self.queue_action.triggered.connect(self.toggle_queue)
         view_menu.addAction(self.queue_action)
+        view_menu.addSeparator()
+        layout_menu = view_menu.addMenu(self.tr("Browse layout"))
+        layout_group = QActionGroup(self)
+        layout_group.setExclusive(True)
+        self.stacked_layout_action = QAction("Posts above details (two columns)", self, checkable=True)
+        self.classic_layout_action = QAction("Details beside posts (three columns)", self, checkable=True)
+        for action, mode in (
+            (self.stacked_layout_action, "stacked"),
+            (self.classic_layout_action, "classic"),
+        ):
+            layout_group.addAction(action)
+            layout_menu.addAction(action)
+            action.triggered.connect(lambda checked=False, value=mode: self._set_browse_layout(value))
+        self._sync_layout_actions()
+        log_drawer_action = QAction("Show activity drawer", self)
+        log_drawer_action.setCheckable(True)
+        log_drawer_action.setChecked(True)
+        log_drawer_action.toggled.connect(self._set_log_drawer_expanded)
+        view_menu.addAction(log_drawer_action)
+        self.log_drawer_action = log_drawer_action
+        view_menu.addSeparator()
+        wishlist_action = QAction("Wish list…", self)
+        wishlist_action.triggered.connect(self._open_wishlist)
+        view_menu.addAction(wishlist_action)
 
         help_menu = self.menuBar().addMenu(self.tr("Help"))
         shortcuts_action = QAction("Keyboard shortcuts", self)
@@ -3021,6 +3656,9 @@ class MainWindow(QMainWindow):
             lambda: self.tabs.setCurrentWidget(self.learning_page)
         )
         help_menu.addAction(learning_action)
+        glossary_action = QAction(self.tr("Glossary"), self)
+        glossary_action.triggered.connect(lambda: self._open_learning_topic("glossary"))
+        help_menu.addAction(glossary_action)
 
         # Keep the menu bar clear on the left and place app controls at the far right.
         corner = QWidget(self.menuBar())
@@ -3194,9 +3832,17 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No group list", "Open Settings → Server and choose Download group list first.")
             self.open_settings()
             rows, updated = load_groups(self._server_key())
-        dialog = GroupDirectoryDialog(rows, updated, self)
+        dialog = GroupDirectoryDialog(
+            rows, updated, {row[0] for row in self.subscribed_groups}, self
+        )
+        dialog.subscription_toggled.connect(
+            lambda name, subscribe: (
+                self._subscribe_name(name) if subscribe else self._unsubscribe_name(name)
+            )
+        )
         dialog.exec()
         dialog.deleteLater()
+        self._load_group_cache()
 
     def _focus_search(self):
         self.global_search.setFocus()
@@ -3427,6 +4073,18 @@ class MainWindow(QMainWindow):
             self.content_split.setSizes(
                 [int(value) for value in self.config.get("content_split_stacked") or [480, 320]]
             )
+        if hasattr(self, "stacked_layout_action"):
+            self._sync_layout_actions()
+
+    def _set_browse_layout(self, mode):
+        self._apply_browse_layout(mode)
+        self.config["browse_layout"] = self._browse_layout
+        self._save_config()
+
+    def _sync_layout_actions(self):
+        stacked = (self._browse_layout or "stacked") == "stacked"
+        self.stacked_layout_action.setChecked(stacked)
+        self.classic_layout_action.setChecked(not stacked)
 
     def _save_layout(self):
         self.config["window_geometry"] = bytes(self.saveGeometry().toBase64()).decode()
@@ -3477,7 +4135,7 @@ class MainWindow(QMainWindow):
     def _stop_all_jobs(self, timeout_ms=10000):
         """Cancel everything first, then wait once. True when nothing runs."""
         for job in (self.header_job, self.article_job, self.availability_job,
-                    self.search_index_job, self.post_job):
+                    self.search_index_job, self.post_job, self.postprocess_job):
             if job and job.isRunning():
                 job.cancel()
         self.queue_manager.shutdown()

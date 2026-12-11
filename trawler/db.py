@@ -1,5 +1,6 @@
 """SQLite storage: group lists, subscriptions and cached headers."""
 import fnmatch
+import json
 import re
 import sqlite3
 import time
@@ -141,6 +142,15 @@ def db_connect():
         "created TEXT DEFAULT '')"
     )
     con.execute("CREATE INDEX IF NOT EXISTS idx_history_server ON history(server, id)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS wishlist ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT, name TEXT, group_name TEXT, "
+        "subject TEXT, size INTEGER DEFAULT 0, parts_cached INTEGER DEFAULT 0, "
+        "parts_expected INTEGER DEFAULT 0, files TEXT DEFAULT '[]', notes TEXT DEFAULT '', "
+        "category TEXT DEFAULT '', health INTEGER DEFAULT -1, newest INTEGER DEFAULT 0, "
+        "created TEXT DEFAULT '')"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_wishlist_server ON wishlist(server, id)")
     return con
 
 def save_groups(key, rows):
@@ -946,6 +956,82 @@ def clear_history(server):
     with con:
         con.execute("DELETE FROM history WHERE server = ?", (server,))
     con.close()
+
+
+# --------------------------------------------------------------------------
+# Wish list
+# --------------------------------------------------------------------------
+WISHLIST_COLUMNS = (
+    "id", "server", "name", "group_name", "subject", "size", "parts_cached",
+    "parts_expected", "files", "notes", "category", "health", "newest", "created",
+)
+
+
+def add_wishlist_item(server, name, group_name, subject, size, parts_cached,
+                      parts_expected, files, notes="", category="", newest=0):
+    con = db_connect()
+    with con:
+        cursor = con.execute(
+            "INSERT INTO wishlist(server, name, group_name, subject, size, parts_cached, "
+            "parts_expected, files, notes, category, newest, created) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                server, name, group_name, subject, int(size or 0),
+                int(parts_cached or 0), int(parts_expected or 0), json.dumps(files),
+                notes, category, int(newest or 0),
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        item_id = cursor.lastrowid
+    con.close()
+    return item_id
+
+
+def load_wishlist(server):
+    con = db_connect()
+    rows = con.execute(
+        f"SELECT {', '.join(WISHLIST_COLUMNS)} FROM wishlist WHERE server = ? ORDER BY id DESC",
+        (server,),
+    ).fetchall()
+    con.close()
+    items = []
+    for row in rows:
+        item = dict(zip(WISHLIST_COLUMNS, row))
+        try:
+            item["files"] = json.loads(item["files"] or "[]")
+        except ValueError:
+            item["files"] = []
+        items.append(item)
+    return items
+
+
+def delete_wishlist_item(item_id):
+    con = db_connect()
+    with con:
+        con.execute("DELETE FROM wishlist WHERE id = ?", (item_id,))
+    con.close()
+
+
+def update_wishlist_health(item_id, health):
+    con = db_connect()
+    with con:
+        con.execute("UPDATE wishlist SET health = ? WHERE id = ?", (int(health), item_id))
+    con.close()
+
+
+def find_newer_header(server, name, newest):
+    """The newest cached header matching a saved name, newer than ``newest``."""
+    if not name:
+        return None
+    con = db_connect()
+    row = con.execute(
+        "SELECT subject, date, timestamp, group_name FROM headers "
+        "WHERE server = ? AND subject LIKE ? ESCAPE '\\' AND timestamp > ? "
+        "ORDER BY timestamp DESC LIMIT 1",
+        (server, like_pattern(name), int(newest or 0)),
+    ).fetchone()
+    con.close()
+    return row
 
 
 def load_bandwidth_months():

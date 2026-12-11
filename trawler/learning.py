@@ -269,3 +269,232 @@ TOPICS = [
         ),
     },
 ]
+
+
+# --------------------------------------------------------------------------
+# Contextual help: short explanations used as tooltips across the UI
+# --------------------------------------------------------------------------
+CONTEXT_HELP = {
+    "collection": (
+        "A collection gathers the files of one upload. Expand it to see each file, "
+        "or open the Files tab for the manifest."
+    ),
+    "group": "The newsgroup a post came from. Indexer results are labelled 'Indexer · name'.",
+    "health": (
+        "Health: an estimate of how many required articles are available. Trawler "
+        "samples a few parts with STAT; it is a guide, not a guarantee."
+    ),
+    "retention": (
+        "Retention: how long your provider keeps articles. Older posts may be gone "
+        "even if their headers are still listed."
+    ),
+    "completion": (
+        "Completion: the percentage of the parts a post declares that Trawler has "
+        "cached. Missing parts may still be available on another server."
+    ),
+    "parts": (
+        "Parts: cached articles out of the total the post declares. A binary file is "
+        "posted as many parts, each with its own message-ID."
+    ),
+    "indexer": (
+        "Indexer: a Usenet search service that returns NZBs. Results are labelled "
+        "'Indexer · name' and are downloaded as NZB files."
+    ),
+    "header_fetching": (
+        "Header fetching downloads only a group's index cards (subject, poster, size), "
+        "never the content. Ranges keep groups with billions of articles manageable."
+    ),
+    "par2": (
+        "PAR2: recovery data posted with a file set. Trawler verifies with it and "
+        "repairs missing or damaged parts when enough recovery blocks exist."
+    ),
+    "sfv": "SFV: a checksum list used to verify files when no PAR2 set is available.",
+    "nzb": (
+        "NZB: an XML index of message-IDs. It tells Trawler exactly which articles to "
+        "fetch; it contains no content itself."
+    ),
+    "yenc": (
+        "yEnc: the common binary encoding on Usenet. Each part carries its file name, "
+        "size and CRC32 so Trawler can verify it."
+    ),
+    "message_id": "Message-ID: the globally unique name of an article. Downloads refer to it.",
+    "queue": (
+        "Queue: files waiting to download. They run in the .incomplete folder and move "
+        "to the destination when finished."
+    ),
+    "postprocessing": (
+        "Post-processing: after downloading, Trawler verifies (PAR2/SFV), repairs, "
+        "extracts archives and moves the result."
+    ),
+    "search_scope": (
+        "Search scope decides where a query looks: cached headers, subscribed groups, "
+        "the open group, or configured indexers."
+    ),
+    "wishlist": (
+        "Wish list: saved posts and collections you can download later, with notes "
+        "and categories."
+    ),
+    "min_size": "Only show posts at least this large.",
+    "max_size": "Only show posts at most this large.",
+    "max_age": "Only show posts newer than this many days.",
+    "min_completion": "Only show posts with at least this percentage of their declared parts cached.",
+    "file_type": "Filter by the kind of file in the post.",
+    "hide_seen": "Hide posts you have already marked as read.",
+    "threads": "Group text posts into reply threads.",
+    "indexer_category": "Category used for indexer searches (press Enter in the search box to run them).",
+    "post_search": "All words must match; prefix a word with - to exclude it.",
+    "show_older": (
+        "Widens the local header window. It does not fetch anything from the server."
+    ),
+    "group_articles": (
+        "The number of articles the server reports for this group. It is high minus "
+        "low, so it is an estimate."
+    ),
+    "group_description": "The server's one-line description of the group.",
+    "posting": "Whether posting is allowed, moderated or read-only.",
+    "new_count": "New articles since you last opened the group (server high-water mark).",
+    "activity": "Posts per day over the last 30 days, from cached headers.",
+    "queue_status": "queued, downloading, paused, failed or completed.",
+}
+
+
+def help_text(key):
+    return CONTEXT_HELP.get(key, "")
+
+
+# --------------------------------------------------------------------------
+# Using Trawler topics
+# --------------------------------------------------------------------------
+USING_TOPICS = [
+    {
+        "id": "using-search",
+        "title": "Using Trawler: searching and scopes",
+        "html": (
+            "<p>The search box at the top of Browse is the starting point. Choose a "
+            "<b>scope</b> first:</p>"
+            "<ul>"
+            "<li><b>All sources</b> &#8211; cached headers, and indexers when you press Enter.</li>"
+            "<li><b>Cached headers</b> &#8211; only headers already stored locally.</li>"
+            "<li><b>Subscribed groups</b> &#8211; only the groups you follow.</li>"
+            "<li><b>Selected group</b> &#8211; only the group you have open.</li>"
+            "<li><b>Indexers</b> &#8211; only configured indexers (press Enter).</li>"
+            "</ul>"
+            "<p><b>Options</b> holds Regex (treat the text as a regular expression), "
+            "Smart (understand &#8220;movies over 1 GB from last week&#8221;) and a "
+            "one-group limit. <b>Saved</b> keeps searches with a new-results badge.</p>"
+            "<p>The post filter row under the search box narrows the list further: "
+            "size, age, completion, file type, hide seen and threads. The note under "
+            "the list tells you how many cached headers matched and how many rows are "
+            "shown after grouping.</p>"
+            '<p><a href="topic:using-browse">Next: browsing and collections &#8594;</a></p>'
+        ),
+    },
+    {
+        "id": "using-browse",
+        "title": "Using Trawler: browsing and collections",
+        "html": (
+            "<p>The left panel has two tabs: <b>Discover</b> (all groups the server "
+            "carries) and <b>My Groups</b> (your subscriptions). A single click on a "
+            "subscribed group shows its cached posts; a double click opens it and lets "
+            "you choose a header range. <b>Subscribe</b>/<b>Unsubscribe</b> and the "
+            "right-click menu are the explicit actions.</p>"
+            "<p>Post rows group multipart posts into one file, and related files into "
+            "an expandable collection. The columns are subject, health, size, parts, "
+            "completion, date, poster and group.</p>"
+            "<p>Selecting a post fills the details panel: <b>Overview</b> (metadata, "
+            "posting and download options), <b>Files</b> (the manifest with archive and "
+            "PAR2 sets, extras and warnings), <b>Availability</b> (sampled health) and "
+            "<b>Article preview</b>. Right-click a post for bookmarks, tags, notes, "
+            "wish list, NZB export and the poster profile.</p>"
+            '<p><a href="topic:using-downloads">Next: downloads and the queue &#8594;</a></p>'
+        ),
+    },
+    {
+        "id": "using-downloads",
+        "title": "Using Trawler: downloads and the queue",
+        "html": (
+            "<p>Queued files appear in the strip at the bottom of Browse and in the "
+            "<b>Downloads</b> tab. There you can pause or resume everything, change "
+            "priority, reorder, retry, remove (optionally deleting the file) and clear "
+            "finished items. The speed limit and quota are on the same page.</p>"
+            "<p>After a batch finishes, the <b>Post-processing</b> box shows the "
+            "timeline: downloading, verifying, repairing, extracting, moving, script. "
+            "You can cancel it, open the folder or retry it, and common failures come "
+            "with a suggestion (backup server, archive password, missing 7z, "
+            "destination permissions).</p>"
+            "<p><b>History</b> keeps completed, failed and deleted items with their "
+            "path and error. The Servers table and <b>Diagnostics…</b> show per-server "
+            "connections, usage and failures.</p>"
+            '<p><a href="topic:using-settings">Next: settings &#8594;</a></p>'
+        ),
+    },
+    {
+        "id": "using-settings",
+        "title": "Using Trawler: settings",
+        "html": (
+            "<p><b>Settings &#8594; Preferences</b> is organised into sections:</p>"
+            "<ul>"
+            "<li><b>Servers</b> &#8211; provider accounts, backup/fill servers, priority "
+            "and connection limits; test the connection and download the group list.</li>"
+            "<li><b>Downloads</b> &#8211; destination folder, watch folder, connections "
+            "and sequential download.</li>"
+            "<li><b>Post-processing</b> &#8211; PAR2, extraction, passwords, cleanup and "
+            "a user script.</li>"
+            "<li><b>Bandwidth</b> &#8211; speed limits, schedule and monthly quota.</li>"
+            "<li><b>Indexers</b> &#8211; Newznab URLs and API keys.</li>"
+            "<li><b>RSS Feeds</b> and <b>Automation</b> &#8211; feed rules, download "
+            "windows, auto-subscribe and auto-download.</li>"
+            "<li><b>Interface</b> &#8211; theme, language, notifications and plugins.</li>"
+            "</ul>"
+            "<p>The <b>View</b> menu holds the browse layout (two or three columns), the "
+            "details panel, the activity drawer and the wish list. The first-run wizard "
+            "can fill in a provider preset, and Settings can import from SABnzbd or Pan.</p>"
+        ),
+    },
+]
+
+# Keep the glossary last.
+TOPICS = TOPICS[:-1] + USING_TOPICS + TOPICS[-1:]
+
+
+# --------------------------------------------------------------------------
+# Content translations
+# --------------------------------------------------------------------------
+# Long-form translations live in translations/learning_<code>.json as
+# {topic_id: {"title": ..., "html": ...}}. Missing topics fall back to English.
+import json
+from pathlib import Path
+
+_CONTENT_CACHE = {}
+
+
+def _content_translations(code):
+    if not code or code == "en":
+        return {}
+    if code in _CONTENT_CACHE:
+        return _CONTENT_CACHE[code]
+    path = (
+        Path(__file__).resolve().parent.parent
+        / "translations" / f"learning_{code}.json"
+    )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    _CONTENT_CACHE[code] = data
+    return data
+
+
+def topics(language=""):
+    """The topic list, with translated titles/content when available."""
+    code = (language or "").split("_")[0].split("-")[0].lower()
+    overlay = _content_translations(code)
+    result = []
+    for topic in TOPICS:
+        translated = overlay.get(topic["id"]) or {}
+        result.append(dict(
+            topic,
+            title=translated.get("title") or topic["title"],
+            html=translated.get("html") or topic["html"],
+        ))
+    return result

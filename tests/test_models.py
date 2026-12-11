@@ -196,6 +196,61 @@ class QueueModelTests(QtTestCase):
 
 
 class SummaryTests(QtTestCase):
+    @staticmethod
+    def file_node(name, size=100, parts=1, total=None):
+        node = models.PostNode("file", name)
+        node.declared_total = total or parts
+        for index in range(parts):
+            node.parts.append({
+                "bytes": size // parts, "message_id": f"<{name}-{index}>",
+            })
+        return node
+
+    def test_file_roles(self):
+        self.assertEqual(models.file_role("Movie.part01.rar"), "Archive")
+        self.assertEqual(models.file_role("Movie.par2"), "PAR2")
+        self.assertEqual(models.file_role("Movie.vol00+01.par2"), "PAR2")
+        self.assertEqual(models.file_role("Movie.nfo"), "NFO")
+        self.assertEqual(models.file_role("Movie.sfv"), "SFV")
+        self.assertEqual(models.file_role("Movie.srt"), "Subtitle")
+        self.assertEqual(models.file_role("movie.mkv"), "Video")
+        self.assertEqual(models.file_role("sample.mkv"), "Sample")
+        self.assertEqual(models.file_role("notes.txt"), "Document")
+        self.assertEqual(models.file_role("installer.iso"), "Software")
+
+    def test_analyze_collection_groups_sets_and_flags_risks(self):
+        nodes = [
+            self.file_node("Movie.part01.rar", 500),
+            self.file_node("Movie.part02.rar", 500),
+            self.file_node("Movie.par2", 10),
+            self.file_node("Movie.vol00+01.par2", 10),
+            self.file_node("Movie.nfo", 5),
+            self.file_node("Movie.sfv", 5),
+            self.file_node("Movie.srt", 5),
+            self.file_node("sample.mkv", 50),
+            self.file_node("Movie.nfo", 5),  # same name and size: duplicate
+            self.file_node("setup.exe", 50),
+            self.file_node("tiny.mkv", 10),
+            self.file_node("half.rar", 400, parts=1, total=2),  # incomplete
+        ]
+        info = models.analyze_collection(nodes)
+        self.assertEqual(len(info["archive_sets"]), 2)  # "movie" and "half"
+        movie_set = next(entry for entry in info["archive_sets"] if entry["name"] == "movie")
+        self.assertEqual(movie_set["volumes"], 2)
+        self.assertEqual(movie_set["size"], 1000)
+        self.assertEqual(len(info["par2_sets"]), 1)
+        self.assertEqual(info["par2_sets"][0]["volumes"], 2)
+        self.assertEqual(info["nfo"], ["Movie.nfo", "Movie.nfo"])
+        self.assertEqual(info["sfv"], ["Movie.sfv"])
+        self.assertEqual(info["subtitles"], ["Movie.srt"])
+        self.assertEqual(info["samples"], ["sample.mkv"])
+        self.assertEqual(info["duplicates"], ["Movie.nfo"])
+        self.assertEqual(info["incomplete"], ["half.rar"])
+        reasons = dict(info["suspicious"])
+        self.assertEqual(reasons["setup.exe"], "executable")
+        self.assertEqual(reasons["tiny.mkv"], "unusually small media file")
+        self.assertNotIn("sample.mkv", reasons)
+
     def test_post_summary_and_text(self):
         roots = models.build_post_nodes([
             header(1, '"Movie.part01.rar" yEnc (1/2)', size=100),

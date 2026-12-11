@@ -76,7 +76,7 @@ Status: complete and tested against a real provider.
 Known small items from Phase 0:
 
 - ⬜ Hide the Description column when the server only repeats the group name
-- ⬜ Show estimated article counts more clearly (counts are `high - low + 1`, not exact)
+- 🚧 Show estimated article counts more clearly (counts are `high - low + 1`, not exact) – the fetch dialog explains ranges and estimates; the group table still shows the raw count
 - ⬜ Move password storage to the system keyring (Secret Service / KWallet) with plain-file fallback
 
 ---
@@ -112,7 +112,7 @@ Known small items from Phase 0:
 - 🚧 Color coding: complete, incomplete, already downloaded, already seen (downloaded state arrives with the Phase 2 engine)
 - ✅ Selecting a header updates the right-side details panel without opening a separate window
 - ✅ Details panel shows collection metadata, file list, part counts, sizes, completion and available PAR2 information
-- ⬜ Queue the whole collection or selected files from the details panel (needs the Phase 2 download engine)
+- 🚧 Queue the whole collection or selected files from the details panel – the Download button queues the selected collection/file; the file manifest has no per-file queue action
 - ✅ Mark as read/unread; hide already seen items
 - ✅ Bookmark / star posts for later
 
@@ -176,7 +176,7 @@ Known small items from Phase 0:
 - 🚧 Detect `.par2` files in a download and prioritize them correctly (download index par2 first, extra recovery blocks only when needed) – the index is used first; fetching more recovery blocks on demand is not implemented
 - ✅ Verify with `par2` (par2cmdline or par2cmdline-turbo / multipar-equivalent)
 - 🚧 Repair automatically when blocks are missing; fetch just enough extra recovery volumes – repair works with the volumes already downloaded
-- 🚧 Clear status display: verified / repaired / unrepairable (reported in the activity console and post-processing summary)
+- ✅ Clear status display: verified / repaired / unrepairable (reported in the activity console and post-processing summary)
 
 ### 3.3 Extraction
 - ✅ Extract RAR (`unrar`/`unrar-free`/`7z`), ZIP, 7z, and split archives
@@ -264,7 +264,7 @@ remaining UI/UX work.
 - ✅ First-run wizard: pick a provider preset, enter credentials, test the connection
 - ✅ Provider presets (hostnames, SSL ports, connection limits) for popular providers
 - ✅ Settings dialog with sections: Servers, Downloads, Post-processing, Bandwidth, Indexers, Interface
-- 🚧 Localization/i18n support (pipeline, language setting and a starter German catalog; most UI strings are not wrapped yet)
+- 🚧 Localization/i18n support (language setting; de/fr/es catalogs; Learning Center content translated) – ui.py is mostly wrapped, dialogs.py is not
 - 🚧 Accessibility pass (screen reader labels, keyboard-only navigation, high contrast) – accessible names and shortcuts added, full pass pending
 - ✅ Log viewer with filtering and "copy diagnostics" for bug reports (credentials redacted)
 - 💡 Protocol inspector: raw NNTP conversation window with passwords redacted, for troubleshooting a new provider
@@ -313,15 +313,18 @@ of it is committed work.
 - ✅ Searchable topic list, cross-links between topics, and diagrams drawn as
   styled HTML (flow charts, a yEnc header example, NZB structure, retention
   timeline) so they stay crisp in both themes without image assets
-- ⬜ Contextual explanations on hover (Health, Retention, Completion, Parts,
-  Indexer, Header fetching, …)
-- ⬜ "How Usenet binaries work" short guide the first time a binary group is
-  opened (the long version of the hint already shown in the empty post list)
-- ⬜ Glossary links from technical labels in the UI
-- ⬜ Brief "Using Trawler" topics beside the Usenet explanations (search
-  scopes, filters, collections, queue and downloads, settings)
-- ⬜ Translate the Learning Center content (the tab and topic-search chrome
-  are in the de/fr/es catalogs; the articles are English-only for now)
+- ✅ Contextual explanations on hover: column headers (health, parts,
+  completion, group, posting, new count, activity) and filter widgets
+  (size, age, completion, type, hide seen, threads, indexer category)
+- ✅ "How Usenet binaries work" short guide the first time a binary group is
+  opened, linking to the Learning Center
+- ✅ Glossary links from technical labels: Health/Parts/PAR2 in the details
+  and Availability tabs open the matching topic, and Help has a Glossary
+  entry
+- ✅ Brief "Using Trawler" topics: searching and scopes, browsing and
+  collections, downloads and the queue, settings
+- ✅ Learning Center content translated into German, French and Spanish
+  (translations/learning_*.json; English remains the source and fallback)
 
 ### Browse and information hierarchy
 - ✅ Search is the starting point, with a scope selector (all sources /
@@ -342,30 +345,41 @@ of it is committed work.
   buttons/menu actions
 
 ### Details panel and previews
-- ⬜ Structure the details panel as Overview / Files / Availability / Posting /
-  Download options (answer "what am I about to download?")
-- ⬜ For binary collections show a file manifest (detected files with type and
-  size, part counts, archive relationships, NFO preview, sample image preview,
-  availability) instead of "cannot be previewed as text"
-- ⬜ Tabs for Overview / Files / Article preview
-- ⬜ Collection intelligence: flag duplicates, incomplete collections, archive
-  relationships, samples/NFO/SFV/subtitles, suspicious sizes and uncertain
-  subject parsing
+- ✅ Details panel structured as an **Overview** (with Posting and Download
+  options sections), **Files**, **Availability** and **Article preview** tabs
+- ✅ Binary collections show a file manifest (detected files with role, size,
+  cached/expected parts and state) instead of "cannot be previewed as text";
+  archive and PAR2 sets, NFO/SFV/subtitles/samples and availability are
+  summarised beside it
+- ✅ NFO/text and sample image previews for single-part files from the
+  manifest (opens in the Article preview tab)
+- ✅ Post Article tab beside Article preview: the composer is always available
+  and targets the group being browsed (the File menu entry was removed)
+- ✅ Collection intelligence: duplicates, incomplete collections, archive and
+  recovery relationships, samples/NFO/SFV/subtitles, and suspicious files
+  (executables, tiny media, oversized info files)
+- ⬜ Flag uncertain subject parsing (ambiguous file name or multipart numbers)
 
 ### Workflows
-- ⬜ Wish list / saved items: keep a collection or post with notes and
-  categories, re-check availability, detect newer postings, download later
-- ⬜ Discovery centre: group directory with description, category, activity,
-  last activity, text/binary and subscription state, plus a category browser
-  derived from descriptions and activity rather than hardcoded assumptions
-- ⬜ Multi-server diagnostics panel: connected server, encryption, active
-  connections, which server supplied which articles, whether a missing article
-  may exist elsewhere, and missing vs. auth vs. connectivity failures
-- ⬜ Download post-processing timeline (downloading → verifying → repairing →
-  extracting → moving) with plain-language failure reasons and suggestions
-- ⬜ Collapse the activity log into a bottom drawer with an attention indicator
-  (keep the copy features)
-- ⬜ Move the layout selector into the View menu (it lives in Interface today)
+- ✅ Wish list / saved items: save a collection or post with a category and
+  notes, see whether a newer posting exists in the cached headers, re-check
+  availability with STAT sampling, and download it later (View → Wish list…,
+  or right-click a post → Save to wish list)
+- ✅ Discovery centre: group directory with description, derived category,
+  article activity, latest article number, text/binary type, posting policy
+  and subscription state, plus a category filter (Discover tab → Directory)
+- ✅ Multi-server diagnostics: per-server host, SSL, priority, connections,
+  live status, articles, failures, data and average speed, with a summary of
+  primary vs. backup servers and what failures can mean (Downloads →
+  Diagnostics…)
+- ✅ Download post-processing timeline (downloading → verifying → repairing →
+  extracting → moving → script) with plain-language hints for common failures
+- ✅ Activity log collapsed into a bottom drawer with a new-message indicator
+  (the copy/clear features are kept; View → Show activity drawer)
+- ✅ Layout selector moved into the View menu (Browse layout), removed from
+  Interface settings
+- ⬜ Probe a missing article across all configured servers from the
+  diagnostics panel (fallback already retries them automatically)
 
 ### Visual design
 - 💡 A small design system: consistent colour meanings (green available, amber
@@ -475,6 +489,55 @@ worth doing before the engine grows further:
 - ⬜ Persist a batch-finished flag so post-processing can never run twice
 - ⬜ Guard the details panel when an availability result arrives for a node no longer in the model
 - ⬜ Only mark RSS items seen after a successful import decision
+
+---
+
+### Code review follow-ups (2026-12-10, second review)
+
+Implemented from an external review of queue, postproc, parsing, plugins and
+posting:
+
+- ✅ Posting: header values are stripped of CR/LF (no header injection); From
+  uses `formataddr`; binary subjects are standard `"file.bin" yEnc (n/total)`;
+  non-ASCII headers are RFC 2047 encoded; text bodies use CRLF; message-ID
+  domains come from the poster's address
+- ✅ Post-processing: PAR2 metadata (MD5 of the first 16 KiB) renames
+  obfuscated files before repair; archives are rescanned after renaming;
+  `delete_after_extract` only removes cleanly extracted sets and never after a
+  failed verification; extraction goes through a scratch folder and tracks
+  files in subfolders; tools get no stdin, a timeout, C locale and tolerant
+  decoding; the job is cancellable; PAR2 exit codes are explained; `.1`
+  repair backups are cleaned up; the user script gets the real status, a
+  timeout, its output and both `TRAWLER_*`/`TRAWLR_*` variables; batches are
+  grouped per folder; SFV/CRC verification runs when there is no PAR2
+- ✅ Parsing: release year is the last year before the quality tag and SxxEyy
+  is parsed for TV; natural-language type words only count when trailing or
+  `type:`-prefixed; new document/software/recovery categories; `(0/N)`
+  descriptor posts; `common_title` no longer returns tiny prefixes; collection
+  keys are Unicode-normalised (non-Latin names stay distinct); the regex
+  prefilter is only used for token-anchored literals
+- ✅ Plugins: hooks are staged and committed only after `register()` succeeds;
+  `SystemExit` cannot kill the app; dataclasses with postponed annotations and
+  sibling imports work; full tracebacks are logged; `enabled_plugins` limits
+  what runs and the Interface settings page has per-plugin checkboxes
+- ✅ Queue: `reload()` flushes part marks first; clearing finished items removes
+  their incomplete folders; removing an item can delete its final file;
+  `batch_finished` fires once per batch and post-processing skips paths it has
+  already handled; a failed item keeps its status when the queue pauses;
+  scheduled downloads resume automatically when the window opens; progress
+  logging is throttled to 5% steps
+
+Still open from that review:
+
+- ⬜ Posting: stream parts instead of holding the whole file (and the encoded
+  parts) in memory; speed up the pure-Python encoder
+- ⬜ Post-processing: run repair in one pass, return structured per-file
+  results, keep passwords off the command line, make 7z vs. unrar
+  configurable and add a free-space check before extraction
+- ⬜ Search syntax: phrases, OR and author:, plus removable chips for the
+  natural-language interpretation
+- ⬜ Queue: make `done_bytes` consistent between live and reloaded items
+- ⬜ Plugins: sandboxing and timeouts for hooks
 
 ---
 

@@ -89,6 +89,40 @@ class SubscriptionTests(DatabaseTestCase):
         self.assertEqual(row[7] - row[6], 0)
 
 
+class WishlistTests(DatabaseTestCase):
+    def test_add_load_update_and_delete(self):
+        item_id = db.add_wishlist_item(
+            self.key, "Movie.mkv", "alt.movies", "Movie.mkv yEnc (1/2)",
+            1000, 1, 2, [{"name": "Movie.mkv", "parts": [{"message_id": "<m1>"}]}],
+            notes="watch later", category="Movies", newest=500,
+        )
+        items = db.load_wishlist(self.key)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], item_id)
+        self.assertEqual(items[0]["category"], "Movies")
+        self.assertEqual(items[0]["files"][0]["parts"][0]["message_id"], "<m1>")
+        db.update_wishlist_health(item_id, 80)
+        self.assertEqual(db.load_wishlist(self.key)[0]["health"], 80)
+        db.delete_wishlist_item(item_id)
+        self.assertEqual(db.load_wishlist(self.key), [])
+
+    def test_wishlist_is_per_server(self):
+        other = db.server_key("other.example.com", 563)
+        db.add_wishlist_item(self.key, "A", "alt.a", "A", 1, 1, 1, [])
+        db.add_wishlist_item(other, "B", "alt.b", "B", 1, 1, 1, [])
+        self.assertEqual([item["name"] for item in db.load_wishlist(self.key)], ["A"])
+        self.assertEqual([item["name"] for item in db.load_wishlist(other)], ["B"])
+
+    def test_find_newer_header(self):
+        db.save_groups(self.key, [("alt.test", 10, "", "y", 10, 1)])
+        db.save_header_chunk(self.key, "alt.test", [record(3)], 3)
+        found = db.find_newer_header(self.key, "Subject 3", 0)
+        self.assertIsNotNone(found)
+        self.assertIn("Subject 3", found[0])
+        self.assertIsNone(db.find_newer_header(self.key, "Subject 3", 10 ** 12))
+        self.assertIsNone(db.find_newer_header(self.key, "nothing", 0))
+
+
 class HeaderCacheTests(DatabaseTestCase):
     def setUp(self):
         super().setUp()

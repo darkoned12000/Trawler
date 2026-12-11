@@ -13,11 +13,13 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -34,9 +36,11 @@ from PySide6.QtWidgets import (
 
 from . import config as app_config
 from .automation import WEEKDAYS
+from .db import delete_wishlist_item, find_newer_header, server_key, update_wishlist_health
 from .indexers import CATEGORIES as INDEXER_CATEGORIES
-from .jobs import PortScanJob, ServerJob
-from .models import FILE_TYPE_FILTERS, GroupModel, PosterModel
+from .jobs import AvailabilityJob, PortScanJob, ServerJob
+from .models import FILE_TYPE_FILTERS, PosterModel
+from .parsing import group_category, group_type
 from .postproc import find_tool
 from .utils import format_speed, human_size, redact_secrets
 
@@ -332,15 +336,39 @@ class ServerSettingsDialog(QDialog):
         language_note.setWordWrap(True)
         language_note.setObjectName("mutedHint")
         appearance_form.addRow("", language_note)
-        self.browse_layout = QComboBox()
-        self.browse_layout.addItem("Posts above details (two columns)", "stacked")
-        self.browse_layout.addItem("Details beside posts (three columns)", "classic")
-        layout_index = self.browse_layout.findData(self.config.get("browse_layout", "stacked"))
-        self.browse_layout.setCurrentIndex(max(0, layout_index))
-        appearance_form.addRow("Browse layout", self.browse_layout)
         self.notifications_enabled = QCheckBox("Desktop notifications for finished downloads and errors")
         self.notifications_enabled.setChecked(bool(self.config.get("notifications_enabled", True)))
         appearance_form.addRow("", self.notifications_enabled)
+        plugins_box = QGroupBox("Plugins")
+        plugins_layout = QVBoxLayout(plugins_box)
+        self.plugin_list = QListWidget()
+        enabled = self.config.get("enabled_plugins")
+        plugin_files = (
+            sorted(app_config.PLUGIN_DIR.glob("*.py"))
+            if app_config.PLUGIN_DIR.is_dir() else []
+        )
+        for plugin_path in plugin_files:
+            if plugin_path.name.startswith("_"):
+                continue
+            item = QListWidgetItem(plugin_path.name)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setData(Qt.UserRole, plugin_path.stem)
+            item.setCheckState(
+                Qt.Checked if enabled is None or plugin_path.stem in enabled else Qt.Unchecked
+            )
+            self.plugin_list.addItem(item)
+        if not plugin_files:
+            empty = QListWidgetItem("No plugins in the plugin folder")
+            empty.setFlags(Qt.NoItemFlags)
+            self.plugin_list.addItem(empty)
+        plugins_layout.addWidget(self.plugin_list)
+        plugins_note = QLabel(
+            "Plugins run with Trawler's full permissions. Changes apply after a restart."
+        )
+        plugins_note.setWordWrap(True)
+        plugins_note.setObjectName("mutedHint")
+        plugins_layout.addWidget(plugins_note)
+        appearance_form.addRow(plugins_box)
         note = QLabel("Theme changes apply immediately when you save these settings.")
         note.setWordWrap(True)
         appearance_form.addRow(note)
@@ -964,7 +992,11 @@ class ServerSettingsDialog(QDialog):
             "theme": self.theme.currentData() or "system",
             "language": self.language.currentData() or "",
             "notifications_enabled": self.notifications_enabled.isChecked(),
-            "browse_layout": self.browse_layout.currentData() or "stacked",
+            "enabled_plugins": [
+                self.plugin_list.item(row).data(Qt.UserRole)
+                for row in range(self.plugin_list.count())
+                if self.plugin_list.item(row).checkState() == Qt.Checked
+            ],
         }
 
     def _run_job(self, mode):
@@ -1024,48 +1056,137 @@ class ServerSettingsDialog(QDialog):
         QMessageBox.critical(self, "Connection failed", message)
 
 class GroupDirectoryDialog(QDialog):
-    """Cached server group directory; subscription management is the next slice."""
-    def __init__(self, rows, updated, parent=None):
+    """Discovery centre: browse cached groups by category, activity and status."""
+    subscription_toggled = Signal(str, bool)
+
+    HEADERS = ["Group", "Articles", "Latest", "Type", "Category",
+               "Description", "Posting", "Status"]
+
+    def __init__(self, rows, updated, subscribed=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Newsgroup directory")
-        self.resize(820, 560)
+        self.setWindowTitle("Discovery centre")
+        self.resize(1100, 640)
+        self._rows = [tuple(row) for row in rows]
+        self._subscribed = set(subscribed or ())
+        self._updated = updated
         layout = QVBoxLayout(self)
-        search_row = QHBoxLayout()
+        intro = QLabel(
+            "Browse the cached newsgroup list by category and activity. "
+            "Double-click a group to subscribe or unsubscribe."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        filter_row = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Filter groups (for example: linux or alt.binaries)...")
+        self.search.setPlaceholderText("Filter groups by name or description…")
         self.search.setClearButtonEnabled(True)
+        self.category = QComboBox()
+        self.category.addItem("All categories", "")
+        categories = sorted({
+            group_category(row[0], row[2] if len(row) > 2 else "")
+            for row in self._rows
+        })
+        for category in categories:
+            self.category.addItem(category, category)
+        self.type_filter = QComboBox()
+        self.type_filter.addItem("All types", "")
+        self.type_filter.addItem("Text groups", "Text")
+        self.type_filter.addItem("Binary groups", "Binary")
         self.hide_empty = QCheckBox("Hide empty")
-        search_row.addWidget(self.search, 1)
-        search_row.addWidget(self.hide_empty)
-        layout.addLayout(search_row)
-        self.model = GroupModel()
-        self.model.set_data(rows)
-        self.model.apply_filter("", False)
-        self.table = QTableView()
-        self.table.setModel(self.model)
-        self.table.setSortingEnabled(True)
-        self.table.setSelectionBehavior(QTableView.SelectRows)
-        self.table.setEditTriggers(QTableView.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
+        filter_row.addWidget(self.search, 1)
+        filter_row.addWidget(self.category)
+        filter_row.addWidget(self.type_filter)
+        filter_row.addWidget(self.hide_empty)
+        layout.addLayout(filter_row)
+
+        self.table = QTableWidget(0, len(self.HEADERS))
+        self.table.setHorizontalHeaderLabels(self.HEADERS)
         self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.setSelectionMode(QTableView.SingleSelection)
+        self.table.setAlternatingRowColors(True)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Interactive)
-        for column, width in enumerate([300, 90, 340, 90]):
+        header.setSectionResizeMode(5, QHeaderView.Stretch)
+        for column, width in enumerate([250, 80, 80, 60, 110, 320, 80, 90]):
             self.table.setColumnWidth(column, width)
         layout.addWidget(self.table, 1)
+
         self.count = QLabel()
-        self.count.setText(f"{len(rows):,} cached groups" + (f" · updated {updated}" if updated else ""))
         layout.addWidget(self.count)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
+
         self.search.textChanged.connect(self._filter)
+        self.category.currentIndexChanged.connect(self._filter)
+        self.type_filter.currentIndexChanged.connect(self._filter)
         self.hide_empty.toggled.connect(self._filter)
+        self.table.doubleClicked.connect(lambda index: self._toggle(index.row()))
+        self._filter()
 
     def _filter(self, *_):
-        self.model.apply_filter(self.search.text(), self.hide_empty.isChecked())
-        self.count.setText(f"Showing {self.model.rowCount():,} of {self.model.total:,} cached groups")
+        terms = self.search.text().lower().split()
+        category = self.category.currentData() or ""
+        wanted_type = self.type_filter.currentData() or ""
+        hide_empty = self.hide_empty.isChecked()
+        kept = []
+        for row in self._rows:
+            name = row[0]
+            count = row[1] if len(row) > 1 else 0
+            description = row[2] if len(row) > 2 else ""
+            posting = row[3] if len(row) > 3 else ""
+            latest = row[4] if len(row) > 4 else 0
+            if hide_empty and count <= 0:
+                continue
+            if category and group_category(name, description) != category:
+                continue
+            if wanted_type and group_type(name) != wanted_type:
+                continue
+            searchable = f"{name} {description}".lower()
+            if terms and not all(term in searchable for term in terms):
+                continue
+            kept.append((name, count, latest, description, posting))
+        posting_labels = {"y": "Allowed", "m": "Moderated", "n": "Read-only", "j": "Read-only"}
+        self.table.setRowCount(len(kept))
+        for row_index, (name, count, latest, description, posting) in enumerate(kept):
+            values = [
+                name,
+                f"{count:,}",
+                f"{latest:,}" if latest else "—",
+                group_type(name),
+                group_category(name, description),
+                description or "—",
+                posting_labels.get(posting.lower(), "Unknown"),
+                "Subscribed" if name in self._subscribed else "",
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0:
+                    item.setData(Qt.UserRole, name)
+                self.table.setItem(row_index, column, item)
+        self.count.setText(
+            f"Showing {len(kept):,} of {len(self._rows):,} cached groups"
+            + (f" · list updated {self._updated}" if self._updated else "")
+        )
+
+    def _toggle(self, row):
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        name = item.data(Qt.UserRole)
+        subscribing = name not in self._subscribed
+        if subscribing:
+            self._subscribed.add(name)
+        else:
+            self._subscribed.discard(name)
+        status = self.table.item(row, 7)
+        if status is not None:
+            status.setText("Subscribed" if subscribing else "")
+        self.subscription_toggled.emit(name, subscribing)
 
 class HeaderFetchDialog(QDialog):
     """Choose which article range to download when opening a group."""
@@ -1560,16 +1681,287 @@ class GroupDiscoveryDialog(QDialog):
             self.subscribe_requested.emit(name)
 
 
-class PostDialog(QDialog):
-    """Compose a text or binary post."""
+class ServerDiagnosticsDialog(QDialog):
+    """Per-server connection, usage and failure diagnostics."""
+    HEADERS = [
+        "Server", "Host", "Port", "SSL", "Priority", "Connections", "Enabled",
+        "Status", "Articles", "Failures", "Data", "Avg speed",
+    ]
+
+    def __init__(self, entries, stats, statuses, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Server diagnostics")
+        self.resize(1100, 460)
+        layout = QVBoxLayout(self)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.table = QTableWidget(len(entries), len(self.HEADERS))
+        self.table.setHorizontalHeaderLabels(self.HEADERS)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for row, entry in enumerate(entries):
+            label = app_config.server_label(entry)
+            key = server_key(entry.get("host", ""), int(entry.get("port", 563)))
+            data = stats.get(key, {})
+            seconds = data.get("seconds") or 0
+            speed = (data.get("bytes", 0) / seconds) if seconds else 0
+            values = [
+                label,
+                entry.get("host", ""),
+                str(entry.get("port", 563)),
+                "yes" if entry.get("ssl", True) else "no",
+                str(entry.get("priority", 0)),
+                str(entry.get("connections", 4)),
+                "yes" if entry.get("enabled", True) else "no",
+                statuses.get(label, "idle"),
+                f"{data.get('articles', 0):,}",
+                f"{data.get('failures', 0):,}",
+                human_size(data.get("bytes", 0)),
+                format_speed(speed) if speed else "—",
+            ]
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(value))
+        layout.addWidget(self.table, 1)
+
+        primary = next(
+            (
+                entry for entry in entries
+                if entry.get("enabled", True) and int(entry.get("priority", 0)) == 0
+            ),
+            entries[0] if entries else {},
+        )
+        backups = [entry for entry in entries if entry is not primary]
+        self.summary.setText(
+            f"<p><b>Primary:</b> {html.escape(app_config.server_label(primary))}"
+            + (f" · <b>Backup/fill servers:</b> {len(backups)}" if backups else "")
+            + "</p><p>Missing articles are retried on lower-priority servers "
+            "automatically, and the article counts are attributed to the server "
+            "that delivered them. Failures can mean the article is missing "
+            "everywhere, an authentication problem, or a connectivity problem.</p>"
+        )
+
+        actions = QHBoxLayout()
+        copy_btn = QPushButton("Copy diagnostics")
+        copy_btn.clicked.connect(self._copy)
+        actions.addWidget(copy_btn)
+        actions.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        actions.addWidget(buttons)
+        layout.addLayout(actions)
+
+    def _copy(self):
+        lines = [self.summary.text()]
+        lines.append("\t".join(self.HEADERS))
+        for row in range(self.table.rowCount()):
+            lines.append("\t".join(
+                (self.table.item(row, column).text() if self.table.item(row, column) else "")
+                for column in range(self.table.columnCount())
+            ))
+        QGuiApplication.clipboard().setText("\n".join(lines))
+
+
+class WishlistItemDialog(QDialog):
+    """Category and notes for a new wish-list entry."""
+
+    def __init__(self, name, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Save to wish list")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        title = QLabel(f"<b>{html.escape(name)}</b>")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+        form = QFormLayout()
+        self.category = QLineEdit()
+        self.category.setPlaceholderText("For example: Movies, To watch, Research")
+        self.notes = QPlainTextEdit()
+        self.notes.setPlaceholderText("Why is this interesting? Anything to remember?")
+        self.notes.setMaximumHeight(110)
+        form.addRow("Category", self.category)
+        form.addRow("Notes", self.notes)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def values(self):
+        return self.category.text().strip(), self.notes.toPlainText().strip()
+
+
+class WishlistDialog(QDialog):
+    """Saved posts and collections: download later, re-check, remove."""
+    download_requested = Signal(dict)
+
+    HEADERS = ["Name", "Category", "Size", "Parts", "Health", "Added", "Newer", "Notes"]
+
+    def __init__(self, items, config_data, server, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Wish list")
+        self.resize(1000, 520)
+        self.items = list(items)
+        self.config = dict(config_data or {})
+        self.server = server
+        self.availability_job = None
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Posts and collections kept for later. Download them when you are ready, "
+            "re-check whether they are still available, or remove them."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.table = QTableWidget(0, len(self.HEADERS))
+        self.table.setHorizontalHeaderLabels(self.HEADERS)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.setSelectionMode(QTableView.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(7, QHeaderView.Stretch)
+        for column, width in enumerate([240, 90, 80, 70, 60, 130, 55, 200]):
+            self.table.setColumnWidth(column, width)
+        layout.addWidget(self.table, 1)
+        self.status = QLabel("")
+        self.status.setObjectName("mutedHint")
+        layout.addWidget(self.status)
+        actions = QHBoxLayout()
+        self.download_btn = QPushButton("Download")
+        self.check_btn = QPushButton("Check availability")
+        self.remove_btn = QPushButton("Remove")
+        actions.addWidget(self.download_btn)
+        actions.addWidget(self.check_btn)
+        actions.addWidget(self.remove_btn)
+        actions.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        actions.addWidget(buttons)
+        layout.addLayout(actions)
+        self.download_btn.clicked.connect(self._download)
+        self.check_btn.clicked.connect(self._check)
+        self.remove_btn.clicked.connect(self._remove)
+        self.table.doubleClicked.connect(lambda _index: self._download())
+        self._fill()
+
+    def _fill(self):
+        self.table.setRowCount(len(self.items))
+        for row, item in enumerate(self.items):
+            newer = find_newer_header(self.server, item["name"], item.get("newest", 0))
+            health = f"{item['health']}%" if item.get("health", -1) >= 0 else "—"
+            values = [
+                item["name"],
+                item.get("category") or "—",
+                human_size(item.get("size", 0)),
+                f"{item.get('parts_cached', 0):,}/{item.get('parts_expected', 0):,}",
+                health,
+                item.get("created", ""),
+                "Yes" if newer else "",
+                item.get("notes") or "",
+            ]
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                if column == 6 and newer:
+                    cell.setToolTip(
+                        f"{newer[0]}\n{newer[1]}\n{newer[3]}"
+                    )
+                if column == 0:
+                    cell.setToolTip(item.get("group_name") or "")
+                self.table.setItem(row, column, cell)
+        self.status.setText(f"{len(self.items):,} saved item(s)")
+
+    def _selected_item(self):
+        rows = self.table.selectionModel().selectedRows()
+        return self.items[rows[0].row()] if rows else None
+
+    def _download(self):
+        item = self._selected_item()
+        if item is not None:
+            self.download_requested.emit(item)
+
+    def _remove(self):
+        item = self._selected_item()
+        if item is None:
+            return
+        delete_wishlist_item(item["id"])
+        self.items = [entry for entry in self.items if entry["id"] != item["id"]]
+        self._fill()
+
+    def _check(self):
+        item = self._selected_item()
+        if item is None:
+            return
+        if self.availability_job is not None and self.availability_job.isRunning():
+            self.status.setText("An availability check is already running.")
+            return
+        message_ids = [
+            part["message_id"]
+            for file in item.get("files", [])
+            for part in file.get("parts", [])
+            if part.get("message_id")
+        ]
+        if not message_ids:
+            self.status.setText("This item has no message-IDs to check.")
+            return
+        if len(message_ids) > 10:
+            step = len(message_ids) / 10
+            message_ids = [message_ids[int(index * step)] for index in range(10)]
+        self.status.setText(f"Checking {len(message_ids)} sampled part(s)…")
+        self.check_btn.setEnabled(False)
+        self.availability_job = AvailabilityJob(self.config, message_ids, self)
+        self.availability_job.progress.connect(
+            lambda done, total, message: self.status.setText(message)
+        )
+        self.availability_job.finished_ok.connect(
+            lambda available, checked, missing, saved=item: self._health_done(
+                saved, available, checked
+            )
+        )
+        self.availability_job.failed.connect(self._health_failed)
+        self.availability_job.cancelled.connect(lambda message: self.status.setText(message))
+        self.availability_job.finished.connect(self._health_finished)
+        self.availability_job.start()
+
+    def _health_done(self, item, available, checked):
+        percent = round(100 * available / checked) if checked else 0
+        item["health"] = percent
+        update_wishlist_health(item["id"], percent)
+        self.status.setText(
+            f"Availability: {available}/{checked} sampled parts found ({percent}%)."
+        )
+        self._fill()
+
+    def _health_failed(self, message):
+        self.status.setText(f"Availability check failed: {message}")
+
+    def _health_finished(self):
+        self.check_btn.setEnabled(True)
+
+    def closeEvent(self, event):
+        if self.availability_job is not None and self.availability_job.isRunning():
+            self.availability_job.cancel()
+            self.availability_job.wait(3000)
+        super().closeEvent(event)
+
+
+class PostComposer(QWidget):
+    """Fields for composing a text or binary post.
+
+    Shared by the modal PostDialog and the Post Article tab in Browse.
+    """
 
     def __init__(self, config_data, default_group="", parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Post to Usenet")
-        self.setMinimumSize(720, 620)
         self.reply_references = ""
         identity = config_data.get("posting_identity") or {}
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         form = QFormLayout()
         self.poster_name = QLineEdit(identity.get("name", ""))
         self.poster_email = QLineEdit(identity.get("email", ""))
@@ -1619,14 +2011,13 @@ class PostDialog(QDialog):
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("Post")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
         self.kind.currentIndexChanged.connect(self._kind_changed)
         self.file_browse.clicked.connect(self._choose_file)
         self._kind_changed()
+
+    def set_default_group(self, group):
+        if group:
+            self.groups.setText(group)
 
     def _kind_changed(self, *_):
         is_file = self.kind.currentData() == "file"
@@ -1658,15 +2049,48 @@ class PostDialog(QDialog):
             "references": self.reply_references,
         }
 
-    def accept(self):
+    def validate(self):
+        """Return (error message, request); the message is empty when valid."""
         post = self.get_post()
         if not post["groups"]:
-            self.status.setText("Enter at least one newsgroup.")
-            return
+            return "Enter at least one newsgroup.", post
         if not post["subject"]:
-            self.status.setText("Enter a subject.")
-            return
+            return "Enter a subject.", post
         if post["kind"] == "file" and not Path(post["file"]).is_file():
-            self.status.setText("Choose an existing file to post.")
+            return "Choose an existing file to post.", post
+        return "", post
+
+    def clear(self):
+        self.subject.clear()
+        self.body.clear()
+        self.file_path.clear()
+        self.kind.setCurrentIndex(0)
+        self.reply_references = ""
+        self.status.clear()
+
+
+class PostDialog(QDialog):
+    """Compose a text or binary post (a modal wrapper around PostComposer)."""
+
+    def __init__(self, config_data, default_group="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Post to Usenet")
+        self.setMinimumSize(720, 620)
+        layout = QVBoxLayout(self)
+        self.composer = PostComposer(config_data, default_group, self)
+        layout.addWidget(self.composer, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Post")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_post(self):
+        return self.composer.get_post()
+
+    def accept(self):
+        error, _post = self.composer.validate()
+        if error:
+            self.composer.status.setText(error)
             return
         super().accept()

@@ -40,10 +40,16 @@ class QueueManager(QObject):
         self._pending_parts = []
         self._consecutive_failures = 0
         self._last_sample = {}
+        self._last_progress = {}
+        self._finished_batches = set()
+        self._schedule_waiting = False
         self.speed_history = []
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._sample)
+        self._schedule_timer = QTimer(self)
+        self._schedule_timer.setInterval(60_000)
+        self._schedule_timer.timeout.connect(self._maybe_start)
         self.reload()
 
     # -- lifecycle ---------------------------------------------------------
@@ -84,6 +90,7 @@ class QueueManager(QObject):
 
     # -- loading -----------------------------------------------------------
     def reload(self):
+        self._flush_parts()
         active = self._active_item()
         live = {}
         if active is not None:
@@ -164,9 +171,19 @@ class QueueManager(QObject):
     def _maybe_start(self):
         while True:
             if self.job is not None or self._paused_all:
+                self._schedule_timer.stop()
                 return
             if not download_window(self.config):
+                if any(item["status"] == "queued" for item in self.items):
+                    if not self._schedule_waiting:
+                        self._schedule_waiting = True
+                        self.log.emit(
+                            "Outside the download window; queued downloads will resume automatically."
+                        )
+                    self._schedule_timer.start()
                 return
+            self._schedule_waiting = False
+            self._schedule_timer.stop()
             item = next(
                 (candidate for candidate in self.items if candidate["status"] == "queued"), None
             )
@@ -240,13 +257,21 @@ class QueueManager(QObject):
             return
         if not any(item.get("batch") == batch for item in self.items):
             return
-        if db.queue_batch_pending(self.server, batch) == 0:
+        if db.queue_batch_pending(self.server, batch) == 0 and batch not in self._finished_batches:
+            self._finished_batches.add(batch)
             self.batch_finished.emit(batch)
 
     # -- job signals -------------------------------------------------------
     def _on_progress(self, done, total, message):
+        # sender() is only reliable for bound-method slots; a lambda slot
+        # would silently disable this stale-signal guard.
         if self.sender() is not self.job:
             return
+        if total:
+            bucket = int(5 * done / total)
+            if self._last_progress.get(self.active_id) == bucket and done < total:
+                return
+            self._last_progress[self.active_id] = bucket
         self.log.emit(message)
 
     def _on_file_named(self, name):
@@ -436,7 +461,8 @@ class QueueManager(QObject):
 
     def _pause_active(self, message=None):
         item = self._active_item()
-        if item is None or self.job is None:
+        # A failure has already set the real status; pausing must not hide it.
+        if item is None or self.job is None or item["status"] != "downloading":
             return
         db.queue_update(item["id"], status="paused")
         item["status"] = "paused"
@@ -484,14 +510,7 @@ class QueueManager(QObject):
         self.items_changed.emit()
         self._maybe_start()
 
-    def remove_item(self, item_id):
-        item = self._item(item_id)
-        if item is None:
-            return
-        if item_id == self.active_id and self.job is not None:
-            self.job.cancel()
-            self.active_id = None
-        db.queue_delete(item_id)
+    def _cleanup_paths(self, item, delete_file=False):
         try:
             temp = Path(item["temp_path"])
             if temp.exists():
@@ -499,6 +518,22 @@ class QueueManager(QObject):
             temp.parent.rmdir()
         except OSError:
             pass
+        final = item.get("final_path")
+        if delete_file and final:
+            try:
+                Path(final).unlink()
+            except OSError:
+                pass
+
+    def remove_item(self, item_id, delete_file=False):
+        item = self._item(item_id)
+        if item is None:
+            return
+        if item_id == self.active_id and self.job is not None:
+            self.job.cancel()
+            self.active_id = None
+        db.queue_delete(item_id)
+        self._cleanup_paths(item, delete_file=delete_file)
         self.items = [other for other in self.items if other["id"] != item_id]
         db.add_history(
             self.server, item["name"], item.get("group_name", ""), item["total_bytes"],
@@ -523,6 +558,7 @@ class QueueManager(QObject):
             except OSError:
                 pass
         db.queue_update(item_id, status="queued", error="", final_path="")
+        self._finished_batches.discard(item.get("batch"))
         item["status"] = "queued"
         item["error"] = ""
         item["final_path"] = ""
@@ -554,7 +590,12 @@ class QueueManager(QObject):
         self.reload()
 
     def clear_finished(self):
+        finished = [
+            item for item in self.items if item["status"] in ("completed", "failed")
+        ]
         count = db.queue_delete_finished(self.server)
+        for item in finished:
+            self._cleanup_paths(item)
         if count:
             self.log.emit(f"Cleared {count:,} finished queue item(s).")
             self.reload()

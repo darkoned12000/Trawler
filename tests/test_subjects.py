@@ -57,14 +57,84 @@ class FileCategoryTests(unittest.TestCase):
             "x.flac": "audio",
             "x.jpg": "image",
             "x.rar": "archive",
-            "x.par2": "archive",
-            "x.vol01+02.par2": "archive",
+            "x.par2": "recovery",
+            "x.vol01+02.par2": "recovery",
             "x.nzb": "nzb",
-            "x.txt": "other",
+            "x.txt": "document",
+            "x.epub": "document",
+            "x.iso": "software",
         }
         for name, expected in cases.items():
             with self.subTest(name=name):
                 self.assertEqual(parsing.file_category(name), expected)
+
+
+class GroupCategoryTests(unittest.TestCase):
+    def test_categories_from_names_and_descriptions(self):
+        cases = {
+            "alt.binaries.movies": "Movies & TV",
+            "alt.binaries.sounds.mp3": "Music",
+            "alt.binaries.games": "Games",
+            "alt.binaries.warez": "Software",
+            "comp.lang.python": "Computers",
+            "sci.physics": "Science",
+            "rec.arts.books": "Books",
+            "alt.binaries.pictures": "Photography",
+            "alt.binaries.pizza": "Binaries",
+            "talk.politics.misc": "Discussion",
+            "example.unknown": "Other",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(parsing.group_category(name), expected)
+
+    def test_description_is_considered(self):
+        self.assertEqual(
+            parsing.group_category("alt.example", "A group about vintage films"),
+            "Movies & TV",
+        )
+
+    def test_group_type(self):
+        self.assertEqual(parsing.group_type("alt.binaries.pizza"), "Binary")
+        self.assertEqual(parsing.group_type("comp.lang.python"), "Text")
+
+
+class MetadataAndCollectionTests(unittest.TestCase):
+    def test_release_metadata_uses_the_year_before_the_quality_tag(self):
+        self.assertEqual(
+            parsing.release_metadata("Blade.Runner.2049.2017.1080p.BluRay.x264.mkv"),
+            {"title": "Blade Runner 2049", "year": 2017, "season": 0, "episode": 0},
+        )
+        self.assertEqual(
+            parsing.release_metadata("2001.A.Space.Odyssey.1968.1080p.mkv"),
+            {"title": "2001 A Space Odyssey", "year": 1968, "season": 0, "episode": 0},
+        )
+
+    def test_release_metadata_parses_tv_episodes(self):
+        metadata = parsing.release_metadata("Show.Name.S02E05.1080p.WEB-DL.mkv")
+        self.assertEqual(metadata["title"], "Show Name")
+        self.assertEqual((metadata["season"], metadata["episode"]), (2, 5))
+
+    def test_natural_query_only_treats_trailing_type_words_as_filters(self):
+        self.assertEqual(parsing.parse_natural_query("The Show Must Go On")["file_type"], "")
+        self.assertEqual(parsing.parse_natural_query("Music Man")["file_type"], "")
+        self.assertEqual(parsing.parse_natural_query("movie type:audio")["file_type"], "audio")
+        self.assertEqual(parsing.parse_natural_query("holiday movie")["file_type"], "video")
+
+    def test_collection_base_keeps_non_latin_names_distinct(self):
+        japanese = parsing.collection_base("日本語ファイル.rar")
+        russian = parsing.collection_base("русский.файл.rar")
+        self.assertNotEqual(japanese, "")
+        self.assertNotEqual(russian, "")
+        self.assertNotEqual(japanese, russian)
+
+    def test_common_title_avoids_tiny_prefixes(self):
+        self.assertEqual(parsing.common_title(["abc-one.mkv", "abc-two.mkv"]), "abc")
+        self.assertEqual(parsing.common_title(["ab-one.mkv", "ab-two.mkv"]), "2 files")
+
+    def test_zero_part_descriptor_is_recognised(self):
+        parsed = parsing.parse_subject("descriptor.bin (0/50)")
+        self.assertEqual((parsed["part"], parsed["total"]), (0, 50))
 
 
 class SearchQueryTests(unittest.TestCase):
@@ -86,18 +156,23 @@ class SearchHelperTests(unittest.TestCase):
     def test_release_metadata(self):
         self.assertEqual(
             parsing.release_metadata("Some.Movie.2018.1080p.BluRay.x264-GRP.mkv"),
-            {"title": "Some Movie", "year": 2018},
+            {"title": "Some Movie", "year": 2018, "season": 0, "episode": 0},
         )
         self.assertEqual(
-            parsing.release_metadata("No.Year.Here.rar"), {"title": "No Year Here", "year": 0}
+            parsing.release_metadata("No.Year.Here.rar"),
+            {"title": "No Year Here", "year": 0, "season": 0, "episode": 0},
         )
-        self.assertEqual(parsing.release_metadata("file"), {"title": "file", "year": 0})
+        self.assertEqual(parsing.release_metadata("file"),
+            {"title": "file", "year": 0, "season": 0, "episode": 0},)
         self.assertEqual(
-            parsing.release_metadata("Show.S02E05.720p.mkv"), {"title": "Show S02E05", "year": 0}
+            parsing.release_metadata("Show.S02E05.720p.mkv"),
+            {"title": "Show", "year": 0, "season": 2, "episode": 5},
         )
 
     def test_longest_literal(self):
-        self.assertEqual(parsing.longest_literal("linux.*iso"), "linux")
+        self.assertEqual(parsing.longest_literal("linux.*iso"), "")
+        self.assertEqual(parsing.longest_literal("^linux.*iso"), "linux")
+        self.assertEqual(parsing.longest_literal(r"\blinux.*iso"), "linux")
         self.assertEqual(parsing.longest_literal(r"\d+\.mkv"), "mkv")
         self.assertEqual(parsing.longest_literal("foo|bar"), "")
         self.assertEqual(parsing.longest_literal("[0-9]+"), "")

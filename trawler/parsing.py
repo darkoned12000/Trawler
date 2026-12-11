@@ -1,6 +1,7 @@
 """Subject, collection and file-type parsing."""
 import os
 import re
+import unicodedata
 
 PART_RE = re.compile(r"\(\s*(\d+)\s*/\s*(\d+)\s*\)")
 
@@ -28,17 +29,26 @@ AUDIO_EXTENSIONS = {"mp3", "flac", "ogg", "m4a", "aac", "wav", "wma", "opus", "m
 
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "svg"}
 
-ARCHIVE_EXTENSIONS = {"rar", "zip", "7z", "tar", "gz", "bz2", "xz", "zst", "par2"}
+ARCHIVE_EXTENSIONS = {"rar", "zip", "7z", "tar", "gz", "bz2", "xz", "zst"}
+
+DOCUMENT_EXTENSIONS = {
+    "pdf", "epub", "mobi", "azw", "azw3", "djvu", "doc", "docx", "rtf", "odt", "md", "txt",
+}
+
+SOFTWARE_EXTENSIONS = {
+    "exe", "msi", "deb", "rpm", "appimage", "dmg", "pkg", "apk", "jar", "iso", "img",
+}
 
 def collection_base(name):
     """A stable key used to gather related files (name.rar, name.par2, name.vol01+02.par2)."""
-    value = (name or "").strip().lower()
+    value = unicodedata.normalize("NFKC", (name or "").strip()).casefold()
     # Duplicate suffixes like " (1)" / " (12)" from saved posts are not part of
     # the release name; a 4-digit "(2024)" is (a year), so only strip 1-3 digits.
     value = re.sub(r"\s*\(\d{1,3}\)\s*$", "", value)
     value = SPLIT_SUFFIX_RE.sub("", value)
     value = BASE_EXT_RE.sub("", value)
-    value = re.sub(r"[^a-z0-9]+", ".", value).strip(".")
+    # Unicode-aware: non-Latin names must not collapse into one empty key.
+    value = re.sub(r"[\W_]+", ".", value).strip(".")
     return value
 
 def file_category(name):
@@ -46,13 +56,19 @@ def file_category(name):
     extension = lower.rsplit(".", 1)[-1] if "." in lower else ""
     if extension == "nzb":
         return "nzb"
+    if extension == "par2" or re.search(r"\.vol\d+[+\-]\d+\.par2$", lower):
+        return "recovery"
     if extension in VIDEO_EXTENSIONS:
         return "video"
     if extension in AUDIO_EXTENSIONS:
         return "audio"
     if extension in IMAGE_EXTENSIONS:
         return "image"
-    if extension in ARCHIVE_EXTENSIONS or re.search(r"\.(r\d{2}|vol\d+[+\-]\d+\.par2|\d{3})$", lower):
+    if extension in DOCUMENT_EXTENSIONS:
+        return "document"
+    if extension in SOFTWARE_EXTENSIONS:
+        return "software"
+    if extension in ARCHIVE_EXTENSIONS or re.search(r"\.(r\d{2}|\d{3})$", lower):
         return "archive"
     return "other"
 
@@ -77,7 +93,7 @@ def parse_subject(subject):
     if part_matches:
         last = part_matches[-1]
         candidate_part, candidate_total = int(last.group(1)), int(last.group(2))
-        if 1 <= candidate_part <= candidate_total <= 1_000_000:
+        if candidate_total and 0 <= candidate_part <= candidate_total <= 1_000_000:
             part, total = candidate_part, candidate_total
             text = text[:last.start()] + " " + text[last.end():]
 
@@ -115,7 +131,10 @@ def common_title(names):
     if cut >= 3:
         prefix = prefix[:cut]
     prefix = prefix.rstrip(" ._-")
-    return prefix or f"{len(names)} files"
+    # A one- or two-character prefix is not a useful collection title.
+    if len(prefix) < 3:
+        return f"{len(names)} files"
+    return prefix
 
 def parse_search_query(text):
     """All words must match; words prefixed with '-' are exclusions."""
@@ -162,43 +181,75 @@ SIZE_UNITS = {"kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4}
 AGE_UNITS_DAYS = {"hour": 1 / 24, "day": 1, "week": 7, "month": 30, "year": 365}
 
 
+SEASON_EPISODE_RE = re.compile(r"\bS(\d{1,2})E(\d{1,3})\b", re.I)
+
+
 def release_metadata(name):
-    """Guess a release's title and year from a file name.
+    """Guess a release's title, year, season and episode from a file name.
 
     'Some.Movie.2018.1080p.BluRay.x264-GRP.mkv' -> title 'Some Movie', year 2018.
+    'Blade.Runner.2049.2017.1080p' -> title 'Blade Runner 2049', year 2017.
+    'Show.S02E05.1080p' -> title 'Show', season 2, episode 5.
     """
     value = MEDIA_EXT_RE.sub("", (name or "").strip())
-    year = 0
-    match = YEAR_RE.search(value)
-    if match:
-        year = int(match.group(1))
-        value = value[:match.start()]
     quality = QUALITY_RE.search(value)
-    if quality:
-        value = value[:quality.start()]
-    title = re.sub(r"[._]+", " ", value)
+    head = value[:quality.start()] if quality else value
+    # The last year before the first quality tag is the release year:
+    # "Blade.Runner.2049.2017" is the 2017 film, not one set in 2049.
+    years = list(YEAR_RE.finditer(head))
+    year = int(years[-1].group(1)) if years else 0
+    if years:
+        head = head[:years[-1].start()]
+    season = episode = 0
+    show = SEASON_EPISODE_RE.search(head)
+    if show:
+        season, episode = int(show.group(1)), int(show.group(2))
+        head = head[:show.start()] + " " + head[show.end():]
+    title = re.sub(r"[._]+", " ", head)
     title = re.sub(r"\s*-\s*$", "", title).strip(" -")
-    return {"title": re.sub(r"\s+", " ", title), "year": year}
+    return {
+        "title": re.sub(r"\s+", " ", title),
+        "year": year,
+        "season": season,
+        "episode": episode,
+    }
 
 
 def longest_literal(pattern):
-    """Longest guaranteed-literal word in a regex, usable as an FTS prefilter.
+    """Longest literal that is safe to use as an FTS prefix prefilter.
 
-    Conservative: returns "" when alternation or classes make it ambiguous,
-    and ignores runs followed by a quantifier.
+    A literal is only safe when it is anchored to a token boundary: after
+    ``^``, after ``\\b``, or after a literal separator. An unanchored literal
+    such as ``264`` can match inside ``x264``, which an FTS prefix query would
+    miss, so it is not returned.
     """
     pattern = pattern or ""
     if "|" in pattern:
         return ""
     best = ""
     current = []
+    run_start = 0
     index = 0
     in_class = False
+
+    def safe_start(start):
+        if start == 0:
+            return False
+        if pattern[start - 1] == "^":
+            return start == 1
+        if start >= 2 and pattern[start - 2:start] == r"\b":
+            return True
+        if pattern[start - 1] in " ._-/(:,;":
+            return True
+        if start >= 2 and pattern[start - 2] == "\\" and pattern[start - 1] in "._-/: ":
+            return True
+        return False
 
     def flush(following):
         nonlocal best, current
         run = "".join(current)
-        if run and following not in ("?", "*", "{") and len(run) > len(best):
+        if (run and following not in ("?", "*", "{") and len(run) > len(best)
+                and safe_start(run_start)):
             best = run
         current = []
 
@@ -222,6 +273,8 @@ def longest_literal(pattern):
             index += 2
             continue
         if char.isalnum():
+            if not current:
+                run_start = index
             current.append(char)
         else:
             flush(char)
@@ -255,10 +308,55 @@ def parse_natural_query(text):
         days = max(1, round(count * AGE_UNITS_DAYS[match.group(2).lower()]))
         result["max_age_days"] = max(result["max_age_days"], days)
     leftover = AGE_TOKEN_RE.sub(" ", leftover)
-    lower = leftover.lower()
+    lower = leftover.lower().strip()
     for kind, words in TYPE_WORDS.items():
-        if any(re.search(rf"\b{word}\b", lower) for word in words):
+        # Only a trailing word or an explicit "type:word" is a filter; a word
+        # in the middle ("The Show Must Go On") is just search text.
+        if any(
+            re.search(rf"\btype:\s*{re.escape(word)}\b", lower)
+            or re.search(rf"\b{re.escape(word)}\s*$", lower)
+            for word in words
+        ):
             result["file_type"] = kind
             break
     result["text"] = re.sub(r"\s+", " ", leftover).strip()
     return result
+
+
+GROUP_CATEGORIES = (
+    "Movies & TV", "Music", "Games", "Software", "Computers", "Science",
+    "Books", "Photography", "Discussion", "Binaries", "Other",
+)
+
+_GROUP_KEYWORDS = (
+    ("Movies & TV", ("movie", "movies", "film", "cinema", "television", "tv.", "video",
+                     "dvd", "bluray", "blu-ray", "hdtv", "multimedia")),
+    ("Music", ("music", "audio", "mp3", "flac", "concert", "sound")),
+    ("Games", ("game", "games", "gaming", "console")),
+    ("Software", ("software", "warez", "apps", "application", "program")),
+    ("Science", ("science", "physics", "chemistry", "biology", "astronomy", "space", "math")),
+    ("Books", ("book", "books", "ebook", "literature", "library", "comics")),
+    ("Photography", ("picture", "pictures", "photo", "photography", "image", "images",
+                     "wallpaper")),
+    ("Computers", ("comp.", "computer", "computers", "programming", "linux", "unix",
+                   "windows", "mac", "python", "dev", "os.")),
+    ("Discussion", ("talk", "discuss", "discussion", "chat", "general", "misc", "politics",
+                    "religion")),
+)
+
+
+def group_category(name, description=""):
+    """A discovery category for a newsgroup, from its name and description."""
+    text = f"{name or ''} {description or ''}".lower()
+    for category, keywords in _GROUP_KEYWORDS:
+        if any(keyword in text for keyword in keywords):
+            return category
+    if "binaries" in text or "binary" in text:
+        return "Binaries"
+    return "Other"
+
+
+def group_type(name):
+    """'Binary' for file-sharing groups, 'Text' for discussion groups."""
+    lower = (name or "").lower()
+    return "Binary" if ("binaries" in lower or "binary" in lower) else "Text"

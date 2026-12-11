@@ -46,6 +46,69 @@ class ArticleBuilderTests(unittest.TestCase):
         self.assertEqual(entry["filename"], "f.bin")
         self.assertEqual([s["message_id"] for s in entry["segments"]], ["<a>", "<b>"])
         self.assertEqual(entry["segments"][1]["number"], 2)
+        self.assertEqual(
+            posting.nzb_entries({"email": "a@b"}, "", ["g"], articles, "f.bin")["subject"],
+            '"f.bin" yEnc',
+        )
+
+    def test_header_values_cannot_inject_headers(self):
+        _msgid, article = posting.build_text_article(
+            {"name": "Alice", "email": "alice@example.com"},
+            "Hello\r\nBcc: evil@example.com", "Body", ["alt.test\r\nX-Evil: 1"],
+        )
+        message = message_from_bytes(article)
+        self.assertIsNone(message["Bcc"])
+        self.assertIsNone(message["X-Evil"])
+        self.assertEqual(message["Subject"], "Hello Bcc: evil@example.com")
+        self.assertEqual(message["Newsgroups"], "alt.test X-Evil: 1")
+
+    def test_from_uses_a_valid_address_with_commas(self):
+        _msgid, article = posting.build_text_article(
+            {"name": "Doe, John", "email": "john@example.com"},
+            "Subject", "Body", ["alt.test"],
+        )
+        from email.utils import getaddresses
+        self.assertEqual(
+            getaddresses([message_from_bytes(article)["From"]]),
+            [("Doe, John", "john@example.com")],
+        )
+
+    def test_non_ascii_subject_is_encoded(self):
+        from email import policy
+        _msgid, article = posting.build_text_article(
+            {"email": "a@b"}, "Grüße aus Köln – Pizza", "Body", ["alt.test"],
+        )
+        self.assertEqual(
+            message_from_bytes(article, policy=policy.default)["Subject"],
+            "Grüße aus Köln – Pizza",
+        )
+        self.assertTrue(article.isascii() and b"=?utf-8?" in article)
+
+    def test_text_body_uses_crlf(self):
+        _msgid, article = posting.build_text_article(
+            {"email": "a@b"}, "Subject", "line one\nline two", ["alt.test"],
+        )
+        body = article.split(b"\r\n\r\n", 1)[1]
+        self.assertEqual(body, b"line one\r\nline two")
+
+    def test_message_id_uses_the_poster_domain(self):
+        msgid, _article = posting.build_text_article(
+            {"email": "alice@example.com"}, "Subject", "Body", ["alt.test"],
+        )
+        self.assertTrue(msgid.endswith("@example.com>"))
+
+    def test_binary_subject_is_standard_yenc(self):
+        from trawler.parsing import parse_subject
+        articles = posting.build_binary_articles(
+            {"email": "a@b"}, "My Upload", ["alt.test"], b"x" * 2048, "file.bin",
+            part_size=1024,
+        )
+        first = message_from_bytes(articles[0][1])
+        self.assertEqual(first["Subject"], '"file.bin" yEnc (1/2)')
+        parsed = parse_subject(first["Subject"])
+        self.assertEqual(parsed["name"], "file.bin")
+        self.assertEqual((parsed["part"], parsed["total"]), (1, 2))
+        self.assertEqual(parsed["collection_total"], 0)
 
 
 class DotStuffTests(unittest.TestCase):

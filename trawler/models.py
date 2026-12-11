@@ -1,12 +1,36 @@
 """Qt item models and the grouped/threaded post tree."""
+import re
+
 from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QMimeData, QModelIndex, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 
+from .learning import help_text
 from .parsing import common_title, file_category, parse_subject
 from .utils import (
     date_with_age, display_header_date, format_duration, format_speed, human_size,
     normalize_message_id, parse_references,
 )
+
+GROUP_HEADER_HELP = {
+    "Articles": "group_articles",
+    "Description": "group_description",
+    "Posting": "posting",
+}
+SUBSCRIPTION_HEADER_HELP = {"New": "new_count", "Activity": "activity"}
+POST_HEADER_HELP = {
+    "Subject / file": "collection", "Subject": "collection", "Health": "health",
+    "Parts": "parts", "Replies": "threads", "Complete": "completion", "Group": "group",
+}
+QUEUE_HEADER_HELP = {"Status": "queue_status"}
+
+
+def _header_tooltip(headers, section, mapping):
+    try:
+        label = headers[section]
+    except IndexError:
+        return None
+    return help_text(mapping.get(label, "")) or None
+
 
 class GroupModel(QAbstractTableModel):
     HEADERS = ["Newsgroup", "Articles", "Description", "Posting"]
@@ -74,8 +98,12 @@ class GroupModel(QAbstractTableModel):
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
-        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+        if orientation != Qt.Horizontal:
+            return None
+        if role == Qt.DisplayRole:
             return self.HEADERS[section]
+        if role == Qt.ToolTipRole:
+            return _header_tooltip(self.HEADERS, section, GROUP_HEADER_HELP)
         return None
 
     def sort(self, column, order=Qt.AscendingOrder):
@@ -196,8 +224,12 @@ class SubscriptionModel(QAbstractTableModel):
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
-        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+        if orientation != Qt.Horizontal:
+            return None
+        if role == Qt.DisplayRole:
             return self.HEADERS[section]
+        if role == Qt.ToolTipRole:
+            return _header_tooltip(self.HEADERS, section, SUBSCRIPTION_HEADER_HELP)
         return None
 
     def sort(self, column, order=Qt.AscendingOrder):
@@ -211,7 +243,10 @@ FILE_TYPE_FILTERS = [
     ("video", "Video"),
     ("audio", "Audio"),
     ("image", "Image"),
-    ("archive", "Archive / PAR2"),
+    ("archive", "Archive"),
+    ("recovery", "Recovery / PAR2"),
+    ("document", "Document"),
+    ("software", "Software"),
     ("nzb", "NZB"),
     ("other", "Other"),
 ]
@@ -616,9 +651,13 @@ class PostTreeModel(QAbstractItemModel):
         return f"{node.name}\n{node.author}\n{node.cached_parts:,}/{node.expected_parts:,} parts · {span}"
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
-        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
-            headers = self.THREAD_HEADERS if self._threaded else self.HEADERS
+        if orientation != Qt.Horizontal:
+            return None
+        headers = self.THREAD_HEADERS if self._threaded else self.HEADERS
+        if role == Qt.DisplayRole:
             return headers[section]
+        if role == Qt.ToolTipRole:
+            return _header_tooltip(headers, section, POST_HEADER_HELP)
         return None
 
     def sort(self, column, order=Qt.AscendingOrder):
@@ -746,8 +785,12 @@ class QueueModel(QAbstractTableModel):
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
-        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+        if orientation != Qt.Horizontal:
+            return None
+        if role == Qt.DisplayRole:
             return self.HEADERS[section]
+        if role == Qt.ToolTipRole:
+            return _header_tooltip(self.HEADERS, section, QUEUE_HEADER_HELP)
         return None
 
     # -- drag to reorder ---------------------------------------------------
@@ -905,6 +948,122 @@ def format_summary(summary):
     if len(summary["files"]) > 20:
         lines.append(f"  … and {len(summary['files']) - 20} more")
     return "\n".join(lines)
+
+
+EXECUTABLE_SUFFIXES = (
+    ".exe", ".scr", ".bat", ".cmd", ".com", ".msi", ".vbs", ".js", ".jar", ".ps1",
+)
+
+
+def file_role(name):
+    """A short human role for a file name (Video, Archive, PAR2, NFO...)."""
+    lower = (name or "").lower()
+    if lower.endswith(".par2"):
+        return "PAR2"
+    if lower.endswith(".nfo"):
+        return "NFO"
+    if lower.endswith(".sfv"):
+        return "SFV"
+    if lower.endswith((".srt", ".sub", ".idx", ".sup")):
+        return "Subtitle"
+    if "sample" in lower:
+        return "Sample"
+    return {
+        "video": "Video", "audio": "Audio", "image": "Image",
+        "archive": "Archive", "nzb": "NZB", "recovery": "PAR2",
+        "document": "Document", "software": "Software",
+    }.get(file_category(name), "Other")
+
+
+def _archive_base(name):
+    lower = (name or "").lower()
+    for pattern in (
+        r"^(.*?)\.part\d+\.rar$",
+        r"^(.*?)\.r\d{2,3}$",
+        r"^(.*?)\.(?:rar|zip|7z|tar|gz|bz2|xz)$",
+        r"^(.*?)\.\d{3}$",
+    ):
+        match = re.match(pattern, lower)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _par2_base(name):
+    lower = (name or "").lower()
+    if not lower.endswith(".par2"):
+        return None
+    return re.sub(r"\.vol\d+[+\-]\d+$", "", lower[:-5])
+
+
+def analyze_collection(nodes):
+    """Classify a collection's files and flag things worth a second look.
+
+    Returns role counts, archive/PAR2 sets, extras (NFO, SFV, subtitles,
+    samples), incomplete files, duplicates and suspicious files.
+    """
+    nodes = list(nodes)
+    roles = {}
+    archive_sets = {}
+    par2_sets = {}
+    nfo, sfv, subtitles, samples = [], [], [], []
+    incomplete, duplicates, suspicious = [], [], []
+    seen = {}
+    for node in nodes:
+        name = node.name or ""
+        lower = name.lower()
+        role = file_role(name)
+        roles[role] = roles.get(role, 0) + 1
+        base = _archive_base(name)
+        if base:
+            archive_sets.setdefault(base, []).append(node)
+        par2 = _par2_base(name)
+        if par2:
+            par2_sets.setdefault(par2, []).append(node)
+        if lower.endswith(".nfo"):
+            nfo.append(name)
+        elif lower.endswith(".sfv"):
+            sfv.append(name)
+        elif lower.endswith((".srt", ".sub", ".idx", ".sup")):
+            subtitles.append(name)
+        if "sample" in lower:
+            samples.append(name)
+        if node.completion < 100:
+            incomplete.append(name)
+        duplicate_key = (lower, node.size)
+        if duplicate_key in seen:
+            duplicates.append(name)
+        else:
+            seen[duplicate_key] = name
+        if lower.endswith(EXECUTABLE_SUFFIXES):
+            suspicious.append((name, "executable"))
+        elif role in ("Video", "Audio") and node.size < 1024 * 1024 and "sample" not in lower:
+            suspicious.append((name, "unusually small media file"))
+        elif role in ("NFO", "SFV") and node.size > 10 * 1024 * 1024:
+            suspicious.append((name, "unusually large info file"))
+    return {
+        "roles": roles,
+        "archive_sets": [
+            {
+                "name": base,
+                "files": [node.name for node in group],
+                "volumes": len(group),
+                "size": sum(node.size for node in group),
+            }
+            for base, group in sorted(archive_sets.items())
+        ],
+        "par2_sets": [
+            {"name": base, "files": [node.name for node in group], "volumes": len(group)}
+            for base, group in sorted(par2_sets.items())
+        ],
+        "nfo": nfo,
+        "sfv": sfv,
+        "subtitles": subtitles,
+        "samples": samples,
+        "incomplete": incomplete,
+        "duplicates": duplicates,
+        "suspicious": suspicious,
+    }
 
 
 class PosterModel(QAbstractTableModel):

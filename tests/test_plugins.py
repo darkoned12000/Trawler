@@ -89,6 +89,66 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(manager.run_hook("h"), ["second"])
         self.assertTrue(any("failed" in line for line in log))
 
+    def test_half_registered_plugin_leaves_no_hooks(self):
+        (self.directory / "half.py").write_text(
+            "def register(manager):\n"
+            "    manager.add_hook('h', lambda: 'leaked')\n"
+            "    raise RuntimeError('nope')\n"
+        )
+        log = []
+        manager = plugins.PluginManager(self.directory, log.append)
+        self.assertEqual(manager.load(), [])
+        self.assertEqual(manager.run_hook("h"), [])
+        self.assertTrue(any("failed to register" in line for line in log))
+
+    def test_sys_exit_in_a_hook_does_not_kill_the_app(self):
+        (self.directory / "exiter.py").write_text(
+            "import sys\n"
+            "def register(manager):\n"
+            "    manager.add_hook('h', lambda: sys.exit(1))\n"
+        )
+        log = []
+        manager = plugins.PluginManager(self.directory, log.append)
+        manager.load()
+        self.assertEqual(manager.run_hook("h"), [])
+        self.assertTrue(any("failed" in line for line in log))
+
+    def test_dataclass_with_postponed_annotations_loads(self):
+        (self.directory / "dataclass_plugin.py").write_text(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Point:\n"
+            "    x: int = 7\n"
+            "def register(manager):\n"
+            "    manager.add_hook('h', lambda: Point().x)\n"
+        )
+        manager = plugins.PluginManager(self.directory)
+        self.assertEqual(len(manager.load()), 1)
+        self.assertEqual(manager.run_hook("h"), [7])
+
+    def test_plugins_can_import_sibling_files(self):
+        (self.directory / "helper.py").write_text("VALUE = 42\n")
+        (self.directory / "uses_helper.py").write_text(
+            "import helper\n"
+            "def register(manager):\n"
+            "    manager.add_hook('h', lambda: helper.VALUE)\n"
+        )
+        manager = plugins.PluginManager(self.directory)
+        manager.load()
+        self.assertEqual(manager.run_hook("h"), [42])
+
+    def test_enabled_plugins_filter_the_folder(self):
+        for name in ("one", "two"):
+            (self.directory / f"{name}.py").write_text(
+                "def register(manager):\n"
+                f"    manager.add_hook('h', lambda: '{name}')\n"
+            )
+        manager = plugins.PluginManager(self.directory, enabled=["two"])
+        loaded = manager.load()
+        self.assertEqual([module.__name__ for module in loaded], ["trawler_plugin_two"])
+        self.assertEqual(manager.run_hook("h"), ["two"])
+
 
 class SabImportTests(unittest.TestCase):
     def test_parse_sabnzbd_ini(self):
