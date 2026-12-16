@@ -4,6 +4,7 @@ Only binds to 127.0.0.1; no real provider or internet access is needed.
 """
 import socket
 import threading
+import zlib
 import time
 import zlib
 
@@ -161,7 +162,7 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
                 if wanted == known or wanted.strip("<>") == known.strip("<>"):
                     return f"223 0 {known}", None
             return "430 no such article", None
-        if command == "ARTICLE":
+        if command in ("ARTICLE", "BODY"):
             if delay:
                 time.sleep(delay)
             number = None
@@ -188,6 +189,8 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
                 body_lines = article["body_bytes"].split(b"\n")
             else:
                 body_lines = article.get("body", f"Body of post {number}.").split("\n")
+            if command == "BODY":
+                return "222 body follows", body_lines
             return "220 article follows", header_lines + body_lines
         return "500 command not recognised", None
 
@@ -195,9 +198,10 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
 
 
 class FakeNNTPServer(threading.Thread):
-    def __init__(self, handler, greetings=None, host="127.0.0.1"):
+    def __init__(self, handler, greetings=None, host="127.0.0.1", compress=None):
         super().__init__(daemon=True)
         self.handler = handler
+        self.compress = compress  # None, "deflate"/"-zlib"/"-plain", "gzip"/"-zlib"/"-raw"
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         self._socket = socket.socket(family, socket.SOCK_STREAM)
         self._socket.bind((host, 0))
@@ -228,6 +232,26 @@ class FakeNNTPServer(threading.Thread):
 
     def _serve(self, connection):
         stream = connection.makefile("rwb")
+        compressor = None   # RFC 8054 COMPRESS: the whole stream
+        data_wbits = None   # XFEATURE GZIP: multi-line data blocks only
+
+        def send(payload):
+            if self.compress == "deflate-reset" and compressor is not None:
+                # One complete zlib stream per response (some servers do this).
+                payload = zlib.compress(payload)
+            elif compressor is not None:
+                payload = compressor.compress(payload) + compressor.flush(zlib.Z_SYNC_FLUSH)
+            stream.write(payload)
+
+        def send_block(payload):
+            """A multi-line data block, compressed in XFEATURE GZIP mode."""
+            if data_wbits is not None:
+                block = zlib.compressobj(wbits=data_wbits)
+                payload = block.compress(payload) + block.flush(zlib.Z_FINISH)
+                stream.write(payload)
+            else:
+                send(payload)
+
         try:
             stream.write(self._next_greeting() + b"\r\n")
             stream.flush()
@@ -238,20 +262,54 @@ class FakeNNTPServer(threading.Thread):
                 command = line.decode().strip()
                 with self._lock:
                     self.commands.append(command)
-                if command.upper() == "QUIT":
-                    stream.write(b"205 goodbye\r\n")
+                upper = command.upper()
+                if upper == "QUIT":
+                    send(b"205 goodbye\r\n")
                     stream.flush()
                     break
+                if upper == "COMPRESS DEFLATE" and self.compress in (
+                    "deflate", "deflate-zlib", "deflate-plain", "deflate-reset"
+                ):
+                    stream.write(b"206 compression active\r\n")
+                    stream.flush()
+                    if self.compress == "deflate-plain":
+                        continue  # lie: keep sending plain text
+                    # RFC 8054 uses raw RFC 1951 DEFLATE; "deflate-zlib" models
+                    # the servers that wrap it in a zlib header instead.
+                    compressor = zlib.compressobj(
+                        wbits=-zlib.MAX_WBITS if self.compress == "deflate"
+                        else zlib.MAX_WBITS
+                    )
+                    continue
+                if upper == "XFEATURE COMPRESS GZIP" and self.compress in (
+                    "gzip", "gzip-zlib", "gzip-raw"
+                ):
+                    stream.write(b"290 compression active\r\n")
+                    stream.flush()
+                    data_wbits = (
+                        zlib.MAX_WBITS if self.compress == "gzip-zlib"
+                        else -zlib.MAX_WBITS if self.compress == "gzip-raw"
+                        else 16 + zlib.MAX_WBITS
+                    )
+                    continue
+                if upper in ("COMPRESS DEFLATE", "XFEATURE COMPRESS GZIP"):
+                    stream.write(b"500 command not recognised\r\n")
+                    stream.flush()
+                    continue
                 name, _, arg = command.partition(" ")
                 reply, lines = self.handler(name.upper(), arg)
-                stream.write(reply.encode() + b"\r\n")
+                if lines is not None and data_wbits is not None:
+                    reply += " (COMPRESS=GZIP)"
+                send(reply.encode() + b"\r\n")
                 if lines is not None:
+                    payloads = []
                     for extra in lines:
                         payload = extra if isinstance(extra, bytes) else extra.encode()
                         if payload.startswith(b"."):
                             payload = b"." + payload
-                        stream.write(payload + b"\r\n")
-                    stream.write(b".\r\n")
+                        payloads.append(payload + b"\r\n")
+                    send_block(b"".join(payloads))
+                    send(b".\r\n")
                 stream.flush()
                 if name.upper() == "POST" and reply.startswith("340"):
                     article = []
@@ -263,7 +321,7 @@ class FakeNNTPServer(threading.Thread):
                             line = line[1:]
                         article.append(line)
                     self.posted.append(b"".join(article))
-                    stream.write(b"240 article received\r\n")
+                    send(b"240 article received\r\n")
                     stream.flush()
         finally:
             try:

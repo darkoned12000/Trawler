@@ -3,8 +3,13 @@
   <mime-type type="application/x-nzb">
     <comment>Usenet NZB file</comment>
     <glob pattern="*.nzb"/>
+    <glob pattern="*.nzb.gz"/>
+    <glob pattern="*.nzb.bz2"/>
   </mime-type>
   <mime-type type="x-scheme-handler/nzb">
     <comment>NZB link</comment>
+  </mime-type>
+  <mime-type type="x-scheme-handler/nzblnk">
+    <comment>NZBLNK Usenet link</comment>
   </mime-type>
 </mime-info>

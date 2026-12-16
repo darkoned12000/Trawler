@@ -7,4 +7,4 @@ Exec=trawler %f
 Icon=internet-news-reader
 Terminal=false
 Categories=Network;News;FileTransfer;
-MimeType=application/x-nzb;x-scheme-handler/nzb;
+MimeType=application/x-nzb;x-scheme-handler/nzb;x-scheme-handler/nzblnk;application/gzip;

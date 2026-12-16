@@ -2,8 +2,9 @@
 import base64
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from trawler import codec, db, jobs
+from trawler import codec, db, jobs, nntp
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import (
     FakeNNTPServer, handler_for, sample_articles, uu_encode, yenc_encode, yenc_multipart,
@@ -58,6 +59,21 @@ class DownloadJobTests(QtTestCase):
             result = self.run_job(job)
         self.assertIn("ok", result, result)
         self.assertEqual((Path(self._tmp.name) / "movie.bin").read_bytes(), data)
+
+    def test_the_file_is_preallocated(self):
+        data = b"x" * 500
+        articles, parts = yenc_multipart(data, chunk=200)
+        with FakeNNTPServer(handler_for(articles)) as server:
+            with patch("trawler.jobs.os.posix_fallocate") as allocate:
+                job = jobs.DownloadJob(
+                    self.config(server),
+                    [{"name": "pre.bin", "parts": parts, "expected_parts": len(parts)}],
+                    self._tmp.name,
+                )
+                result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        allocate.assert_called_once()
+        self.assertEqual(allocate.call_args[0][2], len(data))
 
     def test_out_of_order_and_duplicate_parts(self):
         data = bytes(range(200)) * 4
@@ -126,13 +142,14 @@ class DownloadJobTests(QtTestCase):
             names = []
             job = jobs.DownloadJob(
                 self.config(server),
-                [{"name": "obfuscated.bin", "parts": parts, "expected_parts": len(parts)}],
+                [{"queue_id": 7, "name": "obfuscated.bin", "parts": parts,
+                  "expected_parts": len(parts)}],
                 self._tmp.name,
             )
-            job.file_named.connect(names.append)
+            job.file_named.connect(lambda queue_id, name: names.append((queue_id, name)))
             result = self.run_job(job)
         self.assertIn("ok", result, result)
-        self.assertEqual(names[0], "Thing.rar")
+        self.assertEqual(names[0], (7, "Thing.rar"))
 
     def test_unsafe_names_cannot_escape_the_download_folder(self):
         data = b"payload"
@@ -181,6 +198,28 @@ class DownloadJobTests(QtTestCase):
         stats = db.load_server_stats()
         self.assertEqual(stats[db.server_key("127.0.0.1", backup.port)]["articles"], 1)
         self.assertGreaterEqual(stats[db.server_key("127.0.0.1", primary.port)]["failures"], 1)
+
+
+class ErrorClassificationTests(unittest.TestCase):
+    def test_kinds_and_cooldowns(self):
+        self.assertEqual(
+            jobs.classify_server_error(nntp.AuthenticationError("bad"))[0],
+            "authentication failed",
+        )
+        self.assertEqual(
+            jobs.classify_server_error(nntp.TooManyConnections("full"))[0],
+            "rate limited",
+        )
+        self.assertEqual(
+            jobs.classify_server_error(nntp.NNTPError("The server timed out"))[0],
+            "timeout",
+        )
+        self.assertEqual(
+            jobs.classify_server_error(OSError("refused"))[0], "connection error"
+        )
+        self.assertEqual(
+            jobs.classify_server_error(nntp.NNTPError("weird"))[0], "connection error"
+        )
 
 
 class AvailabilityJobTests(QtTestCase):

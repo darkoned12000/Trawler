@@ -130,6 +130,35 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(preview["kind"], "text")
         self.assertEqual(preview["text"], "Hello there\nsecond line")
 
+    def test_preview_multipart_mime_decodes_embedded_image(self):
+        # A 1x1 PNG, the shape of real image attachments inside text posts.
+        image = base64.b64decode(
+            b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA"
+            b"hKmMIQAAAABJRU5ErkJggg=="
+        )
+        encoded = base64.encodebytes(image)
+        document = (
+            b'Content-Type: multipart/mixed; boundary="frontier"\r\n'
+            b"\r\n"
+            b"This is a multi-part message in MIME format.\r\n"
+            b"--frontier\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"\r\n"
+            b"Hello from the text part.\r\n"
+            b"--frontier\r\n"
+            b'Content-Type: image/png; name="pic.png"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b'Content-Disposition: attachment; filename="pic.png"\r\n'
+            b"\r\n" + encoded + b"\r\n"
+            b"--frontier--\r\n"
+        )
+        head, _, body = document.partition(b"\r\n\r\n")
+        preview = codec.preview_article(message_from_bytes(head + b"\r\n\r\n"), body)
+        self.assertEqual(preview["kind"], "text")
+        self.assertIn("Hello from the text part.", preview["text"])
+        self.assertIn("pic.png", preview["text"])
+        self.assertEqual(preview["image_bytes"], image)
+
     def test_sniff_extension(self):
         self.assertEqual(codec.sniff_extension(b"Rar!\x1a\x07\x01\x00"), ".rar")
         self.assertEqual(codec.sniff_extension(b"\x89PNG\r\n\x1a\n...."), ".png")

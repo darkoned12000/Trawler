@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -45,12 +46,15 @@ DEFAULT_CONFIG = {
     "night_start": "01:00",
     "night_end": "07:00",
     "monthly_quota_gb": 0,
+    "quota_auto_pause": False,
     "nzb_watch_folder": "",
+    "nntp_compression": True,
     "par2_verify": True,
     "auto_extract": True,
     "delete_after_extract": False,
     "category_folder": "",
     "archive_passwords": "",
+    "pause_encrypted_archives": True,
     "postprocess_script": "",
     "api_enabled": False,
     "api_port": 8765,
@@ -70,6 +74,8 @@ DEFAULT_CONFIG = {
     "sequential_download": False,
     "browse_layout": "stacked",
     "theme": "system",
+    "preview_font_size": 9,
+    "preview_wrap": True,
 }
 
 
@@ -195,9 +201,21 @@ def migrate_legacy_paths():
         try:
             legacy.rename(current)
             moved.append((legacy, current))
+            continue
         except OSError:
-            # Never risk a partial copy: leave the old data where it is.
             pass
+        # Different filesystem: copy beside the destination, then swap, so a
+        # failed copy never leaves a half-migrated directory in place.
+        staging = current.with_name(current.name + ".migrating")
+        try:
+            if staging.exists():
+                shutil.rmtree(staging)
+            shutil.copytree(legacy, staging)
+            staging.rename(current)
+            shutil.rmtree(legacy)
+            moved.append((legacy, current))
+        except OSError:
+            shutil.rmtree(staging, ignore_errors=True)
     return moved
 
 

@@ -86,6 +86,19 @@ class FromNodesTests(unittest.TestCase):
         self.assertEqual(files[0]["subject"], '"movie.rar" yEnc (1/2)')
 
 
+class MalformedAttributeTests(unittest.TestCase):
+    def test_bad_integer_attributes_do_not_crash_the_import(self):
+        files = nzb.parse_nzb(
+            b'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
+            b'<file subject="x" date="not-a-date"><segments>'
+            b'<segment bytes="huge" number="?">a@b</segment>'
+            b"</segments></file></nzb>"
+        )
+        self.assertEqual(files[0]["date"], 0)
+        self.assertEqual(files[0]["segments"][0]["number"], 0)
+        self.assertEqual(files[0]["segments"][0]["bytes"], 0)
+
+
 class RobustnessTests(unittest.TestCase):
     def test_invalid_xml_raises_value_error(self):
         with self.assertRaises(ValueError):
@@ -94,6 +107,74 @@ class RobustnessTests(unittest.TestCase):
     def test_missing_file_raises_value_error(self):
         with self.assertRaises(ValueError):
             nzb.parse_nzb("/nonexistent/file.nzb")
+
+    def test_gzip_bzip2_and_zip_are_accepted(self):
+        import bz2
+        import gzip
+        import io
+        import zipfile
+
+        sources = {
+            "gzip": gzip.compress(SAMPLE),
+            "bzip2": bz2.compress(SAMPLE),
+        }
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("inside.nzb", SAMPLE)
+        sources["zip"] = buffer.getvalue()
+        for name, payload in sources.items():
+            with self.subTest(name):
+                files = nzb.parse_nzb(payload)
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files.title, "Sample release")
+
+    def test_zip_without_nzbs_is_rejected(self):
+        import io
+        import zipfile
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("readme.txt", b"not an nzb")
+        with self.assertRaises(ValueError):
+            nzb.parse_nzb(buffer.getvalue())
+
+    def test_passwords_are_collected_from_every_source(self):
+        document = (
+            b'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><head>'
+            b'<meta type="password">meta-pass</meta></head>'
+            b'<file subject="x"><segments>'
+            b'<segment bytes="1" number="1">a@b</segment></segments></file></nzb>'
+        )
+        files = nzb.parse_nzb(document, label="Release{{file-pass}}.nzb")
+        self.assertIn("file-pass", files.passwords)
+        self.assertIn("meta-pass", files.passwords)
+        self.assertEqual(files[0]["password"], files.passwords[0])
+
+    def test_http_dnzb_headers_are_used(self):
+        files = nzb.parse_nzb(
+            SAMPLE.replace(b'<meta type="title">Sample release</meta>', b""),
+            http_headers={"X-DNZB-Password": "header-pass", "X-DNZB-Name": "Header title"},
+        )
+        self.assertIn("header-pass", files.passwords)
+        self.assertEqual(files.title, "Header title")
+
+    def test_nzblnk_uri(self):
+        info = nzb.parse_nzblnk(
+            "nzblnk://?t=Ubuntu&h=ubuntu.iso&p=secret&g=alt.binaries.iso"
+        )
+        self.assertEqual(info["header"], "ubuntu.iso")
+        self.assertEqual(info["title"], "Ubuntu")
+        self.assertEqual(info["password"], "secret")
+        self.assertEqual(info["groups"], ["alt.binaries.iso"])
+        with self.assertRaises(ValueError):
+            nzb.parse_nzblnk("https://example.com")
+
+    def test_is_nzb_filename(self):
+        self.assertTrue(nzb.is_nzb_filename("a.nzb"))
+        self.assertTrue(nzb.is_nzb_filename("a.NZB.GZ"))
+        self.assertTrue(nzb.is_nzb_filename("a.nzb.bz2"))
+        self.assertFalse(nzb.is_nzb_filename("a.zip"))
+        self.assertFalse(nzb.is_nzb_filename("a.mkv"))
 
     def test_password_survives_a_roundtrip(self):
         files = nzb.parse_nzb(SAMPLE)

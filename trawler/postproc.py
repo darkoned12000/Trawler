@@ -3,6 +3,7 @@
 External tools are used where they are best (par2, 7z/unrar/unzip); this module
 only orchestrates them and parses what it needs.
 """
+import errno
 import hashlib
 import os
 import re
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from . import codec
 from .parsing import collection_base
 from .utils import unique_path
 
@@ -180,6 +182,122 @@ def suspicious_files(paths):
     return [path for path in paths if Path(path).suffix.lower() in SUSPICIOUS_EXTENSIONS]
 
 
+def is_encrypted_rar_header(head_bytes):
+    """Detect RAR4/RAR5 header encryption from the first bytes of part 1."""
+    if head_bytes.startswith(b"Rar!\x1a\x07\x01\x00") and len(head_bytes) >= 16:
+        # RAR5: 8-byte signature + 4-byte CRC32 + vint(header size) + vint(type).
+        position = 12
+        while position < len(head_bytes) and (head_bytes[position] & 0x80):
+            position += 1
+        position += 1  # step past the end of the header-size vint
+        if position < len(head_bytes):
+            return (head_bytes[position] & 0x7F) == 4  # encryption header
+    elif head_bytes.startswith(b"Rar!\x1a\x07\x00") and len(head_bytes) >= 14:
+        # RAR4: 7-byte signature + CRC16 + type 0x73 + flags (uint16).
+        if head_bytes[9] == 0x73:
+            flags = struct.unpack_from("<H", head_bytes, 10)[0]
+            return bool(flags & 0x0080)  # MHD_PASSWORD
+    return False
+
+
+def archive_header_encrypted(path):
+    """Whether a RAR archive has an encrypted header (password before listing)."""
+    try:
+        with open(path, "rb") as handle:
+            return is_encrypted_rar_header(handle.read(64))
+    except OSError:
+        return False
+
+
+def _smallest_listed_entry(listing):
+    """The smallest file path in '7z l -slt' output ('' when none)."""
+    smallest, current = None, {}
+    for line in listing.splitlines() + [""]:
+        if not line.strip():
+            path = current.get("path", "")
+            size = current.get("size", "")
+            if path and size and current.get("folder", "-") != "+":
+                try:
+                    size = int(size)
+                except ValueError:
+                    size = None
+                if size is not None and (smallest is None or size < smallest[0]):
+                    smallest = (size, path)
+            current = {}
+            continue
+        key, separator, value = line.partition(" = ")
+        if separator:
+            current[key.strip().lower()] = value.strip()
+    return smallest[1] if smallest else ""
+
+
+def probe_archive_password(archive, passwords, run_fn, tools):
+    """Find a usable password without extracting the whole archive first.
+
+    Returns (password, reason). ``password`` is "" when no password is needed,
+    the matching password otherwise, or None when nothing matched. ``reason``
+    is "wrong or missing password" when no candidate can work, and
+    "unverified" when this archive type cannot be checked cheaply (the caller
+    should then fall back to the full extraction loop).
+    """
+    seven = tools.get("7z")
+    unrar = tools.get("unrar")
+    if archive_kind(archive) == "rar" and unrar:
+        for password in passwords:
+            argument = f"-p{password}" if password else "-p-"
+            # 'lb' only lists bare names: a wrong header password fails in ms.
+            code, out, err = run_fn(
+                [unrar, "lb", "-y", argument, str(archive)], timeout=30
+            )
+            combined = (out + err).lower()
+            if code != 0:
+                if "password" in combined or "encrypted" in combined or code == 2:
+                    continue
+                return None, f"archive error (exit {code})"
+            first_entry = out.strip().splitlines()[0] if out.strip() else ""
+            if not first_entry:
+                continue
+            # Verify against one entry: this catches data-level encryption too.
+            code, out, err = run_fn(
+                [unrar, "t", "-y", argument, str(archive), first_entry], timeout=120
+            )
+            if code == 0:
+                return password, ""
+            combined = (out + err).lower()
+            if "password" in combined or "encrypted" in combined or "checksum" in combined:
+                continue
+            return None, f"archive error (exit {code})"
+        return None, "wrong or missing password"
+    if seven:
+        for password in passwords:
+            code, out, err = run_fn(
+                [seven, "l", "-slt", "-y", f"-p{password}", str(archive)], timeout=30
+            )
+            combined = (out + err).lower()
+            if code != 0:
+                if "password" in combined or "encrypted" in combined:
+                    continue
+                return None, f"archive error (exit {code})"
+            if "encrypted = +" not in combined:
+                return password, ""  # nothing is encrypted; first candidate is fine
+            if not password:
+                continue  # payload encrypted: keep trying real passwords
+            target = _smallest_listed_entry(out)
+            if not target:
+                return None, "unverified"  # cannot validate cheaply
+            code, out, err = run_fn(
+                [seven, "t", "-y", f"-p{password}", str(archive), target], timeout=120
+            )
+            if code == 0:
+                return password, ""
+            combined = (out + err).lower()
+            if "password" in combined or "encrypted" in combined or "crc" in combined:
+                continue
+            return None, f"archive error (exit {code})"
+        return None, "wrong or missing password"
+    return None, "unverified"
+
+
 def parse_sfv(path):
     """[(filename, crc32)] from an SFV file; comments and junk lines are ignored."""
     entries = []
@@ -203,6 +321,158 @@ def crc32_file(path):
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             value = zlib.crc32(block, value)
     return value & 0xFFFFFFFF
+
+
+# --------------------------------------------------------------------------
+# Assembling obfuscated multipart sets
+# --------------------------------------------------------------------------
+UNIQUE_SUFFIX_RE = re.compile(r" \(\d+\)$")
+
+
+def strip_unique_suffix(name):
+    """'movie (3).rar' -> 'movie.rar' (the suffix unique_path adds)."""
+    path = Path(name)
+    return UNIQUE_SUFFIX_RE.sub("", path.stem) + path.suffix
+
+
+def _is_sparse(stat):
+    # st_blocks is missing on Windows (NTFS) and unreliable on some macOS
+    # filesystems, so treat "no information" as "not sparse" instead of crashing.
+    blocks = getattr(stat, "st_blocks", None)
+    if blocks is None:
+        return False
+    return stat.st_size > 0 and blocks * 512 < stat.st_size // 2
+
+
+def assemble_parts(folder):
+    """Merge sparse per-part files that belong to one yEnc file.
+
+    Downloads of obfuscated multipart sets arrive as one sparse file per part,
+    all named after the real yEnc file name (with " (n)" suffixes from
+    unique_path). Each holds its slice at the right offset, so merging the data
+    extents reconstructs the original file for PAR2 to verify.
+
+    Returns (merged paths, notes).
+    """
+    folder = Path(folder)
+    if not folder.is_dir():
+        return [], []
+    groups = {}
+    for candidate in folder.iterdir():
+        if not candidate.is_file():
+            continue
+        try:
+            stat = candidate.stat()
+        except OSError:
+            continue
+        if not _is_sparse(stat):
+            continue
+        groups.setdefault(strip_unique_suffix(candidate.name), []).append(candidate)
+    merged, notes = [], []
+    for base, paths in sorted(groups.items()):
+        if len(paths) < 2:
+            continue
+        sizes = {path.stat().st_size for path in paths}
+        if len(sizes) != 1:
+            continue
+        paths.sort(
+            key=lambda path: (
+                UNIQUE_SUFFIX_RE.search(path.stem) is not None, path.name
+            )
+        )
+        target = _merge_slices(folder, next(iter(sizes)), paths)
+        if target is not None:
+            merged.append(target)
+            notes.append(f"Assembled {len(paths)} part(s) into {target.name}.")
+    return merged, notes
+
+
+def restore_missing_extensions(folder):
+    """Give extensionless obfuscated files their real extension from magic bytes."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return 0
+    renamed = 0
+    for path in sorted(folder.iterdir()):
+        if not path.is_file() or path.suffix or path.name.startswith("."):
+            continue
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(64)
+        except OSError:
+            continue
+        extension = codec.sniff_extension(head)
+        if not extension:
+            continue
+        target = unique_path(folder, path.name + extension)
+        try:
+            path.rename(target)
+            renamed += 1
+        except OSError:
+            pass
+    return renamed
+
+
+def _merge_slices(folder, size, paths):
+    staging = folder / f".{uuid.uuid4().hex}.assembling"
+    try:
+        with open(staging, "wb") as target:
+            target.truncate(size)
+            for source in paths:
+                _copy_data_extents(source, target)
+        os.replace(staging, paths[0])
+    except OSError:
+        try:
+            staging.unlink()
+        except OSError:
+            pass
+        return None
+    for source in paths[1:]:
+        try:
+            source.unlink()
+        except OSError:
+            pass
+    return paths[0]
+
+
+def _copy_data_extents(source, target):
+    """Copy only the allocated extents of a sparse file."""
+    with open(source, "rb") as handle:
+        descriptor = handle.fileno()
+        size = os.fstat(descriptor).st_size
+        offset = 0
+        while offset < size:
+            try:
+                data_start = os.lseek(descriptor, offset, os.SEEK_DATA)
+                hole_start = os.lseek(descriptor, data_start, os.SEEK_HOLE)
+            except OSError as exc:
+                if offset == 0 and exc.errno == errno.EINVAL:
+                    _copy_nonzero_blocks(handle, target, size)
+                break  # ENXIO: no more data
+            handle.seek(data_start)
+            target.seek(data_start)
+            remaining = hole_start - data_start
+            while remaining > 0:
+                block = handle.read(min(remaining, 1024 * 1024))
+                if not block:
+                    break
+                target.write(block)
+                remaining -= len(block)
+            offset = hole_start
+
+
+def _copy_nonzero_blocks(source, target, size):
+    """Fallback for filesystems without SEEK_DATA."""
+    source.seek(0)
+    position = 0
+    while position < size:
+        block = source.read(1024 * 1024)
+        if not block:
+            break
+        if any(block):
+            target.seek(position)
+            target.write(block)
+        position += len(block)
 
 
 # --------------------------------------------------------------------------
@@ -284,8 +554,12 @@ class PostProcessJob(QThread):
 
     def _process_folder(self, folder):
         notes = []
-        paths = [path for path in self.paths if path.exists() and path.parent == folder]
-        par2_files = [path for path in paths if is_par2(path)]
+        # Scan the whole release folder for PAR2 files: a follow-up batch may
+        # contain only held-back .volXX+YY volumes while the index .par2 was
+        # downloaded (and therefore is not in self.paths) in an earlier batch.
+        par2_files = sorted(
+            path for path in folder.iterdir() if path.is_file() and is_par2(path)
+        ) if folder.is_dir() else []
 
         # 1. Undo obfuscation first: PAR2 can only repair the real file names.
         if par2_files:
@@ -297,7 +571,11 @@ class PostProcessJob(QThread):
             notes.append("Post-processing cancelled.")
             return notes
 
-        # 2. Verify and repair (PAR2, or SFV when there is none).
+        # 2. Merge same-named sparse slices from obfuscated multipart posts.
+        _assembled, assembly_notes = assemble_parts(folder)
+        notes.extend(assembly_notes)
+
+        # 3. Verify and repair (PAR2, or SFV when there is none).
         integrity_ok = True
         if self.settings.get("par2_verify", True) and par2_files:
             message, integrity_ok = self._par2_step(par2_files)
@@ -311,7 +589,10 @@ class PostProcessJob(QThread):
             notes.append("Post-processing cancelled.")
             return notes
 
-        # 3. Rescan: names may have changed and repaired files may be new.
+        # 4. Rescan: names may have changed and repaired files may be new.
+        sniffed = restore_missing_extensions(folder)
+        if sniffed:
+            notes.append(f"Detected the file format of {sniffed} extensionless file(s).")
         archives = sorted(
             path for path in folder.iterdir() if path.is_file() and is_archive(path)
         ) if folder.is_dir() else []
@@ -322,6 +603,19 @@ class PostProcessJob(QThread):
             extracted, succeeded, extract_notes = self._extract_step(archives, folder)
             notes.extend(extract_notes)
             extraction_ok = len(succeeded) == len(primary_archives(archives))
+            # One nested pass: scene posts often wrap a RAR set inside a ZIP/TAR.
+            nested = sorted(
+                path for path in extracted if path.is_file() and is_archive(path)
+            )
+            if nested:
+                more_extracted, more_succeeded, more_notes = self._extract_step(nested, folder)
+                notes.extend(more_notes)
+                extracted.extend(more_extracted)
+                succeeded.extend(more_succeeded)
+                archives.extend(nested)
+                extraction_ok = (
+                    extraction_ok and len(more_succeeded) == len(primary_archives(nested))
+                )
             self.stage.emit("extract", "done" if extraction_ok else "failed")
 
         suspicious = suspicious_files(extracted)
@@ -331,9 +625,11 @@ class PostProcessJob(QThread):
                 + ", ".join(path.name for path in suspicious)
             )
 
-        # 4. Delete only sets that extracted cleanly, never after a PAR2 failure:
-        # the archive may be the only surviving copy.
-        if self.settings.get("delete_after_extract"):
+        # 5. Delete only sets that extracted cleanly, never after a PAR2 failure
+        # or a cancel: the archive may be the only surviving copy.
+        if self.settings.get("delete_after_extract") and self._stop:
+            notes.append("Kept the archive/PAR2 files because post-processing was cancelled.")
+        elif self.settings.get("delete_after_extract"):
             if integrity_ok:
                 sets = {}
                 for path in archives:
@@ -357,7 +653,7 @@ class PostProcessJob(QThread):
             else:
                 notes.append("Kept the archive/PAR2 files because verification failed.")
 
-        # 5. Move extracted files to the category folder.
+        # 6. Move extracted files to the category folder.
         category = (self.settings.get("category_folder") or "").strip()
         if category and extracted:
             self.stage.emit("move", "running")
@@ -373,7 +669,7 @@ class PostProcessJob(QThread):
             notes.append(f"Moved {moved} extracted file(s) to {target}.")
             self.stage.emit("move", "done")
 
-        # 6. User script, with the real status.
+        # 7. User script, with the real status.
         script = (self.settings.get("postprocess_script") or "").strip()
         if script:
             self.stage.emit("script", "running")
@@ -439,9 +735,13 @@ class PostProcessJob(QThread):
         if not entries:
             return f"SFV: {sfv_path.name} has no usable entries.", True
         self.stage.emit("verify", "running")
+        root = sfv_path.parent.resolve()
         bad = []
         for name, expected in entries:
-            path = sfv_path.parent / name
+            path = (sfv_path.parent / name).resolve()
+            if root not in path.parents:
+                bad.append(f"{name} (unsafe path outside the download folder)")
+                continue
             if not path.exists():
                 bad.append(f"{name} (missing)")
                 continue
@@ -476,7 +776,7 @@ class PostProcessJob(QThread):
         renamed, failed, used = 0, [], set()
         for name, size, hash_16k in wanted:
             target = folder / Path(name).name
-            if target.exists():
+            if not target.name or target.name in (".", "..") or target.exists():
                 continue
             match = None
             for path, path_size in candidates:
@@ -520,7 +820,25 @@ class PostProcessJob(QThread):
             ok = False
             problem = ""
             try:
-                for password in passwords:
+                # Find the right password by listing/testing first: a wrong
+                # password never writes gigabytes of garbage to the scratch dir.
+                usable, reason = probe_archive_password(archive, passwords, self._run, tools)
+                if usable is not None:
+                    candidates = [usable]
+                elif reason == "wrong or missing password":
+                    if archive_header_encrypted(archive):
+                        notes.append(
+                            f"Could not extract {archive.name}: the archive has "
+                            "encrypted headers and no configured password matched."
+                        )
+                    else:
+                        notes.append(
+                            f"Could not extract {archive.name}: wrong or missing password."
+                        )
+                    continue
+                else:
+                    candidates = passwords
+                for password in candidates:
                     kind, argv = extract_command(archive, scratch, password, tools)
                     if not argv:
                         problem = "no tool supports this format"
@@ -550,7 +868,8 @@ class PostProcessJob(QThread):
     def _move_extracted(scratch, folder):
         moved = []
         for path in sorted(scratch.rglob("*")):
-            if not path.is_file():
+            # Never follow a symlink out of the scratch folder.
+            if path.is_symlink() or not path.is_file():
                 continue
             target = folder / path.relative_to(scratch)
             try:

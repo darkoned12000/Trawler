@@ -81,7 +81,7 @@ class ApiTests(QtTestCase):
         return payload
 
     def test_sab_version_and_auth(self):
-        self.assertEqual(self.sab("mode=version&apikey=secret")["version"], "3.7.2")
+        self.assertEqual(self.sab("mode=version&apikey=secret")["version"], "4.3.3")
         with self.assertRaises(urllib.error.HTTPError) as raised:
             self.sab("mode=version&apikey=wrong")
         self.assertEqual(raised.exception.code, 403)
@@ -114,9 +114,10 @@ class ApiTests(QtTestCase):
 
     def test_sab_queue_and_history(self):
         db.queue_insert(self.key, "g", "one.bin", "/tmp/one", "/tmp", 2, 10, 1, 0,
-                        [(1, "<a>", 1, 5)], batch="batch1")
+                        [(1, "<a>", 1, 5)], batch="batch1", category="tv")
         payload = self.sab("mode=queue&apikey=secret")
         self.assertEqual(payload["queue"]["slots"][0]["nzo_id"], "SABnzbd_nzo_batch1")
+        self.assertEqual(payload["queue"]["slots"][0]["cat"], "tv")
         con = db.db_connect()
         with con:
             con.execute(
@@ -127,6 +128,28 @@ class ApiTests(QtTestCase):
         payload = self.sab("mode=history&apikey=secret")
         self.assertEqual(payload["history"]["slots"][0]["status"], "Completed")
         self.assertEqual(payload["history"]["slots"][0]["storage"], "/tmp/one")
+        self.assertEqual(payload["history"]["slots"][0]["category"], "tv")
+
+    def test_sab_addfile_carries_category_and_filename(self):
+        events = []
+        self.server.sab_add_requested.connect(
+            lambda data, batch, category, filename:
+            events.append((data, batch, category, filename))
+        )
+        boundary = "----trawler"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="name"; filename="Show{{pw}}.nzb"\r\n'
+            "Content-Type: application/x-nzb\r\n\r\n"
+        ).encode() + b"<nzb>data</nzb>" + f"\r\n--{boundary}--\r\n".encode()
+        self.sab(
+            "mode=addfile&cat=tv&apikey=secret", body,
+            f"multipart/form-data; boundary={boundary}",
+        )
+        self.assertTrue(process_until(self.app, lambda: bool(events), timeout=2))
+        self.assertEqual(events[0][0], b"<nzb>data</nzb>")
+        self.assertEqual(events[0][2], "tv")
+        self.assertEqual(events[0][3], "Show{{pw}}.nzb")
 
     def test_sab_get_config_uses_the_download_dir(self):
         self.server.download_dir = "/tmp/dl"
@@ -177,6 +200,24 @@ class ApiTests(QtTestCase):
             with self.assertRaises(urllib.error.HTTPError) as raised:
                 self.post("/add", b"123456789")
         self.assertEqual(raised.exception.code, 413)
+
+    def test_negative_content_length_is_rejected(self):
+        import socket
+        with socket.create_connection(("127.0.0.1", self.server.port), timeout=5) as sock:
+            sock.sendall(
+                b"POST /add HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"X-Api-Token: secret\r\nContent-Length: -1\r\n\r\n"
+            )
+            response = sock.recv(4096)
+        self.assertIn(b"400", response.split(b"\r\n", 1)[0])
+
+    def test_sab_delete_ignores_an_empty_batch(self):
+        events = []
+        self.server.sab_delete_requested.connect(events.append)
+        payload = self.sab("mode=delete&value=&apikey=secret")
+        self.app.processEvents()
+        self.assertFalse(payload["status"])
+        self.assertEqual(events, [])
 
     def test_not_found(self):
         with self.assertRaises(urllib.error.HTTPError) as raised:

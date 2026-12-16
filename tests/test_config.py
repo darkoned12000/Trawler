@@ -107,6 +107,35 @@ class LegacyMigrationTests(DatabaseTestCase):
         self.assertFalse(legacy_config.exists())
         self.assertFalse(legacy_data.exists())
 
+    def test_migration_falls_back_to_copy_when_rename_fails(self):
+        root = Path(self._tmp.name)
+        config_home = root / "xdg-config"
+        data_home = root / "xdg-data"
+        legacy_config = config_home / config.LEGACY_APP_NAME
+        legacy_data = data_home / config.LEGACY_APP_NAME
+        legacy_config.mkdir(parents=True)
+        legacy_data.mkdir(parents=True)
+        (legacy_config / "config.json").write_text("{}")
+        new_config = config_home / config.APP_NAME
+        new_data = data_home / config.APP_NAME
+        real_rename = Path.rename
+
+        def rename(source, target):
+            if source == legacy_config:
+                raise OSError("cross-device link")
+            return real_rename(source, target)
+
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config_home), "XDG_DATA_HOME": str(data_home)}), \
+             patch.object(config, "CONFIG_DIR", new_config), \
+             patch.object(config, "DATA_DIR", new_data), \
+             patch.object(Path, "rename", rename):
+            moved = config.migrate_legacy_paths()
+
+        self.assertEqual(len(moved), 2)
+        self.assertTrue((new_config / "config.json").exists())
+        self.assertFalse(legacy_config.exists())
+        self.assertFalse(legacy_data.exists())
+
     def test_existing_new_directory_is_left_alone(self):
         root = Path(self._tmp.name)
         config_home = root / "xdg-config"

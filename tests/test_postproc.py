@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 from trawler import postproc
@@ -12,6 +13,51 @@ HAS_7Z = bool(postproc.find_tool("7z"))
 
 
 class HelperTests(unittest.TestCase):
+    def test_is_sparse_without_st_blocks(self):
+        # Windows' os.stat_result has no st_blocks: never crash on it.
+        class Stat:
+            st_size = 10_000
+        self.assertFalse(postproc._is_sparse(Stat()))
+
+    def test_sfv_entries_cannot_escape_the_download_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release = root / "release"
+            release.mkdir()
+            outside = root / "outside.bin"
+            outside.write_bytes(b"secret")
+            crc = f"{zlib.crc32(b'secret') & 0xFFFFFFFF:08x}"
+            sfv = release / "set.sfv"
+            sfv.write_text(f"../outside.bin {crc}\n")
+            job = postproc.PostProcessJob(
+                [sfv], {"par2_verify": True, "auto_extract": False}
+            )
+            message, ok = job._sfv_step(sfv)
+            self.assertFalse(ok)
+            self.assertIn("unsafe path", message)
+
+    def test_is_encrypted_rar_header(self):
+        rar4_locked = b"Rar!\x1a\x07\x00" + b"\x00\x00" + b"\x73" + b"\x80\x00" + b"\x00" * 8
+        self.assertTrue(postproc.is_encrypted_rar_header(rar4_locked))
+        rar4_open = b"Rar!\x1a\x07\x00" + b"\x00\x00" + b"\x73" + b"\x00\x00" + b"\x00" * 8
+        self.assertFalse(postproc.is_encrypted_rar_header(rar4_open))
+        # RAR5: signature + CRC32 + vint(header size) + vint(header type).
+        rar5_locked = b"Rar!\x1a\x07\x01\x00" + b"\x00" * 4 + b"\x10" + b"\x04" + b"\x00" * 2
+        self.assertTrue(postproc.is_encrypted_rar_header(rar5_locked))
+        rar5_open = b"Rar!\x1a\x07\x01\x00" + b"\x00" * 4 + b"\x10" + b"\x01" + b"\x00" * 2
+        self.assertFalse(postproc.is_encrypted_rar_header(rar5_open))
+
+    def test_restore_missing_extensions_uses_magic_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            obfuscated = folder / "f8a92c1b0e4d"
+            obfuscated.write_bytes(b"Rar!\x1a\x07\x00" + b"\x00" * 20)
+            text = folder / "README"
+            text.write_text("just text")
+            self.assertEqual(postproc.restore_missing_extensions(folder), 1)
+            self.assertTrue((folder / "f8a92c1b0e4d.rar").exists())
+            self.assertTrue(text.exists())
+
     def test_split_rank_orders_volumes(self):
         names = ["set.part02.rar", "set.rar", "set.r00", "set.001", "set.part01.rar"]
         self.assertEqual(
@@ -160,6 +206,98 @@ class IntegrationTests(unittest.TestCase):
         summary = job._process()
         self.assertTrue(good.exists())
         self.assertIn("because verification failed", summary)
+
+
+class SafetyTests(unittest.TestCase):
+    def test_move_extracted_skips_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp) / "scratch"
+            scratch.mkdir()
+            folder = Path(tmp) / "out"
+            folder.mkdir()
+            target = Path(tmp) / "outside.txt"
+            target.write_text("secret")
+            (scratch / "link.txt").symlink_to(target)
+            (scratch / "real.txt").write_text("real")
+            moved = postproc.PostProcessJob._move_extracted(scratch, folder)
+            self.assertEqual([path.name for path in moved], ["real.txt"])
+            self.assertTrue(target.exists())
+
+    @unittest.skipUnless(HAS_7Z, "7z not installed")
+    def test_cancelled_job_does_not_delete_archives(self):
+        import zipfile
+        archive = Path(tempfile.mkdtemp(prefix="trawler-cancel-")) / "bundle.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("hello.txt", "hello")
+        job = postproc.PostProcessJob([archive], {
+            "par2_verify": False, "auto_extract": True, "delete_after_extract": True,
+        })
+        job._stop = True
+        summary = job._process()
+        self.assertTrue(archive.exists())
+        self.assertIn("cancelled", summary)
+        shutil.rmtree(archive.parent, ignore_errors=True)
+
+
+class AssemblyTests(unittest.TestCase):
+    def test_merges_sparse_slices_with_one_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            size = 10 * 1024 * 1024
+
+            def make(name, offset, data):
+                path = folder / name
+                with open(path, "wb") as handle:
+                    handle.truncate(size)
+                    handle.seek(offset)
+                    handle.write(data)
+                return path
+
+            first = make("movie.bin", 0, b"AAA")
+            second = make("movie (1).bin", 5_000_000, b"BBB")
+            merged, notes = postproc.assemble_parts(folder)
+            self.assertEqual(len(merged), 1)
+            self.assertEqual(len(notes), 1)
+            data = merged[0].read_bytes()
+            self.assertEqual(data[:3], b"AAA")
+            self.assertEqual(data[5_000_000:5_000_003], b"BBB")
+            self.assertEqual(merged[0], first)
+            self.assertFalse(second.exists())
+
+    def test_does_not_merge_dense_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "movie.bin").write_bytes(b"x" * 1000)
+            (folder / "movie (1).bin").write_bytes(b"y" * 1000)
+            merged, _notes = postproc.assemble_parts(folder)
+            self.assertEqual(merged, [])
+
+    def test_a_single_sparse_file_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "only.bin"
+            with open(path, "wb") as handle:
+                handle.truncate(1024 * 1024)
+                handle.write(b"x")
+            merged, _notes = postproc.assemble_parts(folder)
+            self.assertEqual(merged, [])
+            self.assertTrue(path.exists())
+
+    def test_post_processing_assembles_slices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            size = 4 * 1024 * 1024
+            for index, (offset, data) in enumerate([(0, b"one"), (2_000_000, b"two")]):
+                path = folder / f"set{'' if index == 0 else ' (1)'}.bin"
+                with open(path, "wb") as handle:
+                    handle.truncate(size)
+                    handle.seek(offset)
+                    handle.write(data)
+            job = postproc.PostProcessJob(
+                list(folder.iterdir()), {"par2_verify": False, "auto_extract": False}
+            )
+            summary = job._process()
+            self.assertIn("Assembled 2 part(s)", summary)
 
 
 class SfvTests(unittest.TestCase):

@@ -24,6 +24,14 @@ class LearningTests(unittest.TestCase):
         for expected in ("using-search", "using-browse", "using-downloads", "using-settings"):
             self.assertIn(expected, ids)
 
+    def test_practical_topics_exist(self):
+        ids = {topic["id"] for topic in learning.TOPICS}
+        for expected in (
+            "two-worlds", "usenet-vs-p2p", "backbones", "obfuscation",
+            "netiquette", "automation-guide",
+        ):
+            self.assertIn(expected, ids)
+
     def test_topic_titles_are_translated(self):
         german = learning.topics("de")
         self.assertEqual(len(german), len(learning.TOPICS))

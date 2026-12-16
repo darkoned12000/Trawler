@@ -13,17 +13,34 @@ from .utils import like_pattern
 def server_key(host, port):
     return f"{host.strip().lower()}:{port}"
 
+# Schema migrations are idempotent but expensive; run them once per database
+# file per process instead of on every one of the thousands of connections.
+_SCHEMA_READY = set()
+
+
+def _add_column(con, table, column, decl):
+    """ALTER TABLE ... ADD COLUMN, tolerating a concurrent initialiser."""
+    try:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
+
 def db_connect():
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(config.DATA_DIR / "groups.db", timeout=10)
+    db_path = config.DATA_DIR / "groups.db"
+    con = sqlite3.connect(db_path, timeout=10)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA busy_timeout = 10000")
     con.execute("PRAGMA synchronous = NORMAL")
+    schema_key = str(db_path.resolve())
+    if schema_key in _SCHEMA_READY:
+        return con
     con.execute("CREATE TABLE IF NOT EXISTS groups (server TEXT, name TEXT, count INTEGER, descr TEXT)")
     group_columns = {row[1] for row in con.execute("PRAGMA table_info(groups)")}
     for column, decl in (("posting", "TEXT DEFAULT ''"), ("high", "INTEGER DEFAULT 0"), ("low", "INTEGER DEFAULT 0")):
         if column not in group_columns:
-            con.execute(f"ALTER TABLE groups ADD COLUMN {column} {decl}")
+            _add_column(con, "groups", column, decl)
     con.execute("CREATE TABLE IF NOT EXISTS meta (server TEXT PRIMARY KEY, updated TEXT)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_groups_server ON groups(server)")
     if not con.execute(
@@ -33,12 +50,12 @@ def db_connect():
             "DELETE FROM groups WHERE rowid NOT IN "
             "(SELECT MIN(rowid) FROM groups GROUP BY server, name)"
         )
-        con.execute("CREATE UNIQUE INDEX idx_groups_server_name ON groups(server, name)")
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_server_name ON groups(server, name)")
     con.execute("CREATE TABLE IF NOT EXISTS subscriptions (server TEXT, name TEXT, PRIMARY KEY(server, name))")
     subscription_columns = {row[1] for row in con.execute("PRAGMA table_info(subscriptions)")}
     for column, decl in (("folder", "TEXT DEFAULT ''"), ("favorite", "INTEGER DEFAULT 0"), ("added", "TEXT DEFAULT ''")):
         if column not in subscription_columns:
-            con.execute(f"ALTER TABLE subscriptions ADD COLUMN {column} {decl}")
+            _add_column(con, "subscriptions", column, decl)
     # Per-group reading state: the highest article number the user has seen,
     # and the highest one already downloaded into the header cache.
     con.execute(
@@ -47,7 +64,9 @@ def db_connect():
     )
     state_columns = {row[1] for row in con.execute("PRAGMA table_info(group_state)")}
     if "last_fetched" not in state_columns:
-        con.execute("ALTER TABLE group_state ADD COLUMN last_fetched INTEGER DEFAULT 0")
+        _add_column(con, "group_state", "last_fetched", "INTEGER DEFAULT 0")
+    if "days_resume" not in state_columns:
+        _add_column(con, "group_state", "days_resume", "INTEGER DEFAULT 0")
     con.execute(
         "CREATE TABLE IF NOT EXISTS headers ("
         "server TEXT, group_name TEXT, article INTEGER, message_id TEXT, subject TEXT, "
@@ -57,11 +76,13 @@ def db_connect():
     header_columns = {row[1] for row in con.execute("PRAGMA table_info(headers)")}
     for column in ("seen", "bookmarked"):
         if column not in header_columns:
-            con.execute(f"ALTER TABLE headers ADD COLUMN {column} INTEGER DEFAULT 0")
+            _add_column(con, "headers", column, "INTEGER DEFAULT 0")
     for column in ("tag", "note"):
         if column not in header_columns:
-            con.execute(f"ALTER TABLE headers ADD COLUMN {column} TEXT DEFAULT ''")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_article ON headers(server, group_name, article)")
+            _add_column(con, "headers", column, "TEXT DEFAULT ''")
+    # The composite primary key (server, group_name, article) already covers
+    # this index, so a separate one only slows inserts down.
+    con.execute("DROP INDEX IF EXISTS idx_headers_group_article")
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_group_date ON headers(server, group_name, timestamp)")
     con.execute("DROP INDEX IF EXISTS idx_headers_group_subject")
     con.execute("CREATE INDEX IF NOT EXISTS idx_headers_author ON headers(server, author)")
@@ -106,9 +127,11 @@ def db_connect():
         "created TEXT DEFAULT '', updated TEXT DEFAULT '')"
     )
     queue_columns = {row[1] for row in con.execute("PRAGMA table_info(queue)")}
-    for column, decl in (("batch", "TEXT DEFAULT ''"), ("final_path", "TEXT DEFAULT ''")):
+    for column, decl in (("batch", "TEXT DEFAULT ''"), ("final_path", "TEXT DEFAULT ''"),
+                         ("password", "TEXT DEFAULT ''"), ("pause_kind", "TEXT DEFAULT ''"),
+                         ("category", "TEXT DEFAULT ''")):
         if column not in queue_columns:
-            con.execute(f"ALTER TABLE queue ADD COLUMN {column} {decl}")
+            _add_column(con, "queue", column, decl)
     con.execute(
         "CREATE TABLE IF NOT EXISTS queue_parts ("
         "queue_id INTEGER NOT NULL, article INTEGER NOT NULL, message_id TEXT NOT NULL, "
@@ -151,6 +174,14 @@ def db_connect():
         "created TEXT DEFAULT '')"
     )
     con.execute("CREATE INDEX IF NOT EXISTS idx_wishlist_server ON wishlist(server, id)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS processed_batches "
+        "(server TEXT, batch TEXT, PRIMARY KEY(server, batch))"
+    )
+    # DDL runs inside sqlite3's implicit transaction; without this commit the
+    # schema would be rolled back when the first connection closes.
+    con.commit()
+    _SCHEMA_READY.add(schema_key)
     return con
 
 def save_groups(key, rows):
@@ -287,6 +318,28 @@ def load_group_state(key, group_name):
     con.close()
     return row or (0, 0)
 
+def load_days_resume(key, group_name):
+    """The article number where an interrupted 'last N days' fetch stopped."""
+    con = db_connect()
+    row = con.execute(
+        "SELECT COALESCE(days_resume, 0) FROM group_state WHERE server = ? AND name = ?",
+        (key, group_name),
+    ).fetchone()
+    con.close()
+    return row[0] if row else 0
+
+
+def set_days_resume(key, group_name, article):
+    con = db_connect()
+    with con:
+        con.execute(
+            "INSERT INTO group_state(server, name, days_resume) VALUES (?, ?, ?) "
+            "ON CONFLICT(server, name) DO UPDATE SET days_resume = excluded.days_resume",
+            (key, group_name, int(article)),
+        )
+    con.close()
+
+
 def save_header_chunk(key, group_name, rows, fetched_through):
     """Store a chunk of headers and advance the resume point atomically."""
     con = db_connect()
@@ -399,21 +452,23 @@ def purge_group_headers(key, group_name):
 QUEUE_FIELDS = {
     "name", "temp_path", "final_dir", "expected_parts", "total_bytes",
     "priority", "position", "status", "error", "batch", "final_path",
+    "pause_kind", "category",
 }
 
 
 def queue_insert(server, group_name, name, temp_path, final_dir, expected_parts,
-                 total_bytes, priority, position, parts, batch=""):
+                 total_bytes, priority, position, parts, batch="", password="",
+                 category=""):
     """Add one file to the queue. parts are (article, message_id, part_number, bytes)."""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     con = db_connect()
     with con:
         cursor = con.execute(
             "INSERT INTO queue (server, group_name, name, temp_path, final_dir, expected_parts, "
-            "total_bytes, priority, position, batch, status, created, updated) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+            "total_bytes, priority, position, batch, password, category, status, created, updated) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
             (server, group_name, name, temp_path, final_dir, expected_parts,
-             total_bytes, priority, position, batch, now, now),
+             total_bytes, priority, position, batch, password, category, now, now),
         )
         queue_id = cursor.lastrowid
         con.executemany(
@@ -538,6 +593,40 @@ def queue_delete_finished(server):
     return len(ids)
 
 
+def mark_batch_processed(server, batch):
+    """Remember that post-processing already ran for a batch."""
+    if not batch:
+        return
+    con = db_connect()
+    with con:
+        con.execute(
+            "INSERT OR IGNORE INTO processed_batches(server, batch) VALUES (?, ?)",
+            (server, batch),
+        )
+    con.close()
+
+
+def load_processed_batches(server):
+    con = db_connect()
+    rows = con.execute(
+        "SELECT batch FROM processed_batches WHERE server = ?", (server,)
+    ).fetchall()
+    con.close()
+    return {row[0] for row in rows if row[0]}
+
+
+def clear_batch_processed(server, batch):
+    if not batch:
+        return
+    con = db_connect()
+    with con:
+        con.execute(
+            "DELETE FROM processed_batches WHERE server = ? AND batch = ?",
+            (server, batch),
+        )
+    con.close()
+
+
 def queue_set_positions(server, ordered_ids):
     con = db_connect()
     with con:
@@ -603,7 +692,12 @@ def search_index_needed():
 
 
 def rebuild_search_index(connection=None):
-    """Rebuild the FTS index from the headers table (idempotent)."""
+    """Rebuild the FTS index from the headers table (idempotent).
+
+    A caller-supplied connection keeps its own transaction: this function then
+    neither commits nor rolls back.
+    """
+    own = connection is None
     con = connection or db_connect()
     try:
         con.execute("INSERT INTO headers_fts(headers_fts) VALUES('rebuild')")
@@ -611,12 +705,14 @@ def rebuild_search_index(connection=None):
             "INSERT INTO settings(key, value) VALUES ('search_index_built', '1') "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
-        con.commit()
+        if own:
+            con.commit()
     except Exception:
-        con.rollback()
+        if own:
+            con.rollback()
         raise
     finally:
-        if connection is None:
+        if own:
             con.close()
 
 
@@ -625,10 +721,13 @@ def fts_query(text):
     include, exclude = parse_search_query(text)
 
     def term(value):
+        value = (value or "").strip()
+        if not value:
+            return ""
         return '"' + value.replace('"', '""') + '"*'
 
-    positive = " AND ".join(term(value) for value in include)
-    negative = " OR ".join(term(value) for value in exclude)
+    positive = " AND ".join(filter(None, (term(value) for value in include)))
+    negative = " OR ".join(filter(None, (term(value) for value in exclude)))
     if positive and negative:
         return f"({positive}) NOT ({negative})"
     return positive
@@ -958,6 +1057,17 @@ def clear_history(server):
     con.close()
 
 
+def history_names(server):
+    """Names already downloaded successfully (for import duplicate checks)."""
+    con = db_connect()
+    rows = con.execute(
+        "SELECT DISTINCT name FROM history WHERE server = ? AND status = 'completed'",
+        (server,),
+    ).fetchall()
+    con.close()
+    return {row[0] for row in rows if row[0]}
+
+
 # --------------------------------------------------------------------------
 # Wish list
 # --------------------------------------------------------------------------
@@ -1091,12 +1201,21 @@ def cache_article(message_id, body, keep=500, max_bytes=200 * 1024 * 1024):
             "(SELECT rowid FROM article_cache ORDER BY rowid DESC LIMIT ?)",
             (int(keep),),
         )
-        while con.execute(
+        total = con.execute(
             "SELECT COALESCE(SUM(LENGTH(body)), 0) FROM article_cache"
-        ).fetchone()[0] > int(max_bytes):
-            con.execute(
-                "DELETE FROM article_cache WHERE rowid = (SELECT MIN(rowid) FROM article_cache)"
-            )
+        ).fetchone()[0]
+        if total > int(max_bytes):
+            # One scan, then delete the oldest rows in a single statement.
+            excess = total - int(max_bytes)
+            doomed, freed = [], 0
+            for rowid, size in con.execute(
+                "SELECT rowid, LENGTH(body) FROM article_cache ORDER BY rowid"
+            ):
+                if freed >= excess:
+                    break
+                doomed.append((rowid,))
+                freed += size
+            con.executemany("DELETE FROM article_cache WHERE rowid = ?", doomed)
     con.close()
 
 

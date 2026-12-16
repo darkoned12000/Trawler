@@ -1,17 +1,21 @@
 """The main window: Browse / Downloads / History."""
 import html
 import json
+import re
 import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QLocale, QPointF, QRect, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QEvent, QLocale, QPointF, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import (
-    QAction, QActionGroup, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap, QPolygonF,
+    QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen,
+    QPixmap, QPolygonF, QSyntaxHighlighter, QTextCharFormat,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -39,6 +43,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QStyledItemDelegate,
     QTabWidget,
     QTableView,
@@ -47,6 +52,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTextBrowser,
+    QTextEdit,
     QToolButton,
     QTreeView,
     QVBoxLayout,
@@ -113,15 +119,18 @@ from .dialogs import (
     StatisticsDialog,
     WishlistDialog,
     WishlistItemDialog,
+    format_log_html,
 )
 from .indexers import CATEGORIES as INDEXER_CATEGORIES, NewznabClient
 from .jobs import (
     ArticleFetchJob,
     AvailabilityJob,
+    BackgroundTask,
     HeaderFetchJob,
     IndexerFetchJob,
     IndexerSearchJob,
     NzbUrlFetchJob,
+    PostJob,
     RssCheckJob,
     SearchIndexJob,
     WebhookJob,
@@ -138,6 +147,8 @@ from .models import (
     analyze_collection,
     build_post_nodes,
     build_thread_nodes,
+    download_order,
+    download_rank,
     file_role,
     format_summary,
     post_summary,
@@ -146,11 +157,12 @@ from .models import (
 )
 from . import learning
 from .importers import parse_pan_home, parse_sabnzbd_ini
-from .parsing import parse_natural_query, parse_subject, release_metadata
+from .parsing import GROUP_CATEGORIES, parse_natural_query, parse_subject, release_metadata
 from .plugins import PluginManager
 from .posting import binary_subject, build_binary_articles, build_text_article, nzb_entries
 from .postproc import PostProcessJob
 from .queue import PRIORITY_LEVELS, QueueManager
+from .viewers import InfoViewer, InfoViewerDialog, is_info_file
 from .utils import (
     date_with_age, format_duration, format_speed, human_size, normalize_message_id,
     redact_secrets, safe_filename,
@@ -245,6 +257,79 @@ class SparklineDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class UsenetTextHighlighter(QSyntaxHighlighter):
+    """Colours quote levels, signatures and URLs in text posts."""
+
+    QUOTE_RE = re.compile(r"^(\s*)(>+)")
+    URL_RE = re.compile(r"https?://[^\s<>]+")
+    QUOTE_COLOURS = ("#6a9955", "#4a90d9", "#c586c0", "#d18616")
+
+    def __init__(self, document):
+        super().__init__(document)
+        self.signature_format = QTextCharFormat()
+        self.signature_format.setForeground(QColor("#8a8f98"))
+        self.signature_format.setFontItalic(True)
+        self.url_format = QTextCharFormat()
+        self.url_format.setForeground(QColor("#4a90d9"))
+        self.url_format.setFontUnderline(True)
+        self.quote_formats = []
+        for colour in self.QUOTE_COLOURS:
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(colour))
+            self.quote_formats.append(fmt)
+
+    def highlightBlock(self, text):
+        if self.previousBlockState() == 1 or re.match(r"^--\s*$", text):
+            # Everything after the classic "-- " is the signature.
+            self.setFormat(0, len(text), self.signature_format)
+            self.setCurrentBlockState(1)
+            return
+        self.setCurrentBlockState(0)
+        quote = self.QUOTE_RE.match(text)
+        if quote:
+            depth = min(len(quote.group(2)), len(self.quote_formats)) - 1
+            self.setFormat(0, len(text), self.quote_formats[depth])
+        for url in self.URL_RE.finditer(text):
+            self.setFormat(url.start(), url.end() - url.start(), self.url_format)
+
+
+class EmptyStateCard(QFrame):
+    """A friendly launchpad shown instead of the posts tree when nothing is open."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("emptyStateCard")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(32, 32, 32, 32)
+        layout.setSpacing(8)
+        layout.addStretch(1)
+        title = QLabel("Start here")
+        title.setObjectName("emptyStateTitle")
+        title.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title)
+        self.hint = QLabel("")
+        self.hint.setObjectName("emptyState")
+        self.hint.setWordWrap(True)
+        self.hint.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.hint)
+        self.actions_layout = QVBoxLayout()
+        self.actions_layout.setContentsMargins(0, 10, 0, 0)
+        self.actions_layout.setSpacing(6)
+        layout.addLayout(self.actions_layout)
+        layout.addStretch(1)
+
+    def setText(self, text):
+        self.hint.setText(text)
+
+    def add_action(self, label, tooltip, slot):
+        button = QPushButton(label)
+        button.setObjectName("quickAction")
+        button.setToolTip(tooltip)
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(slot)
+        self.actions_layout.addWidget(button, 0, Qt.AlignHCenter)
+
+
 class SpeedGraph(QWidget):
     """Small filled line graph of recent download speed samples."""
 
@@ -300,10 +385,17 @@ class MainWindow(QMainWindow):
         self._rss_pending = []
         self._rss_fetch_job = None
         self._auto_scanning = False
+        self._background_jobs = set()
+        self._watch_job = None
+        self._auto_job = None
+        self._import_job = None
         self._postprocess_queue = []
         self._postprocessed_paths = set()
         self._last_postprocess_paths = []
         self._last_postprocess_folder = None
+        self._recovery_holds = {}
+        self._postprocess_batch = None
+        self._nzblnk_password = ""
         self._sab_jobs = set()
         self._details_visible = True
         self._last_split_sizes = None
@@ -313,6 +405,8 @@ class MainWindow(QMainWindow):
         self.article_cache = {}
         self.pending_article = None
         self.preview_message_id = None
+        self.preview_name = ""
+        self.preview_raw_shown = False
         self.category_label = ""
         self.detail_node = None
         self._threads_user_set = False
@@ -323,6 +417,7 @@ class MainWindow(QMainWindow):
         self.theme_name = self.config.get("theme", "system")
         self.queue_manager = QueueManager(self.config, self)
         self._quota_warned = set()
+        self._quota_paused_month = ""
         self._bandwidth_timer = QTimer(self)
         self._bandwidth_timer.setInterval(30_000)
         self._bandwidth_timer.timeout.connect(self._bandwidth_tick)
@@ -426,7 +521,15 @@ class MainWindow(QMainWindow):
         self.group_search = QLineEdit()
         self.group_search.setPlaceholderText(self.tr("Filter newsgroups…"))
         self.group_search.setClearButtonEnabled(True)
+        self.group_category_filter = QComboBox()
+        self.group_category_filter.addItem(self.tr("All categories"), "")
+        for category in GROUP_CATEGORIES:
+            self.group_category_filter.addItem(self.tr(category), category)
+        self.group_category_filter.setToolTip(
+            self.tr("Show only groups in one discovery category")
+        )
         self.hide_empty_groups = QCheckBox(self.tr("Hide empty"))
+        self.hide_empty_groups.setChecked(True)
         self.columns_btn = QToolButton()
         self.columns_btn.setText(self.tr("Columns ▾"))
         self.columns_btn.setPopupMode(QToolButton.InstantPopup)
@@ -443,6 +546,7 @@ class MainWindow(QMainWindow):
         self.description_column_action.toggled.connect(lambda visible: self._set_optional_group_column(2, visible))
         self.posting_column_action.toggled.connect(lambda visible: self._set_optional_group_column(3, visible))
         group_search_row.addWidget(self.group_search, 1)
+        group_search_row.addWidget(self.group_category_filter)
         group_search_row.addWidget(self.hide_empty_groups)
         self.directory_btn = QToolButton()
         self.directory_btn.setText(self.tr("Directory"))
@@ -461,6 +565,8 @@ class MainWindow(QMainWindow):
         self.all_groups_model = GroupModel()
         self.subscribed_groups_model = SubscriptionModel()
         self.all_groups_table = self._make_group_table(self.all_groups_model, "all_groups")
+        # New users should see active groups first, not zzz.* test groups.
+        self.all_groups_table.sortByColumn(1, Qt.DescendingOrder)
         self.subscribed_groups_table = self._make_subscription_table()
         self.group_tabs.addTab(self.all_groups_table, self.tr("Discover"))
         self.group_tabs.setTabToolTip(0, self.tr("Browse all Usenet newsgroups"))
@@ -485,6 +591,7 @@ class MainWindow(QMainWindow):
 
         group_actions = QHBoxLayout()
         self.subscribe_btn = QPushButton(self.tr("Subscribe"))
+        self.subscribe_btn.setObjectName("primaryBtn")
         self.unsubscribe_btn = QPushButton(self.tr("Unsubscribe"))
         self.subscribe_btn.setEnabled(False)
         self.unsubscribe_btn.setEnabled(False)
@@ -559,7 +666,7 @@ class MainWindow(QMainWindow):
         self.post_tree.sortByColumn(5, Qt.DescendingOrder)
         self.post_tree.setUniformRowHeights(True)
         self.post_tree.setSelectionBehavior(QTreeView.SelectRows)
-        self.post_tree.setSelectionMode(QTreeView.SingleSelection)
+        self.post_tree.setSelectionMode(QTreeView.ExtendedSelection)
         self.post_tree.setEditTriggers(QTreeView.NoEditTriggers)
         self.post_tree.setAlternatingRowColors(True)
         self.post_tree.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -570,13 +677,31 @@ class MainWindow(QMainWindow):
         self.post_tree.hide()
         middle.addWidget(self.post_tree, 1)
 
-        self.posts_placeholder = QLabel(
+        self.posts_placeholder = EmptyStateCard()
+        self.posts_placeholder.setText(
             "Select a subscribed group to browse its posts.\n\n"
             "Double-click a group to choose what to download."
         )
-        self.posts_placeholder.setAlignment(Qt.AlignCenter)
-        self.posts_placeholder.setWordWrap(True)
-        self.posts_placeholder.setObjectName("emptyState")
+        self.posts_placeholder.add_action(
+            "Import an NZB file…",
+            "Drop an .nzb anywhere in this window or browse your disk",
+            self._import_nzb_dialog,
+        )
+        self.posts_placeholder.add_action(
+            "Explore newsgroups…",
+            "Browse the server's groups by topic and activity",
+            self.open_group_directory,
+        )
+        self.posts_placeholder.add_action(
+            "Search headers and indexers…",
+            "Focus the search bar; Enter also queries configured indexers",
+            lambda: self.global_search.setFocus(),
+        )
+        self.posts_placeholder.add_action(
+            "New to Usenet? Take the tour",
+            "Open the visual beginner guide in the Learning Center",
+            lambda: self._open_learning_topic("welcome"),
+        )
         middle.addWidget(self.posts_placeholder, 1)
 
         self.headers_note = QLabel("")
@@ -654,6 +779,12 @@ class MainWindow(QMainWindow):
             self.tr("Show an NFO, text or image file in the Article preview tab")
         )
         manifest_actions.addWidget(self.preview_file_btn)
+        self.queue_file_btn = QPushButton(self.tr("Queue selected file"))
+        self.queue_file_btn.setEnabled(False)
+        self.queue_file_btn.setToolTip(
+            self.tr("Add just this file from the collection to the download queue")
+        )
+        manifest_actions.addWidget(self.queue_file_btn)
         manifest_actions.addStretch(1)
         files_layout.addLayout(manifest_actions)
         self.detail_tabs.addTab(self.files_page, self.tr("Files"))
@@ -676,22 +807,56 @@ class MainWindow(QMainWindow):
         self.article_page = QWidget()
         article_layout = QVBoxLayout(self.article_page)
         article_layout.setContentsMargins(0, 4, 0, 0)
+        self.article_stack = QStackedWidget()
+        self.preview_page = QWidget()
+        preview_layout = QVBoxLayout(self.preview_page)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
         self.article_image = QLabel()
         self.article_image.setAlignment(Qt.AlignCenter)
         self.article_image.hide()
-        article_layout.addWidget(self.article_image)
+        preview_tools = QHBoxLayout()
+        preview_tools.setContentsMargins(0, 0, 0, 0)
+        self.preview_smaller_btn = QToolButton()
+        self.preview_smaller_btn.setText("A−")
+        self.preview_smaller_btn.setToolTip(self.tr("Smaller preview text"))
+        self.preview_larger_btn = QToolButton()
+        self.preview_larger_btn.setText("A+")
+        self.preview_larger_btn.setToolTip(self.tr("Larger preview text (Ctrl+wheel also zooms)"))
+        self.preview_font_label = QLabel("")
+        self.preview_font_label.setObjectName("mutedHint")
+        self.preview_wrap_check = QCheckBox(self.tr("Wrap lines"))
+        self.preview_wrap_check.setToolTip(
+            self.tr("Wrap long lines instead of scrolling sideways")
+        )
+        preview_tools.addWidget(self.preview_smaller_btn)
+        preview_tools.addWidget(self.preview_larger_btn)
+        preview_tools.addWidget(self.preview_font_label)
+        preview_tools.addStretch(1)
+        preview_tools.addWidget(self.preview_wrap_check)
+        preview_layout.addLayout(preview_tools)
+        preview_layout.addWidget(self.article_image)
         self.article_preview = QPlainTextEdit()
         self.article_preview.setReadOnly(True)
         self.article_preview.setPlaceholderText(self.tr("Select a text post to read it here."))
-        preview_font = QFont("Monospace")
-        preview_font.setStyleHint(QFont.TypeWriter)
-        preview_font.setPointSize(9)
-        self.article_preview.setFont(preview_font)
-        article_layout.addWidget(self.article_preview, 1)
+        self.article_highlighter = UsenetTextHighlighter(self.article_preview.document())
+        self.article_preview.installEventFilter(self)
+        preview_layout.addWidget(self.article_preview, 1)
+        self.preview_smaller_btn.clicked.connect(lambda: self._adjust_preview_font(-1))
+        self.preview_larger_btn.clicked.connect(lambda: self._adjust_preview_font(1))
+        self.preview_wrap_check.toggled.connect(self._set_preview_wrap)
+        self._preview_save_timer = QTimer(self)
+        self._preview_save_timer.setSingleShot(True)
+        self._preview_save_timer.setInterval(600)
+        self._preview_save_timer.timeout.connect(self._save_config)
+        self._apply_preview_style()
         self.read_article_btn = QPushButton(self.tr("Read article"))
         self.read_article_btn.setEnabled(False)
         self.read_article_btn.setToolTip(self.tr("Load the text of the selected single-part post into the preview"))
-        article_layout.addWidget(self.read_article_btn)
+        preview_layout.addWidget(self.read_article_btn)
+        self.info_viewer = InfoViewer()
+        self.article_stack.addWidget(self.preview_page)
+        self.article_stack.addWidget(self.info_viewer)
+        article_layout.addWidget(self.article_stack, 1)
         self.detail_tabs.addTab(self.article_page, self.tr("Article preview"))
 
         # Post Article: always available, targeting the group being browsed.
@@ -702,6 +867,7 @@ class MainWindow(QMainWindow):
         post_layout.addWidget(self.post_composer, 1)
         post_actions = QHBoxLayout()
         self.post_send_btn = QPushButton(self.tr("Post"))
+        self.post_send_btn.setObjectName("primaryBtn")
         self.post_clear_btn = QPushButton(self.tr("Clear"))
         post_actions.addWidget(self.post_send_btn)
         post_actions.addWidget(self.post_clear_btn)
@@ -713,6 +879,7 @@ class MainWindow(QMainWindow):
         self.detail_actions = QHBoxLayout()
         self.detail_actions.addStretch(1)
         self.download_btn = QPushButton(self.tr("Download"))
+        self.download_btn.setObjectName("primaryBtn")
         self.download_btn.setAccessibleName("Download selected")
         self.download_btn.setEnabled(False)
         self.download_btn.setToolTip(self.tr("Download the selected file or collection"))
@@ -754,16 +921,17 @@ class MainWindow(QMainWindow):
         )
         log_header.addWidget(self.copy_log_btn)
         drawer_layout.addLayout(log_header)
-        self.log_box = QPlainTextEdit()
+        self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setMaximumBlockCount(500)
-        self.log_box.setMaximumHeight(160)
+        self.log_box.document().setMaximumBlockCount(500)
         self.log_box.setPlaceholderText(self.tr("Connection and download messages appear here."))
         self.log_box.setToolTip(self.tr("Select text and press Ctrl+C, or use 'Copy all'."))
         log_font = QFont("Monospace")
         log_font.setStyleHint(QFont.TypeWriter)
         log_font.setPointSize(9)
         self.log_box.setFont(log_font)
+        # Show 15 lines without scrolling (the old 160 px cap showed ~9).
+        self.log_box.setFixedHeight(self.log_box.fontMetrics().lineSpacing() * 15 + 12)
         drawer_layout.addWidget(self.log_box)
         outer.addWidget(self.log_drawer)
         self.log_toggle_btn.toggled.connect(self._set_log_drawer_expanded)
@@ -793,6 +961,7 @@ class MainWindow(QMainWindow):
         self.toggle_queue_btn.clicked.connect(self.toggle_queue)
         self.group_search.textChanged.connect(self._filter_group_tables)
         self.hide_empty_groups.toggled.connect(self._filter_group_tables)
+        self.group_category_filter.currentIndexChanged.connect(self._filter_group_tables)
         self.folder_filter.currentIndexChanged.connect(self._filter_group_tables)
         self.group_tabs.currentChanged.connect(self._group_tab_changed)
         self.subscribe_btn.clicked.connect(self.subscribe_selected_group)
@@ -838,6 +1007,7 @@ class MainWindow(QMainWindow):
         self.preview_file_btn.clicked.connect(
             lambda: self._preview_manifest_file(self._selected_manifest_row())
         )
+        self.queue_file_btn.clicked.connect(self._queue_manifest_file)
         self.check_availability_btn.clicked.connect(self._check_selected_availability)
         self.post_send_btn.clicked.connect(self._send_post_from_tab)
         self.post_clear_btn.clicked.connect(self.post_composer.clear)
@@ -913,7 +1083,22 @@ class MainWindow(QMainWindow):
         self.config.setdefault("column_widths", {})[name] = widths
 
     def _set_optional_group_column(self, column, visible):
+        if column == 2:
+            self._update_optional_group_columns()
+            return
         self.all_groups_table.setColumnHidden(column, not visible)
+
+    def _update_optional_group_columns(self):
+        # The server often repeats the group name as its description; there is
+        # nothing to show then, so hide the column and disable its toggle.
+        redundant = self.all_groups_model.descriptions_are_redundant
+        self.description_column_action.setEnabled(not redundant)
+        self.all_groups_table.setColumnHidden(
+            2, redundant or not self.description_column_action.isChecked()
+        )
+        self.all_groups_table.setColumnHidden(
+            3, not self.posting_column_action.isChecked()
+        )
 
     def _server_key(self):
         primary = config.primary_server(self.config)
@@ -922,7 +1107,8 @@ class MainWindow(QMainWindow):
     def _filter_group_tables(self, *_):
         query = self.group_search.text()
         hide_empty = self.hide_empty_groups.isChecked()
-        self.all_groups_model.apply_filter(query, hide_empty)
+        category = self.group_category_filter.currentData() or ""
+        self.all_groups_model.apply_filter(query, hide_empty, category)
         self.subscribed_groups_model.apply_filter(query, self.folder_filter.currentData() or "", hide_empty)
         self._update_group_count()
 
@@ -957,6 +1143,7 @@ class MainWindow(QMainWindow):
         self._refresh_folder_filter()
         self._refresh_search_group_menu()
         self._filter_group_tables()
+        self._update_optional_group_columns()
         self._update_group_buttons()
 
     def _refresh_search_group_menu(self):
@@ -1085,6 +1272,7 @@ class MainWindow(QMainWindow):
         self._manifest_nodes = []
         self.manifest_insights.clear()
         self.preview_file_btn.setEnabled(False)
+        self.queue_file_btn.setEnabled(False)
         self.availability_body.clear()
         self.check_availability_btn.setEnabled(False)
         self.detail_node = None
@@ -1145,6 +1333,23 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Marked {name} as read")
         self._log(f"Marked {name} as read.")
 
+    def _run_background(self, function, on_success, on_error=None):
+        """Run function off the UI thread; callbacks always run on the UI thread."""
+        job = BackgroundTask(function, self)
+        self._background_jobs.add(job)
+        job.succeeded.connect(on_success, Qt.QueuedConnection)
+        job.failed.connect(on_error or self._log, Qt.QueuedConnection)
+        job.finished.connect(self._background_finished)
+        job.start()
+        return job
+
+    def _background_finished(self):
+        job = self.sender()
+        if job is None:
+            return
+        self._background_jobs.discard(job)
+        job.deleteLater()
+
     def _set_log_drawer_expanded(self, expanded):
         expanded = bool(expanded)
         for widget in (self.log_toggle_btn, getattr(self, "log_drawer_action", None)):
@@ -1168,10 +1373,10 @@ class MainWindow(QMainWindow):
         if len(self._log_lines) > 5000:
             del self._log_lines[:1000]
         bar = self.log_box.verticalScrollBar()
-        at_bottom = bar.value() >= bar.maximum() - 4
-        self.log_box.appendPlainText(line)
-        if at_bottom:
-            bar.setValue(bar.maximum())
+        previous = bar.value()
+        at_bottom = previous >= bar.maximum() - 4
+        self.log_box.append(format_log_html(line, getattr(self, "_log_dark", False)))
+        bar.setValue(bar.maximum() if at_bottom else previous)
         if self.log_box.isHidden():
             self._log_attention = getattr(self, "_log_attention", 0) + 1
             self.log_attention.setText(
@@ -1600,7 +1805,10 @@ class MainWindow(QMainWindow):
             self._log(f"Deleted saved search '{search['name']}'.")
 
     def _indexer_node(self, result):
-        node = PostNode("indexer", result["title"], result.get("indexer", ""), result.get("group", ""))
+        title = result["title"]
+        if result.get("password_status"):
+            title = "🔒 " + title
+        node = PostNode("indexer", title, result.get("indexer", ""), result.get("group", ""))
         node.payload = result
         node.parts.append({
             "article": 0, "subject": result["title"], "author": result.get("indexer", ""),
@@ -1660,7 +1868,11 @@ class MainWindow(QMainWindow):
         title = payload.get("title", "indexer NZB")
         self.indexer_fetch_job = IndexerFetchJob(client, payload.get("nzb_url", ""), self)
         self.indexer_fetch_job.succeeded.connect(
-            lambda data, label=title: self.import_nzb(data, label=label)
+            lambda data, label=title: self.import_nzb(
+                data, label=label,
+                extra_password=self._take_nzblnk_password(),
+                http_headers=getattr(self.indexer_fetch_job, "headers", {}),
+            )
         )
         self.indexer_fetch_job.failed.connect(self._indexer_download_failed)
         self.indexer_fetch_job.finished.connect(self._indexer_fetch_finished)
@@ -1748,8 +1960,19 @@ class MainWindow(QMainWindow):
         indexes = self.post_tree.selectionModel().selectedRows()
         if not indexes:
             return
-        node = indexes[0].internalPointer()
+        current = self.post_tree.currentIndex()
+        node = (
+            current.internalPointer() if current.isValid()
+            else indexes[0].internalPointer()
+        )
         self._show_node_details(node)
+        if len(indexes) > 1 and node.kind != "indexer":
+            self.download_btn.setText(
+                self.tr("Download selected ({count})").format(count=len(indexes))
+            )
+            self.download_btn.setEnabled(
+                any(index.internalPointer().articles for index in indexes)
+            )
         if node.kind == "indexer":
             self._clear_preview("Indexer results are downloaded as NZB files.")
             return
@@ -1760,7 +1983,12 @@ class MainWindow(QMainWindow):
             if self.detail_tabs.currentWidget() is self.article_page:
                 self.detail_tabs.setCurrentWidget(self.files_page)
         elif len(node.parts) == 1:
-            self._clear_preview("Use the 'Read article' button to preview this post.")
+            message_id = normalize_message_id(node.parts[0].get("message_id", ""))
+            if message_id and self._cached_article_text(message_id) is not None:
+                # Already fetched once: show it again without another request.
+                self._load_article_for(node)
+            else:
+                self._clear_preview("Use the 'Read article' button to preview this post.")
         else:
             self._clear_preview("Multipart posts cannot be previewed as text.")
 
@@ -1770,6 +1998,9 @@ class MainWindow(QMainWindow):
 
     def _clear_preview(self, hint="Select a text post to read it here."):
         self.preview_message_id = None
+        self.preview_name = ""
+        self.preview_raw_shown = False
+        self.article_stack.setCurrentWidget(self.preview_page)
         self.article_preview.clear()
         self.article_preview.setPlaceholderText(hint)
         self.article_image.hide()
@@ -1784,19 +2015,88 @@ class MainWindow(QMainWindow):
             self._clear_preview("This post has no message-ID, so it cannot be fetched.")
             return
         self.preview_message_id = message_id
+        self.preview_name = node.name
+        self.preview_raw_shown = False
+        cached = self._cached_article_text(message_id)
+        if cached is not None:
+            self._show_preview_text(cached)
+            return
+        self.article_preview.clear()
+        self.article_preview.setPlaceholderText(self.tr("Loading article…"))
+        self.pending_article = message_id
+        self._start_next_article()
+
+    def _cached_article_text(self, message_id):
+        """The fetched article text from memory or the local cache, if any."""
         cached = self.article_cache.get(message_id)
         if cached is None:
             stored = get_cached_article(message_id)
             if stored is not None:
                 cached = stored.decode("utf-8", "replace")
                 self.article_cache[message_id] = cached
-        if cached is not None:
-            self.article_preview.setPlainText(cached)
-            return
-        self.article_preview.clear()
-        self.article_preview.setPlaceholderText(self.tr("Loading article…"))
-        self.pending_article = message_id
-        self._start_next_article()
+        return cached
+
+    def _show_preview_text(self, text):
+        """Route a preview to the NFO/checksum viewer or the plain text pane."""
+        # A new preview starts without media; _article_image_ready re-shows it.
+        self.article_image.hide()
+        if is_info_file(self.preview_name):
+            self.info_viewer.set_verify_dir(str(self._download_dir(self.current_group)))
+            self.info_viewer.show_text(self.preview_name, text)
+            self.article_stack.setCurrentWidget(self.info_viewer)
+        else:
+            self.article_stack.setCurrentWidget(self.preview_page)
+            self.article_preview.setPlainText(text)
+
+    # -- article preview display controls ---------------------------------
+    PREVIEW_MIN_FONT = 7
+    PREVIEW_MAX_FONT = 24
+
+    def _preview_font_size(self):
+        try:
+            size = int(self.config.get("preview_font_size", 9) or 9)
+        except (TypeError, ValueError):
+            size = 9
+        return max(self.PREVIEW_MIN_FONT, min(self.PREVIEW_MAX_FONT, size))
+
+    def _apply_preview_style(self, *_):
+        size = self._preview_font_size()
+        font = QFont("Monospace")
+        font.setStyleHint(QFont.TypeWriter)
+        font.setPointSize(size)
+        self.article_preview.setFont(font)
+        self.preview_font_label.setText(self.tr("{size} pt").format(size=size))
+        wrapped = bool(self.config.get("preview_wrap", True))
+        self.preview_wrap_check.blockSignals(True)
+        self.preview_wrap_check.setChecked(wrapped)
+        self.preview_wrap_check.blockSignals(False)
+        self.article_preview.setLineWrapMode(
+            QPlainTextEdit.WidgetWidth if wrapped else QPlainTextEdit.NoWrap
+        )
+
+    def _adjust_preview_font(self, delta):
+        self.config["preview_font_size"] = max(
+            self.PREVIEW_MIN_FONT,
+            min(self.PREVIEW_MAX_FONT, self._preview_font_size() + delta),
+        )
+        self._apply_preview_style()
+        self._preview_save_timer.start()
+
+    def _set_preview_wrap(self, wrapped):
+        self.config["preview_wrap"] = bool(wrapped)
+        self._apply_preview_style()
+        self._preview_save_timer.start()
+
+    def eventFilter(self, obj, event):
+        # Ctrl+wheel zooms the article preview like a browser.
+        if (
+            obj is self.article_preview
+            and event.type() == QEvent.Wheel
+            and event.modifiers() & Qt.ControlModifier
+        ):
+            self._adjust_preview_font(1 if event.angleDelta().y() > 0 else -1)
+            return True
+        return super().eventFilter(obj, event)
 
     def _start_next_article(self):
         if self.article_job and self.article_job.isRunning():
@@ -1808,6 +2108,7 @@ class MainWindow(QMainWindow):
         self.article_job = ArticleFetchJob(dict(self.config), message_id, self)
         self.article_job.progress.connect(self._article_progress)
         self.article_job.succeeded.connect(self._article_loaded)
+        self.article_job.raw_ready.connect(self._article_raw_ready)
         self.article_job.failed.connect(self._article_failed)
         self.article_job.image_ready.connect(self._article_image_ready)
         self.article_job.finished.connect(self._article_job_finished)
@@ -1816,6 +2117,14 @@ class MainWindow(QMainWindow):
     def _article_progress(self, message):
         if self.preview_message_id and not self.article_preview.toPlainText():
             self.article_preview.setPlaceholderText(message)
+
+    def _article_raw_ready(self, message_id, body):
+        if message_id != self.preview_message_id or not is_info_file(self.preview_name):
+            return
+        self.preview_raw_shown = True
+        self.info_viewer.set_verify_dir(str(self._download_dir(self.current_group)))
+        self.info_viewer.show_content(self.preview_name, body)
+        self.article_stack.setCurrentWidget(self.info_viewer)
 
     def _article_image_ready(self, message_id, image):
         if message_id != self.preview_message_id:
@@ -1834,12 +2143,16 @@ class MainWindow(QMainWindow):
         while len(self.article_cache) > 100:
             self.article_cache.pop(next(iter(self.article_cache)))
         cache_article(message_id, text.encode("utf-8", "replace"))
-        if message_id == self.preview_message_id:
-            self.article_preview.setPlainText(text)
+        if message_id != self.preview_message_id:
+            return
+        if is_info_file(self.preview_name) and self.preview_raw_shown:
+            return  # the raw-byte viewer already rendered it
+        self._show_preview_text(text)
 
     def _article_failed(self, message_id, message):
         self._log(f"Could not fetch article {message_id}: {message}")
         if message_id == self.preview_message_id:
+            self.article_stack.setCurrentWidget(self.preview_page)
             self.article_preview.setPlainText(f"Could not load the article.\n\n{message}")
 
     def _article_job_finished(self):
@@ -1872,6 +2185,7 @@ class MainWindow(QMainWindow):
             self._manifest_nodes = []
             self.manifest_insights.clear()
             self.preview_file_btn.setEnabled(False)
+            self.queue_file_btn.setEnabled(False)
             self.availability_body.clear()
             payload = node.payload or {}
             self.detail_body.setText(
@@ -2042,6 +2356,12 @@ class MainWindow(QMainWindow):
             and normalize_message_id(node.parts[0].get("message_id", ""))
         )
         self.preview_file_btn.setEnabled(previewable)
+        self.queue_file_btn.setEnabled(bool(node and node.articles))
+
+    def _queue_manifest_file(self):
+        row = self._selected_manifest_row()
+        if 0 <= row < len(self._manifest_nodes):
+            self._start_download(self._manifest_nodes[row])
 
     def _preview_manifest_file(self, row):
         if not 0 <= row < len(self._manifest_nodes):
@@ -2391,15 +2711,29 @@ class MainWindow(QMainWindow):
 
     def _cancel_active_job(self):
         if self.header_job and self.header_job.isRunning():
-            self.header_job.cancel()
-            self.cancel_btn.setEnabled(False)
+            job = self.header_job
+            job.cancel()
+            # Keep the button enabled: cancelling is best-effort and a second
+            # click is harmless if the first one is still waiting on a read.
             self.status_label.setText(self.tr("Cancelling header download…"))
             self._log("Cancelling header download…")
+            QTimer.singleShot(5000, lambda: self._force_close_header_job(job))
             return
         active = self.queue_manager.active_item()
         if active is not None:
             self.queue_manager.pause_item(active["id"])
             self.status_label.setText(f"Paused {active['name']}")
+
+    def _force_close_header_job(self, job):
+        if job is not self.header_job or not job.isRunning():
+            return
+        client = getattr(job, "_client", None)
+        if client is not None and client.sock is not None:
+            try:
+                client.sock.close()
+            except OSError:
+                pass
+        self._log("Closed the header connection after a slow cancel.")
 
     # -- downloading -------------------------------------------------------
     def _download_dir(self, group=None):
@@ -2409,8 +2743,7 @@ class MainWindow(QMainWindow):
         configured = self.config.get("download_dir")
         return Path(configured) if configured else Path.home() / "Downloads" / "Trawler"
 
-    def _download_files_for(self, node):
-        file_nodes = node.children if node.kind == "collection" else [node]
+    def _files_for_nodes(self, file_nodes):
         files = []
         for file_node in file_nodes:
             parts = []
@@ -2433,15 +2766,58 @@ class MainWindow(QMainWindow):
                 })
         return files
 
+    def _download_files_for(self, node):
+        file_nodes = node.children if node.kind == "collection" else [node]
+        return self._files_for_nodes(download_order(file_nodes))
+
     def _download_selected(self):
-        if self.detail_node is not None:
-            self._start_download(self.detail_node)
+        indexes = self.post_tree.selectionModel().selectedRows()
+        nodes = [index.internalPointer() for index in indexes]
+        if not nodes and self.detail_node is not None:
+            nodes = [self.detail_node]
+        if len(nodes) == 1:
+            self._start_download(nodes[0])
+        elif nodes:
+            self._start_download_nodes(nodes)
+
+    def _start_download_nodes(self, nodes):
+        """Queue the files of several selected posts as one batch."""
+        unique, seen = [], set()
+        for node in nodes:
+            for file in self._download_files_for(node):
+                message_ids = {part["message_id"] for part in file["parts"]}
+                if message_ids & seen:
+                    continue  # a collection and one of its files were both selected
+                seen.update(message_ids)
+                unique.append(file)
+        if not unique:
+            QMessageBox.information(
+                self, "Nothing to download",
+                "The selected posts have no message-IDs to fetch.",
+            )
+            return
+        group = self.current_group or nodes[0].group or ""
+        directory = self._download_dir(group)
+        batch = uuid.uuid4().hex[:12]
+        added = self.queue_manager.enqueue(unique, group, directory, batch=batch)
+        if added:
+            self.queue_panel.show()
+            self.toggle_queue_btn.setText(self.tr("Hide queue"))
+            self._set_status(f"Queued {added} file(s) to {directory}", timeout=8000)
 
     def _start_download(self, node, group_name=None):
         if node.kind == "indexer":
             self._download_indexer(node)
             return
-        files = self._download_files_for(node)
+        file_nodes = node.children if node.kind == "collection" else [node]
+        ordered = download_order(file_nodes)
+        # Recovery volumes are held back: PAR2 only needs them when repair
+        # cannot manage with the index and the data already downloaded.
+        essential = [child for child in ordered if download_rank(child.name) < 2]
+        recovery = [child for child in ordered if download_rank(child.name) == 2]
+        if not essential:
+            essential, recovery = ordered, []
+        files = self._files_for_nodes(essential)
         if not files:
             QMessageBox.information(
                 self, "Nothing to download",
@@ -2450,11 +2826,17 @@ class MainWindow(QMainWindow):
             return
         group = self.current_group if group_name is None else group_name
         directory = self._download_dir(group)
-        added = self.queue_manager.enqueue(files, group, directory)
+        batch = uuid.uuid4().hex[:12]
+        held = self._files_for_nodes(recovery)
+        if held:
+            self._recovery_holds[batch] = {"files": held, "group": group}
+        added = self.queue_manager.enqueue(files, group, directory, batch=batch)
         if added:
             self.queue_panel.show()
             self.toggle_queue_btn.setText(self.tr("Hide queue"))
             self._set_status(f"Queued {added} file(s) to {directory}", timeout=8000)
+        else:
+            self._recovery_holds.pop(batch, None)
 
     def _save_to_wishlist(self, node):
         files = self._download_files_for(node)
@@ -2538,41 +2920,149 @@ class MainWindow(QMainWindow):
     # -- NZB import / export ----------------------------------------------
     def dragEnterEvent(self, event):
         urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
-        if any(url.toLocalFile().lower().endswith(".nzb") for url in urls):
+        if any(nzb.is_nzb_filename(url.toLocalFile()) for url in urls):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
         for url in event.mimeData().urls():
             path = url.toLocalFile()
-            if path.lower().endswith(".nzb"):
+            if nzb.is_nzb_filename(path):
                 self.import_nzb(path)
         event.acceptProposedAction()
 
     def _import_nzb_dialog(self):
+        patterns = " ".join(f"*{extension}" for extension in nzb.NZB_EXTENSIONS)
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Import NZB files", "", "NZB files (*.nzb);;All files (*)"
+            self, "Import NZB files", "",
+            f"NZB files ({patterns});;All files (*)",
         )
-        for path in paths:
-            self.import_nzb(path)
+        if not paths:
+            return
 
-    def import_nzb(self, source, label=None, batch=None):
-        """Queue the files described by an NZB (path or bytes); returns how many were added."""
+        def parse():
+            entries = []
+            for path in paths:
+                try:
+                    entries.append((path, nzb.parse_nzb(path), None))
+                except Exception as exc:
+                    entries.append((path, None, str(exc)))
+            return entries
+
+        self._import_job = self._run_background(parse, self._import_dialog_ready)
+
+    def _import_dialog_ready(self, entries):
+        for path, files, error in entries:
+            if error is not None:
+                self._log(f"NZB import failed for {Path(path).name}: {error}")
+                continue
+            self._import_parsed(files, Path(path).name)
+
+    def _split_nzb_dialog(self):
+        patterns = " ".join(f"*{extension}" for extension in nzb.NZB_EXTENSIONS)
+        path, _ = QFileDialog.getOpenFileName(
+            self, self.tr("Split NZB"), "",
+            f"NZB files ({patterns});;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            files = nzb.parse_nzb(path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self, self.tr("Split NZB"), self.tr("Could not read {path}:\n{error}").format(
+                    path=path, error=exc
+                )
+            )
+            return
+        if not files:
+            QMessageBox.information(
+                self, self.tr("Split NZB"), self.tr("That NZB contains no files.")
+            )
+            return
+        max_files, ok = QInputDialog.getInt(
+            self, self.tr("Split NZB"), self.tr("Files per part:"),
+            100, 1, max(1, len(files)),
+        )
+        if not ok:
+            return
+        base = Path(path)
+        chunks = nzb.split_files(files, max_files)
+        written = []
+        for index, chunk in enumerate(chunks, 1):
+            target = base.with_name(f"{base.stem}.part{index:02d}.nzb")
+            nzb.write_nzb(target, chunk, title=f"{base.stem} part {index}")
+            written.append(target)
+        self._log(
+            f"Split {len(files):,} file(s) into {len(written)} NZB part(s) next to {base.name}."
+        )
+
+    def import_nzb(self, source, label=None, batch=None, extra_password="",
+                   category="", http_headers=None):
+        """Queue the files described by an NZB (path, bytes, stream or nzblnk URI).
+
+        Returns how many files were added, 0 when everything was a duplicate,
+        or -1 when the NZB could not be read.
+        """
+        if isinstance(source, str) and source.lower().startswith("nzblnk://"):
+            return self.open_nzblnk(source)
         if label is None:
             label = Path(source).name if isinstance(source, (str, Path)) else "NZB"
         try:
-            files = nzb.parse_nzb(source)
+            files = nzb.parse_nzb(source, label=label, http_headers=http_headers)
         except Exception as exc:
             self._log(f"NZB import failed for {label}: {exc}")
-            return 0
+            return -1
+        if extra_password:
+            files.passwords = list(dict.fromkeys(
+                [extra_password] + list(getattr(files, "passwords", []))
+            ))
+            for entry in files:
+                if not entry.get("password"):
+                    entry["password"] = extra_password
+        return self._import_parsed(files, label, batch, category=category)
+
+    def open_nzblnk(self, uri):
+        """Start a search for an nzblnk:// link (header, title, optional password)."""
+        try:
+            info = nzb.parse_nzblnk(uri)
+        except ValueError as exc:
+            self._log(f"Invalid nzblnk link: {exc}")
+            return -1
+        self._nzblnk_password = info["password"]
+        if self._search_scope() not in ("all", "indexers"):
+            index = self.search_scope.findData("all")
+            if index >= 0:
+                self.search_scope.setCurrentIndex(index)
+        query = info["header"] or info["title"]
+        self.global_search.setText(query)
+        self._run_indexer_search()
+        self._log(
+            f"nzblnk link: searching for '{query}'"
+            + (" (a password from the link will be attached)" if info["password"] else "")
+            + "."
+        )
+        return 0
+
+    def _take_nzblnk_password(self):
+        password, self._nzblnk_password = self._nzblnk_password, ""
+        return password
+
+    def _import_parsed(self, files, label, batch=None, category=""):
         if not files:
             self._log(f"NZB {label} contained no downloadable files.")
-            return 0
+            return -1
+        batch = batch or uuid.uuid4().hex[:12]
         known = queue_message_ids(self._server_key())
-        prepared = []
+        job_password = files.passwords[0] if getattr(files, "passwords", None) else (
+            (files.meta or {}).get("password", "")
+        )
+        essential, recovery = [], []
         skipped = 0
         for entry in files:
             parts = []
             duplicate = False
+            # Message-IDs are globally unique; bare file names are not (obfuscated
+            # posts reuse names like 1.rar), so only IDs mark a real duplicate.
             for segment in entry["segments"]:
                 if segment["message_id"] in known:
                     duplicate = True
@@ -2586,16 +3076,43 @@ class MainWindow(QMainWindow):
             if duplicate or not parts:
                 skipped += 1
                 continue
-            prepared.append({
+            known.update(part["message_id"] for part in parts)
+            item = {
                 "name": entry["filename"],
                 "parts": parts,
                 "expected_parts": len(entry["segments"]),
-            })
+                "password": entry.get("password") or job_password,
+                "category": category,
+            }
+            if download_rank(item["name"]) == 2:
+                recovery.append(item)
+            else:
+                essential.append(item)
+        if not essential:
+            essential, recovery = recovery, []
+        essential.sort(key=lambda file: download_rank(file["name"]))
         group = files[0]["groups"][0] if files[0]["groups"] else ""
+        # One clean release folder per NZB so parallel/back-to-back imports
+        # never mix their archives during post-processing.
+        release_name = nzb.extract_filename_password(label)[0]
+        release_folder = safe_filename(
+            getattr(files, "title", "") or release_name or "NZB"
+        )
+        target_dir = self._download_dir(group or None) / release_folder
+        if recovery:
+            self._recovery_holds[batch] = {
+                "files": recovery, "group": group, "dir": target_dir,
+            }
         added = self.queue_manager.enqueue(
-            prepared, group, self._download_dir(group or None), batch=batch
-        ) if prepared else 0
-        self._log(f"NZB {label}: imported {added} file(s), skipped {skipped} duplicate/empty.")
+            essential, group, target_dir, batch=batch
+        ) if essential else 0
+        if not added:
+            self._recovery_holds.pop(batch, None)
+        self._log(
+            f"NZB {label}: imported {added} file(s)"
+            + (f", held {len(recovery)} PAR2 volume(s) on standby" if recovery else "")
+            + f", skipped {skipped} duplicate/empty."
+        )
         if added:
             self.queue_panel.show()
             self.toggle_queue_btn.setText(self.tr("Hide queue"))
@@ -2625,16 +3142,49 @@ class MainWindow(QMainWindow):
         directory = Path(folder)
         if not directory.is_dir():
             return
-        processed = directory / "imported"
-        for path in sorted(directory.glob("*.nzb")):
+        if self._watch_job is not None and self._watch_job.isRunning():
+            return
+
+        def scan():
+            entries = []
+            now = time.time()
             try:
-                if time.time() - path.stat().st_mtime < 30:
-                    continue  # still being written
+                candidates = sorted(directory.iterdir())
             except OSError:
+                return entries
+            for path in candidates:
+                if not path.is_file() or not nzb.is_nzb_filename(path.name):
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if stat.st_size == 0:
+                    continue  # still being written
+                try:
+                    files = nzb.parse_nzb(path)
+                except Exception as exc:
+                    # A file modified seconds ago may still be growing; retry
+                    # on the next scan instead of reporting a bogus error.
+                    if now - stat.st_mtime < 5:
+                        continue
+                    entries.append((path, None, str(exc)))
+                    continue
+                entries.append((path, files, None))
+            return entries
+
+        self._watch_job = self._run_background(scan, self._watch_folder_ready)
+
+    def _watch_folder_ready(self, entries):
+        folder = (self.config.get("nzb_watch_folder") or "").strip()
+        processed = Path(folder) / "imported" if folder else None
+        for path, files, error in entries:
+            if error is not None:
+                self._log(f"Watch folder: could not read {path.name}: {error}")
                 continue
             self._log(f"Watch folder: importing {path.name}…")
-            added = self.import_nzb(path)
-            if not added:
+            added = self._import_parsed(files, path.name)
+            if added <= 0 or processed is None:
                 continue
             try:
                 processed.mkdir(exist_ok=True)
@@ -2648,6 +3198,7 @@ class MainWindow(QMainWindow):
         completed = [item for item in items if item.get("final_path")]
         failed = [item for item in items if item["status"] != "completed"]
         if not completed:
+            self._recovery_holds.pop(batch, None)
             return
         self._log(
             f"Batch finished: {len(completed)} file(s) ready"
@@ -2665,7 +3216,10 @@ class MainWindow(QMainWindow):
         self.plugins.run_hook("batch_finished", completed_paths)
         if new_paths:
             self._postprocessed_paths.update(new_paths)
-            self._start_postprocess(new_paths)
+            passwords = sorted({
+                item.get("password") for item in completed if item.get("password")
+            })
+            self._start_postprocess(new_paths, passwords, batch)
         elif completed_paths:
             self._log("Post-processing already ran for this batch; skipping the repeat.")
         self._send_webhook(batch, completed_paths, failed)
@@ -2687,24 +3241,36 @@ class MainWindow(QMainWindow):
         job.start()
 
     def _postprocess_settings(self):
+        raw_passwords = (self.config.get("archive_passwords") or "").replace("\n", ",")
+        passwords = [
+            password.strip()
+            for password in raw_passwords.split(",")
+            if password.strip()
+        ]
+        # Optional one-password-per-line file for long community password lists.
+        try:
+            passwords.extend(
+                line.strip()
+                for line in (config.CONFIG_DIR / "passwords.txt")
+                .read_text(errors="replace").splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            )
+        except OSError:
+            pass
         return {
             "par2_verify": bool(self.config.get("par2_verify", True)),
             "auto_extract": bool(self.config.get("auto_extract", True)),
             "delete_after_extract": bool(self.config.get("delete_after_extract", False)),
             "category_folder": self.config.get("category_folder", ""),
-            "passwords": [
-                password.strip()
-                for password in (self.config.get("archive_passwords") or "").split(",")
-                if password.strip()
-            ],
+            "passwords": list(dict.fromkeys(passwords)),
             "postprocess_script": self.config.get("postprocess_script", ""),
         }
 
-    def _start_postprocess(self, paths):
+    def _start_postprocess(self, paths, passwords=(), batch=None):
         settings = self._postprocess_settings()
         if not any((settings["par2_verify"], settings["auto_extract"], settings["postprocess_script"])):
             return
-        self._postprocess_queue.append(paths)
+        self._postprocess_queue.append((list(paths), list(passwords), batch))
         self._run_next_postprocess()
 
     def _run_next_postprocess(self):
@@ -2712,7 +3278,13 @@ class MainWindow(QMainWindow):
             return
         if not self._postprocess_queue:
             return
-        paths = self._postprocess_queue.pop(0)
+        paths, embedded_passwords, batch = self._postprocess_queue.pop(0)
+        self._postprocess_batch = batch
+        settings = self._postprocess_settings()
+        if embedded_passwords:
+            settings["passwords"] = list(dict.fromkeys(
+                settings["passwords"] + list(embedded_passwords)
+            ))
         self._last_postprocess_paths = list(paths)
         self._last_postprocess_folder = str(Path(paths[0]).parent) if paths else None
         self.postprocess_cancel_btn.setEnabled(True)
@@ -2722,7 +3294,7 @@ class MainWindow(QMainWindow):
         self._postprocess_stages = {}
         self._render_postprocess_timeline()
         self.postprocess_note.clear()
-        self.postprocess_job = PostProcessJob(paths, self._postprocess_settings(), self)
+        self.postprocess_job = PostProcessJob(paths, settings, self)
         self.postprocess_job.log.connect(self._log)
         self.postprocess_job.stage.connect(self._postprocess_stage)
         self.postprocess_job.finished_ok.connect(self._postprocess_finished)
@@ -2783,6 +3355,20 @@ class MainWindow(QMainWindow):
 
     def _postprocess_finished(self, summary):
         self._finalize_postprocess_stages()
+        lower = summary.lower()
+        repair_failed = any(
+            phrase in lower for phrase in
+            ("repair failed", "repair is not possible", "not enough recovery")
+        )
+        held = self._recovery_holds.pop(self._postprocess_batch, None)
+        if held and repair_failed:
+            self._log(
+                "Repair needs more recovery data; downloading the remaining PAR2 volumes…"
+            )
+            self.queue_manager.enqueue(
+                held["files"], held["group"],
+                held.get("dir") or self._download_dir(held["group"]),
+            )
         hints = []
         for line in summary.splitlines():
             self._log(f"Post-processing: {line}")
@@ -2819,7 +3405,7 @@ class MainWindow(QMainWindow):
             return
         paths, self._last_postprocess_paths = self._last_postprocess_paths, []
         self.postprocess_retry_btn.setEnabled(False)
-        self._postprocess_queue.append(paths)
+        self._postprocess_queue.append((paths, [], None))
         self._run_next_postprocess()
 
     def _health_line(self, node):
@@ -2904,6 +3490,7 @@ class MainWindow(QMainWindow):
 
     def _build_downloads_tab(self):
         page = QWidget()
+        self.downloads_page = page
         layout = QVBoxLayout(page)
         heading_row = QHBoxLayout()
         heading = QLabel(self.tr("Downloads"))
@@ -3153,6 +3740,10 @@ class MainWindow(QMainWindow):
 
     def _queue_speed_changed(self, item_speed, global_speed):
         self.global_speed_label.setText(format_speed(global_speed) if global_speed > 0 else "Idle")
+        if hasattr(self, "speed_pill"):
+            self.speed_pill.setText(
+                f"↓ {format_speed(global_speed)}" if global_speed > 0 else self.tr("Idle")
+            )
         self.speed_graph.set_values(self.queue_manager.speed_history)
         if self.tray is not None:
             self.tray.setToolTip(
@@ -3231,6 +3822,15 @@ class MainWindow(QMainWindow):
         if percent >= 100 and "100" not in self._quota_warned:
             self._quota_warned.add("100")
             self._log(f"Monthly data quota reached: {human_size(used)} of {quota_gb:g} GB.")
+            month = self._current_month()
+            if (
+                self.config.get("quota_auto_pause", False)
+                and self._quota_paused_month != month
+                and not self.queue_manager.is_paused()
+            ):
+                self._quota_paused_month = month
+                self.queue_manager.pause_all()
+                self._log("Paused the download queue because the monthly quota is used up.")
         elif percent >= 80 and "80" not in self._quota_warned:
             self._quota_warned.add("80")
             self._log(f"Monthly data quota warning: {human_size(used)} of {quota_gb:g} GB used.")
@@ -3293,36 +3893,75 @@ class MainWindow(QMainWindow):
         server.download_dir = str(self._download_dir())
         server.pause_requested.connect(self.queue_manager.pause_all)
         server.resume_requested.connect(self.queue_manager.resume_all)
-        server.add_requested.connect(lambda data: self.import_nzb(data, label="API NZB"))
+        # Bound slots keep Qt's AutoConnection queued: the HTTP handler runs
+        # on a worker thread and must not touch widgets directly.
+        server.add_requested.connect(self._api_add_nzb)
         server.sab_add_requested.connect(self._sab_add)
         server.sab_addurl_requested.connect(self._sab_addurl)
         server.sab_delete_requested.connect(self._sab_delete)
+        server.open_requested.connect(self._api_open)
         if server.start():
             self.api_server = server
             self._log(f"Local API listening on 127.0.0.1:{server.port}.")
         else:
             self._log(f"Could not start the local API on port {port} (already in use?).")
 
-    def _sab_add(self, data, batch):
-        self.import_nzb(data, label="Sonarr/Radarr upload", batch=batch)
+    def _api_add_nzb(self, data):
+        self.import_nzb(data, label="API NZB")
 
-    def _sab_addurl(self, url, batch):
-        job = NzbUrlFetchJob(url, self)
-        self._sab_jobs.add(job)
-        job.succeeded.connect(
-            lambda data, current=batch: self.import_nzb(
-                data, label="Sonarr/Radarr URL", batch=current
-            )
+    def _api_open(self, target):
+        """Open an NZB path or nzblnk:// URI forwarded by a second instance."""
+        target = (target or "").strip()
+        if not target:
+            return
+        self.raise_()
+        self.activateWindow()
+        if target.lower().startswith("nzblnk://"):
+            self.import_nzb(target)
+            return
+        path = Path(target)
+        if path.is_file():
+            self.import_nzb(path)
+        else:
+            self._log(f"Local API: no such NZB file: {target}")
+
+    def _sab_add(self, data, batch, category="", filename=""):
+        self.import_nzb(
+            data, label=filename or "Sonarr/Radarr upload",
+            batch=batch, category=category,
         )
-        job.failed.connect(lambda message: self._log(f"Could not fetch the NZB: {message}"))
-        job.finished.connect(lambda current=job: self._sab_job_finished(current))
+
+    def _sab_addurl(self, url, batch, category=""):
+        job = NzbUrlFetchJob(url, self)
+        job.batch = batch
+        job.category = category
+        self._sab_jobs.add(job)
+        job.succeeded.connect(self._sab_url_ready)
+        job.failed.connect(self._sab_url_failed)
+        job.finished.connect(self._sab_job_finished)
         job.start()
 
-    def _sab_job_finished(self, job):
+    def _sab_url_ready(self, data):
+        job = self.sender()
+        self.import_nzb(
+            data, label="Sonarr/Radarr URL", batch=getattr(job, "batch", ""),
+            category=getattr(job, "category", ""),
+            http_headers=getattr(job, "headers", {}),
+        )
+
+    def _sab_url_failed(self, message):
+        self._log(f"Could not fetch the NZB: {message}")
+
+    def _sab_job_finished(self):
+        job = self.sender()
+        if job is None:
+            return
         self._sab_jobs.discard(job)
         job.deleteLater()
 
     def _sab_delete(self, batch):
+        if not batch:  # items with no batch id must never match
+            return
         for item in list(self.queue_manager.items):
             if (item.get("batch") or "") == batch:
                 self.queue_manager.remove_item(item["id"])
@@ -3369,6 +4008,12 @@ class MainWindow(QMainWindow):
 
     def _rss_nzb_ready(self, item, data):
         added = self.import_nzb(data, label=item.get("title") or "RSS NZB")
+        if added < 0:
+            self._log(
+                f"RSS: {item.get('title') or item['nzb_url']} could not be imported; "
+                "it stays unseen and will be tried again."
+            )
+            return
         mark_rss_seen(item["nzb_url"], item.get("title", ""))
         self._log(f"RSS: {item.get('title') or item['nzb_url']} ({added} file(s) queued).")
 
@@ -3383,18 +4028,17 @@ class MainWindow(QMainWindow):
     def _run_auto_rules(self):
         if self._auto_scanning or not self.config.get("auto_rules"):
             return
+        if self._auto_job is not None and self._auto_job.isRunning():
+            return
         self._auto_scanning = True
-        try:
-            files = scan_auto_downloads(self.config, self._server_key())
-        finally:
-            self._auto_scanning = False
-        self._postprocess_queue = []
-        self._sab_jobs = set()
-        self._details_visible = True
-        self._last_split_sizes = None
-        self._browse_layout = None
-        self.tray = None
-        self._log_lines = []
+        self._auto_job = self._run_background(
+            lambda: scan_auto_downloads(self.config, self._server_key()),
+            self._auto_files_ready,
+            self._auto_scan_failed,
+        )
+
+    def _auto_files_ready(self, files):
+        self._auto_scanning = False
         if not files:
             return
         by_group = {}
@@ -3407,6 +4051,10 @@ class MainWindow(QMainWindow):
             if added:
                 self._log(f"Auto-download: queued {added} file(s) from {group}.")
 
+    def _auto_scan_failed(self, message):
+        self._auto_scanning = False
+        self._log(f"Auto-download scan failed: {message}")
+
     def _queue_idle(self):
         action = finish_action(self.config)
         if not action:
@@ -3415,7 +4063,19 @@ class MainWindow(QMainWindow):
         if action == "quit":
             self.close()
             return
-        command = ["systemctl", "suspend" if action == "suspend" else "poweroff"]
+        suspend = action == "suspend"
+        if sys.platform == "win32":
+            command = (
+                ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"] if suspend
+                else ["shutdown", "/s", "/t", "0"]
+            )
+        elif sys.platform == "darwin":
+            command = (
+                ["pmset", "sleepnow"] if suspend
+                else ["osascript", "-e", 'tell app "System Events" to shut down']
+            )
+        else:
+            command = ["systemctl", "suspend" if suspend else "poweroff"]
         try:
             subprocess.Popen(command)
         except OSError as exc:
@@ -3458,6 +4118,10 @@ class MainWindow(QMainWindow):
         self.history_search.textChanged.connect(self._reload_history)
         self.history_clear_btn.clicked.connect(self._clear_history)
         self.history_table.doubleClicked.connect(self._history_activated)
+        self.history_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.history_table.customContextMenuRequested.connect(
+            self._show_history_context_menu
+        )
         self.tabs.currentChanged.connect(self._tab_changed)
         self._reload_history()
 
@@ -3490,6 +4154,33 @@ class MainWindow(QMainWindow):
             QGuiApplication.clipboard().setText(path)
             self.status_label.setText(self.tr("Path copied to the clipboard"))
 
+    def _show_history_context_menu(self, pos):
+        index = self.history_table.indexAt(pos)
+        if not index.isValid():
+            return
+        entry = self.history_model.row_at(index.row())
+        path = entry[5] or entry[6] or ""
+        menu = QMenu(self)
+        viewer = menu.addAction(self.tr("Open NFO / checksum viewer…"))
+        viewer.setEnabled(bool(path))
+        viewer.triggered.connect(lambda: self._open_info_viewer(path))
+        folder = menu.addAction(self.tr("Open folder"))
+        folder.setEnabled(bool(path))
+        folder.triggered.connect(lambda: self._open_history_folder(path))
+        menu.exec(self.history_table.viewport().mapToGlobal(pos))
+
+    def _open_history_folder(self, path):
+        target = Path(path)
+        if target.is_file():
+            target = target.parent
+        if target.exists():
+            QGuiApplication.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _open_info_viewer(self, path=None):
+        dialog = InfoViewerDialog(path, self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def _build_learning_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -3508,7 +4199,12 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.learning_search)
         left_layout.addWidget(self.learning_topics, 1)
         self.learning_view = QTextBrowser()
-        self.learning_view.setOpenExternalLinks(True)
+        # Custom schemes (topic:, action:) must reach _learning_link_clicked.
+        # With openExternalLinks on, QTextBrowser hands every link to the OS
+        # instead of emitting anchorClicked (which is why topic: links popped
+        # up "no application available").
+        self.learning_view.setOpenLinks(False)
+        self.learning_view.setOpenExternalLinks(False)
         split.addWidget(left)
         split.addWidget(self.learning_view)
         split.setSizes([240, 900])
@@ -3557,16 +4253,48 @@ class MainWindow(QMainWindow):
                 return
 
     def _learning_link_clicked(self, url):
-        if url.scheme() != "topic":
+        scheme = url.scheme()
+        target = url.path() or url.toString().split(":", 1)[-1]
+        if scheme == "topic":
+            self._open_learning_topic(target)
+        elif scheme == "action":
+            self._run_learning_action(target)
+        else:
             QGuiApplication.openUrl(url)
-            return
-        wanted = url.path() or url.toString().split(":", 1)[-1]
-        self._open_learning_topic(wanted)
+
+    # Preferences section indexes, matching ServerSettingsDialog's page order.
+    LEARNING_ACTIONS = {
+        "directory": "directory",
+        "import-nzb": "import-nzb",
+        "settings-servers": "settings:0",
+        "settings-downloads": "settings:1",
+        "settings-bandwidth": "settings:2",
+        "settings-postproc": "settings:3",
+        "settings-indexers": "settings:4",
+        "settings-rss": "settings:5",
+        "settings-automation": "settings:6",
+        "settings-interface": "settings:7",
+    }
+
+    def _run_learning_action(self, target):
+        action = self.LEARNING_ACTIONS.get(target, "")
+        if action == "directory":
+            self.open_group_directory()
+        elif action == "import-nzb":
+            self._import_nzb_dialog()
+        elif action.startswith("settings:"):
+            self.open_settings(section=int(action.split(":", 1)[1]))
+        elif action:
+            self._log(f"Learning Center action: {action}")
+        else:
+            self._log(f"Unknown Learning Center action: {target}")
 
     def _help_link_activated(self, link):
         link = str(link)
         if link.startswith("topic:"):
             self._open_learning_topic(link.split(":", 1)[1])
+        elif link.startswith("action:"):
+            self._run_learning_action(link.split(":", 1)[1])
         elif link.startswith(("http://", "https://")):
             QGuiApplication.openUrl(QUrl(link))
 
@@ -3589,6 +4317,9 @@ class MainWindow(QMainWindow):
         import_action.setShortcut("Ctrl+O")
         import_action.triggered.connect(self._import_nzb_dialog)
         file_menu.addAction(import_action)
+        split_action = QAction(self.tr("Split NZB…"), self)
+        split_action.triggered.connect(self._split_nzb_dialog)
+        file_menu.addAction(split_action)
         export_action = QAction("Export selected as NZB…", self)
         export_action.setShortcut("Ctrl+E")
         export_action.triggered.connect(self._export_nzb)
@@ -3642,6 +4373,9 @@ class MainWindow(QMainWindow):
         wishlist_action = QAction("Wish list…", self)
         wishlist_action.triggered.connect(self._open_wishlist)
         view_menu.addAction(wishlist_action)
+        viewer_action = QAction("NFO / checksum viewer…", self)
+        viewer_action.triggered.connect(lambda: self._open_info_viewer())
+        view_menu.addAction(viewer_action)
 
         help_menu = self.menuBar().addMenu(self.tr("Help"))
         shortcuts_action = QAction("Keyboard shortcuts", self)
@@ -3688,11 +4422,29 @@ class MainWindow(QMainWindow):
         settings_menu.addAction(pan_action)
         settings_button.setMenu(settings_menu)
 
-        exit_button = QPushButton(self.tr("Exit"), corner)
-        exit_button.clicked.connect(self.close)
+        self.speed_pill = QToolButton(corner)
+        self.speed_pill.setObjectName("speedPill")
+        self.speed_pill.setText(self.tr("Idle"))
+        self.speed_pill.setToolTip(self.tr("Open the Downloads tab"))
+        self.speed_pill.clicked.connect(
+            lambda: self.tabs.setCurrentWidget(self.downloads_page)
+        )
+        self.theme_toggle = QToolButton(corner)
+        self.theme_toggle.setObjectName("themeToggle")
+        self.theme_toggle.setText("🌙")
+        self.theme_toggle.setToolTip(self.tr("Switch between the light and dark theme"))
+        self.theme_toggle.clicked.connect(self._toggle_theme)
+        corner_layout.addWidget(self.speed_pill)
+        corner_layout.addWidget(self.theme_toggle)
         corner_layout.addWidget(settings_button)
-        corner_layout.addWidget(exit_button)
         self.menuBar().setCornerWidget(corner, Qt.TopRightCorner)
+
+    def _toggle_theme(self):
+        dark = QApplication.instance().palette().color(QPalette.Window).lightness() < 128
+        self.theme_name = "light" if dark else "dark"
+        self.config["theme"] = self.theme_name
+        self._save_config()
+        self._apply_theme(self.theme_name)
 
     def _load_config(self):
         return config.load_config()
@@ -3704,12 +4456,129 @@ class MainWindow(QMainWindow):
 
     def _apply_theme(self, theme):
         app = QApplication.instance()
-        app.setPalette(self._palette_for(app, theme))
+        palette = self._palette_for(app, theme)
+        app.setPalette(palette)
         # Widgets cache their palette during a style polish, so re-applying the
         # stylesheet after the palette change is what makes every existing
         # widget repaint with the new colours (otherwise it lags one theme).
         app.setStyleSheet("")
-        app.setStyleSheet(BASE_STYLE)
+        app.setStyleSheet(self._build_stylesheet(palette))
+        self._log_dark = palette.color(QPalette.Window).lightness() < 128
+        if hasattr(self, "theme_toggle"):
+            dark = self._log_dark
+            self.theme_toggle.setText("☀️" if dark else "🌙")
+            self.theme_toggle.setToolTip(
+                self.tr("Switch to the light theme") if dark
+                else self.tr("Switch to the dark theme")
+            )
+
+    @staticmethod
+    def _build_stylesheet(palette):
+        """A theme-aware stylesheet built from the active palette."""
+        accent_color = palette.color(QPalette.Highlight)
+        dark = palette.color(QPalette.Window).lightness() < 128
+        accent = accent_color.name()
+        accent_hover = (
+            accent_color.lighter(115) if dark else accent_color.darker(110)
+        ).name()
+        text = palette.color(QPalette.WindowText).name()
+        muted = palette.color(QPalette.PlaceholderText).name()
+        surface = palette.color(QPalette.Base).name()
+        border = palette.color(QPalette.Mid).name()
+        header_bg = palette.color(QPalette.AlternateBase).name()
+        button_bg = palette.color(QPalette.Button).name()
+        hover_bg = palette.color(QPalette.Midlight).name()
+        return BASE_STYLE + f"""
+        QSplitter::handle {{ background: transparent; width: 6px; height: 6px; }}
+        QSplitter::handle:hover {{ background: {accent}; border-radius: 3px; }}
+
+        QTabBar::tab {{
+            padding: 7px 15px;
+            margin-right: 2px;
+            border: none;
+            border-bottom: 2px solid transparent;
+            color: {muted};
+            font-weight: 600;
+        }}
+        QTabBar::tab:selected {{ color: {accent}; border-bottom: 2px solid {accent}; }}
+        QTabBar::tab:hover:!selected {{ background: {hover_bg}; }}
+
+        QLineEdit, QComboBox, QSpinBox, QTimeEdit {{
+            min-height: 26px;
+            padding: 1px 8px;
+            border: 1px solid {border};
+            border-radius: 5px;
+            background: {surface};
+            color: {text};
+            selection-background-color: {accent};
+            selection-color: #ffffff;
+        }}
+        QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTimeEdit:focus {{
+            border: 1px solid {accent};
+        }}
+
+        QPushButton, QToolButton {{
+            min-height: 26px;
+            padding: 2px 10px;
+            border: 1px solid {border};
+            border-radius: 5px;
+            background: {button_bg};
+            color: {text};
+        }}
+        QPushButton:hover, QToolButton:hover {{ border-color: {accent}; }}
+        QPushButton:disabled, QToolButton:disabled {{ color: {muted}; }}
+        QPushButton#primaryBtn {{
+            background: {accent};
+            color: #ffffff;
+            border: none;
+            font-weight: 600;
+            padding: 3px 14px;
+        }}
+        QPushButton#primaryBtn:hover {{ background: {accent_hover}; }}
+        QPushButton#primaryBtn:disabled {{ background: {border}; color: {muted}; }}
+        QPushButton#quickAction {{
+            min-height: 30px;
+            min-width: 260px;
+            padding: 4px 14px;
+            text-align: left;
+        }}
+
+        QTableView, QTreeView {{
+            border: 1px solid {border};
+            border-radius: 5px;
+            gridline-color: transparent;
+            alternate-background-color: {header_bg};
+            selection-background-color: {accent};
+            selection-color: #ffffff;
+        }}
+        QHeaderView::section {{
+            background: {header_bg};
+            color: {text};
+            border: none;
+            border-bottom: 1px solid {border};
+            border-right: 1px solid {border};
+            padding: 5px 7px;
+            font-weight: 600;
+        }}
+
+        QFrame#emptyStateCard {{
+            background: {surface};
+            border: 1px solid {border};
+            border-radius: 10px;
+        }}
+        QLabel#emptyStateTitle {{ font-size: 20px; font-weight: 600; color: {text}; }}
+        QLabel#emptyState {{ color: {muted}; font-size: 13px; }}
+        QLabel#mutedHint {{ color: {muted}; }}
+        QToolButton#speedPill {{
+            border: none;
+            padding: 2px 10px;
+            color: {muted};
+        }}
+        QToolButton#speedPill:hover {{ color: {accent}; }}
+        QMenu {{ padding: 4px; }}
+        QMenu::item {{ padding: 5px 22px 5px 12px; }}
+        QMenu::item:selected {{ background: {accent}; color: #ffffff; }}
+        """
 
     def _palette_for(self, app, theme):
         from PySide6.QtGui import QColor, QPalette
@@ -3764,10 +4633,15 @@ class MainWindow(QMainWindow):
             palette.setColor(QPalette.Disabled, role, QColor("#6b7280"))
         return palette
 
-    def open_settings(self):
+    def open_settings(self, section=None):
         dialog = ServerSettingsDialog(self.config, self.theme_name, self)
         dialog.activity.connect(self._log)
         dialog.groups_downloaded.connect(self._load_group_cache)
+        if section is not None:
+            try:
+                dialog.select_section(int(section))
+            except (TypeError, ValueError):
+                pass
         result = dialog.exec()
         if not (dialog.job and dialog.job.isRunning()) and not (
             dialog.port_job and dialog.port_job.isRunning()
@@ -4144,6 +5018,7 @@ class MainWindow(QMainWindow):
                 self.header_job, self.article_job, self.availability_job,
                 self.search_index_job, self.indexer_job, self.indexer_fetch_job,
                 self.postprocess_job, self.post_job, self.queue_manager.job,
+                *self._background_jobs,
             )
             if job is not None and job.isRunning()
         ]

@@ -53,6 +53,15 @@ class SchemaTests(DatabaseTestCase):
         con.close()
         self.assertEqual(mode.lower(), "wal")
 
+    def test_the_redundant_headers_index_is_gone(self):
+        # The composite primary key already covers (server, group_name, article).
+        con = db.db_connect()
+        row = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_headers_group_article'"
+        ).fetchone()
+        con.close()
+        self.assertIsNone(row)
+
 
 class SubscriptionTests(DatabaseTestCase):
     def test_subscribe_folder_favorite_and_unsubscribe(self):
@@ -123,6 +132,14 @@ class WishlistTests(DatabaseTestCase):
         self.assertIsNone(db.find_newer_header(self.key, "nothing", 0))
 
 
+class DaysResumeTests(DatabaseTestCase):
+    def test_days_resume_roundtrip(self):
+        db.set_days_resume(self.key, "alt.test", 1234)
+        self.assertEqual(db.load_days_resume(self.key, "alt.test"), 1234)
+        db.set_days_resume(self.key, "alt.test", 0)
+        self.assertEqual(db.load_days_resume(self.key, "alt.test"), 0)
+
+
 class HeaderCacheTests(DatabaseTestCase):
     def setUp(self):
         super().setUp()
@@ -182,6 +199,15 @@ class HeaderCacheTests(DatabaseTestCase):
         self.assertEqual(db.purge_group_headers(self.key, "alt.test"), 2)
         self.assertEqual(db.count_group_headers(self.key, "alt.test"), 0)
         self.assertEqual(db.load_group_state(self.key, "alt.test"), (0, 0))
+
+
+class ProcessedBatchTests(DatabaseTestCase):
+    def test_processed_batches_persist_and_clear(self):
+        db.mark_batch_processed(self.key, "b1")
+        db.mark_batch_processed(self.key, "b1")  # idempotent
+        self.assertEqual(db.load_processed_batches(self.key), {"b1"})
+        db.clear_batch_processed(self.key, "b1")
+        self.assertEqual(db.load_processed_batches(self.key), set())
 
 
 class QueueStorageTests(DatabaseTestCase):

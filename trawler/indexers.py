@@ -4,6 +4,7 @@ The Newznab API is a simple XML-over-HTTP interface used by most Usenet
 indexers: GET <url>/api?t=search&q=...&apikey=... returns an RSS feed whose
 items carry a title, size, category and an NZB enclosure link.
 """
+import gzip
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,19 +42,43 @@ class IndexerError(Exception):
     """A user-displayable indexer error."""
 
 
-def fetch_url(url, timeout=30):
-    """Fetch an HTTP(S) URL (shared by Newznab searches and RSS feeds)."""
+def fetch_url_with_headers(url, timeout=30):
+    """Fetch an HTTP(S) URL: returns (data, headers), decoding gzip bodies.
+
+    The headers matter for NZB downloads: Newznab indexers put the archive
+    password in X-DNZB-Password and the real release name in X-DNZB-Name.
+    """
     if urllib.parse.urlparse(url).scheme not in ("http", "https"):
         raise IndexerError("only http and https URLs are supported")
     request = urllib.request.Request(url, headers={"User-Agent": "Trawler"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read()
+            data = response.read()
+            headers = {key: value for key, value in response.headers.items()}
     except urllib.error.HTTPError as exc:
         raise IndexerError(f"HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         raise IndexerError(f"could not connect ({reason})") from None
+    compressed = "gzip" in (headers.get("Content-Encoding", "") or "").lower()
+    if compressed or data[:2] == b"\x1f\x8b":
+        try:
+            data = gzip.decompress(data)
+        except OSError:
+            pass  # not actually gzip data: return the body untouched
+    return data, headers
+
+
+def fetch_url(url, timeout=30):
+    """Fetch an HTTP(S) URL (shared by Newznab searches and RSS feeds)."""
+    return fetch_url_with_headers(url, timeout)[0]
+
+
+def _int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def parse_feed(data, indexer_name=""):
@@ -76,6 +101,7 @@ def parse_feed(data, indexer_name=""):
         result = {
             "title": "", "size": 0, "pubdate": "", "timestamp": 0,
             "group": "", "nzb_url": "", "category": "", "indexer": indexer_name,
+            "password_status": 0, "files_count": 0,
         }
         for child in item:
             tag = _tag(child)
@@ -92,11 +118,16 @@ def parse_feed(data, indexer_name=""):
             elif tag == "attr":
                 name, value = child.get("name"), child.get("value")
                 if name == "size":
-                    result["size"] = int(value or 0)
+                    result["size"] = _int(value)
                 elif name == "group":
                     result["group"] = value or ""
                 elif name == "category":
                     result["category"] = value or result["category"]
+                elif name == "password":
+                    # 0 = none, 1 = RAR encrypted, 2 = unknown/inner encryption.
+                    result["password_status"] = _int(value)
+                elif name == "files":
+                    result["files_count"] = _int(value)
         if not result["title"] or not result["nzb_url"]:
             continue
         if result["pubdate"]:
@@ -143,10 +174,19 @@ class NewznabClient:
     def _parse(self, data):
         return parse_feed(data, self.name)
 
-    def get_nzb(self, url):
+    def get_nzb_with_headers(self, url):
+        """The NZB bytes plus the HTTP headers (X-DNZB-Password/Name live there)."""
         if not url:
             raise IndexerError(f"{self.name}: this result has no NZB link")
-        return self._fetch(urllib.parse.urljoin(self.url + "/", url))
+        try:
+            return fetch_url_with_headers(
+                urllib.parse.urljoin(self.url + "/", url), self.timeout
+            )
+        except IndexerError as exc:
+            raise IndexerError(f"{self.name}: {exc}") from None
+
+    def get_nzb(self, url):
+        return self.get_nzb_with_headers(url)[0]
 
 
 def merge_results(*result_lists):

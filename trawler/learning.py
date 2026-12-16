@@ -25,6 +25,28 @@ def _pre(text):
     return f'<pre style="margin: 4px 0;">{text}</pre>'
 
 
+def _callout(kind, text):
+    """Simple coloured tip / warning box."""
+    colours = {
+        "tip": "#dcefe1",
+        "warn": "#f7ecd6",
+        "important": "#dbe7f3",
+        "danger": "#f6dcd9",
+    }
+    bg = colours.get(kind, colours["tip"])
+    labels = {
+        "tip": "Tip",
+        "warn": "Note",
+        "important": "Important",
+        "danger": "Caution",
+    }
+    label = labels.get(kind, "Note")
+    return (
+        f'<table cellspacing="0" cellpadding="6" width="100%">'
+        f'<tr><td bgcolor="{bg}"><b>{label}:</b> {text}</td></tr></table>'
+    )
+
+
 SERVER_NETWORK = _flow(
     ("You", "gray"), ("Your provider's server", "blue"),
     ("Other servers (propagation)", "gray"),
@@ -112,7 +134,8 @@ RETENTION = _pre(
 ) + (
     "<ul>"
     "<li><b>Retention</b> is how long your provider keeps articles (for example "
-    "3,000 days). Older articles may be gone even though their headers still exist.</li>"
+    "3,000&#8211;5,000+ days on good providers). Older articles may be gone even though "
+    "their headers still exist.</li>"
     "<li><b>Completion</b> means all required parts of a file are actually available.</li>"
     "<li><b>Health</b> is Trawler's sampled estimate using <code>STAT</code> checks: "
     "a guide, not a guarantee.</li>"
@@ -142,12 +165,16 @@ GLOSSARY = [
     ("Completion", "Whether all parts of a file are available."),
     ("Propagation", "How quickly a post reaches other providers' servers."),
     ("Backup / fill server", "A second provider used when parts are missing on the first."),
+    ("Block account", "A fixed-data (e.g. 500 GB) account, often used as a fill server on a different backbone."),
+    ("Backbone", "The underlying physical server farm that several provider brands may share."),
     ("Obfuscation", "Deliberately meaningless subjects or file names."),
     ("Deobfuscation", "Recovering the real names from PAR2 metadata or archive contents."),
+    ("Newznab", "A common API standard used by many Usenet indexers."),
     ("Watch folder", "A folder Trawler scans for new NZB files."),
     ("Queue", "The list of files waiting to download."),
     ("Post-processing", "Verifying, repairing and extracting after a download."),
     ("Health check", "Sampling articles with STAT to estimate availability."),
+    ("SSL / TLS", "Encrypted connection to the provider (normally port 563). Always use it."),
 ]
 
 GLOSSARY_HTML = (
@@ -168,9 +195,18 @@ TOPICS = [
             "People post <i>articles</i> to <i>newsgroups</i>, and providers "
             "copy those articles between their servers.</p>"
             + SERVER_NETWORK
-            + "<p>You need three things: a <b>provider</b> (server + account), "
-            "a <b>client</b> (Trawler) and something to read or download. "
-            "The group list and headers are cached locally, so browsing is fast "
+            + "<p>You need three things:</p>"
+            "<ul>"
+            "<li><b>A provider</b> &#8211; an account that gives you access to an NNTP server and its spool (the actual articles).</li>"
+            "<li><b>A client</b> &#8211; Trawler.</li>"
+            "<li><b>A way to find content</b> &#8211; usually an <b>indexer</b> that produces NZB files (search results).</li>"
+            "</ul>"
+            + _callout(
+                "important",
+                "Your provider is <b>not</b> an indexer. A subscription gives you the content pipeline; "
+                "search is almost always a separate service you add in Settings &#8594; Indexers."
+            )
+            + "<p>The group list and headers are cached locally, so browsing is fast "
             "and works offline; only content comes from the server.</p>"
             '<p><a href="topic:headers">Next: newsgroups and headers &#8594;</a></p>'
         ),
@@ -208,7 +244,12 @@ TOPICS = [
             "into a single row, and files of one upload are gathered into an "
             "expandable collection. The <b>Parts</b> column shows how many "
             "parts are cached versus how many the post declares.</p>"
-            '<p><a href="topic:yenc">Next: yEnc and encodings &#8594;</a></p>'
+            + _callout(
+                "tip",
+                "Modern posts often look completely scrambled (random subjects). "
+                "That is intentional obfuscation &#8211; see the later topic on scrambled names."
+            )
+            + '<p><a href="topic:yenc">Next: yEnc and encodings &#8594;</a></p>'
         ),
     },
     {
@@ -243,6 +284,25 @@ TOPICS = [
         "html": (
             "<p>Instead of hunting through groups, most people use an NZB.</p>"
             + NZB_CARD
+            + "<p><b>What an NZB actually contains</b></p>"
+            "<ul>"
+            "<li>Message-IDs of every segment (part) that makes up the files.</li>"
+            "<li>The newsgroup(s) the articles were posted to.</li>"
+            "<li>File names, sizes, and sometimes password metadata.</li>"
+            "</ul>"
+            "<p>It contains <b>no content</b>. It is only a precise shopping list "
+            "for Trawler.</p>"
+            "<p><b>How you get NZBs today</b></p>"
+            "<ul>"
+            "<li>Search a configured indexer inside Trawler (press Enter in the search box with Indexers scope).</li>"
+            "<li>Download an .nzb file from a website and drop it on Trawler, use File &#8594; Open, or put it in the watch folder.</li>"
+            "<li>RSS feeds or automation tools (Sonarr, Radarr, etc.) send NZBs automatically.</li>"
+            "</ul>"
+            + _callout(
+                "important",
+                "An indexer&#8217;s &#8220;completion&#8221; percentage is only a guide. "
+                "Real availability depends on your provider&#8217;s retention and which backbone it sits on."
+            )
             + "<p>Trawler imports NZBs from the File menu, drag and drop, the "
             "command line or a watch folder, and can also export the selected "
             "posts as an NZB.</p>"
@@ -258,14 +318,84 @@ TOPICS = [
             + "<p>Headers can outlive the articles they describe, which is why a "
             "post can look 100% complete yet fail to download. Trawler keeps "
             "going when a part is missing and reports the gaps.</p>"
-            '<p><a href="topic:glossary">Next: glossary &#8594;</a></p>'
+            + _callout(
+                "tip",
+                "A second server on a <b>different backbone</b> (a block/fill account) "
+                "is the classic way to recover the last few missing parts."
+            )
+            + '<p><a href="topic:security">Next: security &amp; privacy &#8594;</a></p>'
         ),
     },
     {
-        "id": "glossary",
-        "title": "Glossary",
+        "id": "security",
+        "title": "Security, privacy and safety",
         "html": (
-            "<p>Every term used in the app, in alphabetical order:</p>" + GLOSSARY_HTML
+            "<p>Usenet can be used safely and privately if you follow a few modern practices.</p>"
+            "<p><b>1. Always use SSL/TLS</b></p>"
+            "<ul>"
+            "<li>Connect on port <b>563</b> (or the SSL port your provider documents).</li>"
+            "<li>Never use plain port 119 for normal use &#8211; the connection would be readable.</li>"
+            "<li>Trawler prefers SSL; check the padlock / connection status in Settings &#8594; Servers.</li>"
+            "</ul>"
+            "<p><b>2. What your provider can see</b></p>"
+            "<ul>"
+            "<li>Your provider sees the message-IDs and groups you request.</li>"
+            "<li>Unlike BitTorrent there is no public swarm and your IP is not broadcast to other downloaders.</li>"
+            "<li>Many people still use a VPN for an extra layer of privacy. That is optional but common.</li>"
+            "</ul>"
+            "<p><b>3. Posting identity</b></p>"
+            "<ul>"
+            "<li>Never put a real email address in the From: header.</li>"
+            "<li>Use a dedicated handle such as <code>myhandle@invalid.local</code>.</li>"
+            "<li>Remember: posts cannot be reliably deleted once they have propagated.</li>"
+            "</ul>"
+            "<p><b>4. Passwords and encrypted archives</b></p>"
+            "<ul>"
+            "<li>Many modern posts are passworded RAR/7z archives.</li>"
+            "<li>Trawler looks for passwords in: NZB <code>&lt;meta type=\"password\"&gt;</code>, "
+            "filenames like <code>{{password}}.nzb</code>, indexer headers, and your saved password list.</li>"
+            "<li>Add frequently used passwords in Settings &#8594; Post-processing.</li>"
+            "</ul>"
+            "<p><b>5. Safety before you download</b></p>"
+            "<ul>"
+            "<li>Open the <b>Files</b> tab on a collection to see what is inside.</li>"
+            "<li>Executables (<code>.exe</code>, <code>.scr</code>, <code>.bat</code>, scripts) are flagged.</li>"
+            "<li>When in doubt, skip the download.</li>"
+            "</ul>"
+            + _callout(
+                "danger",
+                "What you download is your responsibility. Stick to content you are allowed to have."
+            )
+            + '<p><a href="topic:modern-workflow">Next: a modern daily workflow &#8594;</a></p>'
+        ),
+    },
+    {
+        "id": "modern-workflow",
+        "title": "A modern daily workflow",
+        "html": (
+            "<p>Most people today do <b>not</b> browse raw binary groups by hand. "
+            "The typical flow looks like this:</p>"
+            + _flow(
+                ("Indexer search / RSS / *arr", "blue"),
+                ("NZB", "amber"),
+                ("Trawler queue", "blue"),
+                ("Download + PAR2 + extract", "green"),
+                ("Finished files", "green"),
+            )
+            + "<ol>"
+            "<li>Add your provider (SSL) in Settings &#8594; Servers.</li>"
+            "<li>Add one or more indexers (Newznab URL + API key) in Settings &#8594; Indexers.</li>"
+            "<li>Optionally add a cheap block account on a different backbone as Priority 1.</li>"
+            "<li>Search from Trawler, drop NZBs into the watch folder, or let Sonarr/Radarr send them.</li>"
+            "<li>Trawler downloads, repairs with PAR2, extracts (using any known passwords), and moves the result.</li>"
+            "</ol>"
+            + _callout(
+                "tip",
+                "Once the above is set up, many users barely open the Browse tab except for text discussion groups."
+            )
+            + "<p>You can still browse groups directly &#8211; it is excellent for text discussions "
+            "and for discovering older or niche material &#8211; but for current releases the indexer route is faster and more reliable.</p>"
+            '<p><a href="topic:two-worlds">Next: the two worlds of Usenet &#8594;</a></p>'
         ),
     },
 ]
@@ -355,6 +485,15 @@ CONTEXT_HELP = {
     "new_count": "New articles since you last opened the group (server high-water mark).",
     "activity": "Posts per day over the last 30 days, from cached headers.",
     "queue_status": "queued, downloading, paused, failed or completed.",
+    "ssl": "Always connect with SSL/TLS (port 563). Plain port 119 should only be used for testing.",
+    "block_account": (
+        "A fixed-size data account (e.g. 500 GB) usually placed on a different backbone "
+        "and used only for missing parts."
+    ),
+    "backbone": (
+        "The physical server farm underneath a provider brand. Two brands on the same "
+        "backbone share the same missing articles."
+    ),
 }
 
 
@@ -435,7 +574,8 @@ USING_TOPICS = [
             "<p><b>Settings &#8594; Preferences</b> is organised into sections:</p>"
             "<ul>"
             "<li><b>Servers</b> &#8211; provider accounts, backup/fill servers, priority "
-            "and connection limits; test the connection and download the group list.</li>"
+            "and connection limits; test the connection and download the group list. "
+            "Always prefer SSL (port 563).</li>"
             "<li><b>Downloads</b> &#8211; destination folder, watch folder, connections "
             "and sequential download.</li>"
             "<li><b>Post-processing</b> &#8211; PAR2, extraction, passwords, cleanup and "
@@ -453,8 +593,300 @@ USING_TOPICS = [
     },
 ]
 
-# Keep the glossary last.
-TOPICS = TOPICS[:-1] + USING_TOPICS + TOPICS[-1:]
+DISCOVERY_TOPICS = [
+    {
+        "id": "finding-content",
+        "title": "Finding content: where NZBs come from",
+        "html": (
+            "<p>There are several ways to find something on Usenet:</p>"
+            "<ul>"
+            "<li><b>The groups themselves</b> &#8211; browse a newsgroup in Discover "
+            "and read its headers. No NZB needed; Trawler is already connected to "
+            "your provider.</li>"
+            "<li><b>Indexers</b> &#8211; search services that index Usenet and produce "
+            "NZBs. Most are Newznab-compatible; add their URL and API key in "
+            "Settings &#8594; Indexers.</li>"
+            "<li><b>Public search engines</b> &#8211; free web searches over Usenet, "
+            "good for older posts.</li>"
+            "<li><b>RSS feeds</b> &#8211; many indexers offer feeds; Trawler can filter "
+            "them and auto-download matches.</li>"
+            "<li><b>Automation apps</b> &#8211; Sonarr/Radarr and similar search "
+            "indexers themselves and send NZBs to Trawler's API.</li>"
+            "</ul>"
+            "<p><b>Your provider is not an indexer.</b> A subscription gives you access "
+            "to an NNTP server and its spool &#8211; the content &#8211; but not a search "
+            "service. Some providers bundle a search page or indexer access as a perk; "
+            "check your account. Otherwise you add an indexer separately.</p>"
+            "<p>Indexers to try (this changes often; these are well-known at the "
+            "time of writing):</p>"
+            "<ul>"
+            "<li><b>NZBGeek</b>, <b>DrunkenSlug</b>, <b>NZBFinder</b>, "
+            "<b>SimplyNZBs</b>, <b>DogNZB</b> &#8211; general indexers, some free with "
+            "limits, some paid or invite-only.</li>"
+            "<li><b>NZBIndex</b> (nzbindex.com), <b>Binsearch</b> (binsearch.info), "
+            "<b>NZBKing</b> (nzbking.com) &#8211; free public search engines.</li>"
+            "</ul>"
+            "<p>What to look for: how long results are kept (retention), whether "
+            "completion is reported, category coverage, an API key for automation, "
+            "and whether there is a free tier to try.</p>"
+            "<p>For legal content, try public-domain and Creative Commons "
+            "collections, Linux distributions and open-source releases, podcasts, "
+            "and discussion groups. What you download is your responsibility.</p>"
+            '<p><a href="topic:nzb">NZB files and indexers</a> · '
+            '<a href="topic:retention">Retention, completion and health</a></p>'
+        ),
+    },
+]
+
+BIG_EIGHT_TABLE = (
+    '<table cellspacing="0" cellpadding="5">'
+    "<tr><td><b><code>comp.*</code></b></td><td>Computers, programming, Linux, hardware &amp; software discussion</td></tr>"
+    "<tr><td><b><code>sci.*</code></b></td><td>Science, space, physics, electronics, math &amp; research</td></tr>"
+    "<tr><td><b><code>rec.*</code></b></td><td>Recreation: hobbies, aviation, radio, games, music, arts</td></tr>"
+    "<tr><td><b><code>soc.*</code> / <code>talk.*</code></b></td><td>History, culture, genealogy, politics &amp; debate</td></tr>"
+    "<tr><td><b><code>news.*</code></b></td><td>Usenet network announcements, FAQ archives &amp; client software</td></tr>"
+    "<tr><td><b><code>alt.*</code></b></td><td>&#8220;Alternative&#8221; unmoderated groups &#8211; home of <code>alt.binaries.*</code> file sharing</td></tr>"
+    "<tr><td><b><code>de.*</code> / <code>fr.*</code> / <code>uk.*</code></b></td><td>Language and country-specific discussion communities</td></tr>"
+    "</table>"
+)
+
+BACKBONE_FLOW = _flow(
+    ("Primary server (priority 0)", "blue"),
+    ("99% of parts found", "green"),
+    ("1% missing (430)", "amber"),
+    ("Block server (priority 1)", "blue"),
+    ("100% complete", "green"),
+)
+
+PRACTICAL_TOPICS = [
+    {
+        "id": "two-worlds",
+        "title": "The two worlds: text discussions vs. binary files",
+        "html": (
+            "<p>When you browse 100,000+ newsgroups, you are actually looking at "
+            "<b>two completely different ways</b> people use Usenet:</p>"
+            "<ul>"
+            "<li><b>Text discussion groups</b> (like <code>comp.lang.python</code> or "
+            "<code>rec.aviation</code>) &#8211; decentralized, ad-free forums that "
+            "predate the World Wide Web. Turn on <b>Threads</b> in Trawler to read "
+            "conversations like an email tree, and use <b>Reply</b> to join in.</li>"
+            "<li><b>Binary file groups</b> (anything with <code>.binaries.</code> in "
+            "the name) &#8211; high-speed file distribution channels where large "
+            "archives, Linux ISOs and media are split into yEnc parts with PAR2 "
+            "repair blocks.</li>"
+            "</ul>"
+            "<p><b>Decoding newsgroup names (the classic hierarchies):</b></p>"
+            + BIG_EIGHT_TABLE
+            + '<p><a href="action:directory">Browse groups by category in the Directory →</a> '
+            '· <a href="topic:usenet-vs-p2p">Next: Usenet vs. torrents and the web →</a></p>'
+        ),
+    },
+    {
+        "id": "usenet-vs-p2p",
+        "title": "How Usenet differs from torrents and the web",
+        "html": (
+            _flow(
+                ("Trawler", "green"),
+                ("Encrypted SSL/TLS (port 563)", "blue"),
+                ("Provider spool", "gray"),
+            )
+            + "<ul>"
+            "<li><b>No peer-to-peer swarm:</b> unlike BitTorrent, you never connect "
+            "to other users, and your IP address is not broadcast to a public swarm. "
+            "You connect only to your provider's server over encrypted TLS.</li>"
+            "<li><b>No seeding or ratio rules:</b> downloads come straight from "
+            "commercial high-speed storage spools, so you get full speed immediately "
+            "even on an old post with no other active downloaders.</li>"
+            "<li><b>Decentralized and resilient:</b> no single company owns Usenet; "
+            "thousands of servers synchronize articles across global backbones.</li>"
+            "</ul>"
+            '<p><a href="topic:backbones">Next: backbones &amp; block accounts →</a></p>'
+        ),
+    },
+    {
+        "id": "backbones",
+        "title": "Backbones, primary servers and block accounts",
+        "html": (
+            "<p>Many Usenet brands are resellers sharing the same physical "
+            "<b>backbone</b> (the underlying server spool). Two accounts on the same "
+            "backbone will not help when an article is missing &#8211; if it is gone "
+            "on one, it is gone on both.</p>"
+            "<p><b>The smart multi-server setup:</b></p>"
+            + BACKBONE_FLOW
+            + "<ol>"
+            "<li>Set your unlimited monthly provider to <b>Priority 0</b> (primary).</li>"
+            "<li>Add a cheap, non-expiring <b>block account</b> (a fixed amount of "
+            "data, like 500 GB) on a <i>different</i> independent backbone at "
+            "<b>Priority 1</b>.</li>"
+            "</ol>"
+            "<p>Trawler only asks Priority 1 servers for the individual parts that "
+            "Priority 0 is missing, so one block account can rescue incomplete "
+            "downloads for years.</p>"
+            '<p><a href="action:settings-servers">Configure servers &amp; priorities →</a> '
+            '· <a href="topic:obfuscation">Next: scrambled names &amp; passwords →</a></p>'
+        ),
+    },
+    {
+        "id": "obfuscation",
+        "title": "Scrambled filenames, passwords and safety",
+        "html": (
+            "<p>If you open a raw binary group today, many subjects look like random "
+            "letters (<code>9f82c1a4b7e0... (1/85)</code>). This is called "
+            "<b>obfuscation</b>: posters hide filenames from automated bots and "
+            "publish the real index through <b>NZB indexers</b>.</p>"
+            "<p><b>How Trawler unscrambles and unlocks posts:</b></p>"
+            "<ul>"
+            "<li><b>PAR2 deobfuscation:</b> Trawler downloads the tiny <code>.par2</code> "
+            "index first, hashes the first 16 KB of every mystery file, and restores "
+            "its true filename before repairing and extracting.</li>"
+            "<li><b>Magic bytes:</b> when there is no PAR2, the file signature "
+            "(RAR, ZIP, 7z, MKV...) is used to give extensionless files a real "
+            "extension.</li>"
+            "<li><b>Automatic decryption:</b> passwords are taken from the NZB's "
+            "<code>&lt;meta type=\"password\"&gt;</code> tag, a "
+            "<code>{{password}}.nzb</code> filename, indexer headers, and your saved "
+            "password list in Settings.</li>"
+            "<li><b>Safety insights:</b> open the <b>Files</b> tab on a collection to "
+            "inspect what is inside before downloading. Executables "
+            "(<code>.exe</code>, <code>.scr</code>, <code>.bat</code>) are flagged.</li>"
+            "</ul>"
+            + _callout(
+                "warn",
+                "If extraction fails with &#8220;wrong password&#8221;, add the correct "
+                "password in Settings &#8594; Post-processing and retry the post-processing step."
+            )
+            + '<p><a href="action:settings-postproc">Configure archive passwords &amp; extraction →</a> '
+            '· <a href="topic:netiquette">Next: posting &amp; netiquette →</a></p>'
+        ),
+    },
+    {
+        "id": "netiquette",
+        "title": "Posting to Usenet & classic netiquette",
+        "html": (
+            "<p>Trawler can post both threaded text replies and multi-part yEnc "
+            "binary sets. Keep these timeless Usenet rules in mind before clicking "
+            "<b>Post</b>:</p>"
+            "<ul>"
+            "<li><b>Posts cannot be reliably deleted:</b> once your server propagates "
+            "an article to peers worldwide, it can live for years in retention "
+            "archives.</li>"
+            "<li><b>Protect your email address:</b> public headers are readable by "
+            "anyone, including spam harvesters. Use a dedicated alias or a "
+            "non-routable address like <code>handle@invalid.local</code> in your "
+            "posting identity.</li>"
+            "<li><b>Keep binaries out of text groups:</b> never post files to "
+            "discussion groups (<code>comp.*</code>, <code>sci.*</code>, "
+            "<code>rec.*</code>); use <code>alt.binaries.*</code> (or "
+            "<code>alt.binaries.test</code> when testing).</li>"
+            "<li><b>Quote selectively:</b> trim quoted text to the lines you answer, "
+            "and reply below them (interleaved posting) in technical groups.</li>"
+            "</ul>"
+            "<p><b>Binary posting tips</b></p>"
+            "<ul>"
+            "<li>Include enough PAR2 recovery (commonly 10&#8211;15%).</li>"
+            "<li>Use sensible part sizes and clear (or intentionally obfuscated) subjects.</li>"
+            "<li>Test first in a test group.</li>"
+            "<li>Remember that once it propagates it is effectively permanent.</li>"
+            "</ul>"
+            '<p><a href="topic:automation-guide">Next: automate your downloads →</a></p>'
+        ),
+    },
+    {
+        "id": "automation-guide",
+        "title": "Automation: RSS, watch folders and Sonarr/Radarr",
+        "html": (
+            "<p>Trawler can act as the download engine for a fully automated setup:</p>"
+            "<ol>"
+            "<li><b>Watch folder</b> &#8211; set one in Settings → Downloads. Every "
+            "NZB copied there is imported (and moved to <code>imported/</code>).</li>"
+            "<li><b>RSS feeds</b> &#8211; add indexer feeds in Settings → RSS Feeds "
+            "with include/exclude filters and size limits; matching releases are "
+            "queued automatically.</li>"
+            "<li><b>Sonarr / Radarr / Prowlarr</b> &#8211; Trawler exposes a "
+            "SABnzbd-compatible API. In the *arr app choose <i>Download Client → "
+            "SABnzbd</i> and enter: host <code>127.0.0.1</code>, port from Settings → "
+            "Automation (default <code>8765</code>), and the API key shown there.</li>"
+            "<li><b>Categories</b> &#8211; the *arr apps send <code>tv</code> or "
+            "<code>movies</code>; Trawler stores each category on its queue item so "
+            "the API can report it back for import.</li>"
+            "</ol>"
+            '<p><a href="action:settings-indexers">Add an indexer →</a> '
+            '· <a href="action:settings-automation">Open automation settings →</a> '
+            '· <a href="topic:using-downloads">Downloads &amp; queue →</a></p>'
+        ),
+    },
+    {
+        "id": "troubleshooting",
+        "title": "Troubleshooting common problems",
+        "html": (
+            "<p>Here are the failures new (and not-so-new) users hit most often:</p>"
+            "<p><b>&#8220;Articles not found&#8221; / 430 errors</b></p>"
+            "<ul>"
+            "<li>Parts have expired on your primary server (retention) or were never complete.</li>"
+            "<li>Try a fill/block account on a different backbone.</li>"
+            "<li>PAR2 may still be able to repair if enough recovery data exists.</li>"
+            "</ul>"
+            "<p><b>Looks 100% complete but will not download</b></p>"
+            "<ul>"
+            "<li>Headers outlived the articles. Health checks help, but are only samples.</li>"
+            "<li>Retry or switch to a backup server.</li>"
+            "</ul>"
+            "<p><b>PAR2 cannot repair</b></p>"
+            "<ul>"
+            "<li>Too many parts missing relative to the recovery volume that was posted.</li>"
+            "<li>Obtain the missing parts from another server or give up on that release.</li>"
+            "</ul>"
+            "<p><b>Wrong password / extraction failed</b></p>"
+            "<ul>"
+            "<li>Add the password in Settings &#8594; Post-processing and retry post-processing.</li>"
+            "<li>Check the NZB filename or indexer for a password hint.</li>"
+            "</ul>"
+            "<p><b>Connection / authentication problems</b></p>"
+            "<ul>"
+            "<li>Confirm SSL port (usually 563), username and password.</li>"
+            "<li>Some providers require the full username including domain.</li>"
+            "<li>Check account status on the provider’s website (expired, bandwidth exceeded, etc.).</li>"
+            "</ul>"
+            "<p><b>Slow speeds</b></p>"
+            "<ul>"
+            "<li>Increase connection count carefully (provider limits apply).</li>"
+            "<li>Make sure you are not hitting a bandwidth schedule or quota limit inside Trawler.</li>"
+            "</ul>"
+            + _callout(
+                "tip",
+                "The activity log and the Diagnostics view are the fastest way to see exactly which stage failed."
+            )
+            + '<p><a href="topic:backbones">Backbones &amp; block accounts</a> · '
+            '<a href="topic:retention">Retention &amp; health</a> · '
+            '<a href="topic:using-downloads">Downloads &amp; queue</a></p>'
+        ),
+    },
+]
+
+# --------------------------------------------------------------------------
+# Assemble the final topic list
+# --------------------------------------------------------------------------
+
+# Original core topics (welcome → retention) are already in TOPICS.
+# We inserted security + modern-workflow at the end of that list.
+# Now append the practical, discovery and “using Trawler” sections,
+# and finish with the glossary.
+
+GLOSSARY_TOPIC = {
+    "id": "glossary",
+    "title": "Glossary",
+    "html": (
+        "<p>Every term used in the app, in alphabetical order:</p>" + GLOSSARY_HTML
+    ),
+}
+
+TOPICS = (
+    TOPICS                          # welcome … modern-workflow
+    + PRACTICAL_TOPICS              # two-worlds, usenet-vs-p2p, backbones, …
+    + DISCOVERY_TOPICS
+    + USING_TOPICS
+    + [GLOSSARY_TOPIC]              # always last
+)
 
 
 # --------------------------------------------------------------------------

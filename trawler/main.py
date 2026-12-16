@@ -1,13 +1,50 @@
 """Entry point for Trawler."""
 import sys
-from pathlib import Path
+import urllib.error
+import urllib.request
 
 from PySide6.QtCore import QLocale, QTranslator
 from PySide6.QtWidgets import QApplication
 
-from . import config
-from .cli import COMMANDS, run
+from . import config, nzb
+from .cli import COMMANDS, base_url, run, settings as cli_settings
 from .ui import MainWindow, install_qt_message_filter
+
+
+def _open_targets(arguments):
+    """NZB paths and nzblnk:// links among the command-line arguments."""
+    return [
+        str(argument) for argument in arguments
+        if nzb.is_nzb_filename(argument)
+        or str(argument).lower().startswith("nzblnk://")
+    ]
+
+
+def _forward_to_running_instance(arguments):
+    """Hand NZB files / nzblnk links to a running Trawler, if its API answers.
+
+    This keeps a double-clicked .nzb or nzblnk:// link from starting a second
+    window that fights over the same database and API port.
+    """
+    targets = _open_targets(arguments)
+    if not targets:
+        return False
+    data = cli_settings()
+    headers = {"Content-Type": "text/plain"}
+    token = data.get("api_token")
+    if token:
+        headers["X-Api-Token"] = token
+    for target in targets:
+        request = urllib.request.Request(
+            base_url(data) + "/open", data=target.encode(), headers=headers, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                if response.status != 200:
+                    return False
+        except (urllib.error.URLError, OSError):
+            return False
+    return True
 
 
 def main(argv=None):
@@ -19,8 +56,11 @@ def main(argv=None):
         return run(arguments[1:])
     for legacy, current in config.migrate_legacy_paths():
         print(f"Moved {legacy} to {current}")
+    if _forward_to_running_instance(arguments[1:]):
+        return 0
     install_qt_message_filter()
     app = QApplication(arguments)
+    app.setStyle("Fusion")
     app.setApplicationName(config.APP_TITLE)
     app.setApplicationDisplayName(config.APP_TITLE)
     translator = QTranslator(app)
@@ -37,7 +77,6 @@ def main(argv=None):
     window = MainWindow()
     window.show()
     window.maybe_show_first_run()
-    for argument in arguments[1:]:
-        if str(argument).lower().endswith(".nzb"):
-            window.import_nzb(argument)
+    for target in _open_targets(arguments[1:]):
+        window.import_nzb(target)
     return app.exec()

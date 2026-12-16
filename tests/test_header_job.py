@@ -86,6 +86,19 @@ class HeaderFetchJobTests(QtTestCase):
         self.assertNotIn("ok", result)
         self.assertNotIn("fail", result)
 
+    def test_days_mode_resumes_from_the_saved_point(self):
+        with FakeNNTPServer(handler_for(sample_articles(10))) as server:
+            key = db.server_key("127.0.0.1", server.port)
+            db.save_groups(key, [("alt.test", 10, "", "y", 10, 1)])
+            db.set_days_resume(key, "alt.test", 5)
+            result = self.run_job(
+                jobs.HeaderFetchJob(self.config(server), "alt.test", "days", days=3650)
+            )
+        self.assertIn("ok", result, result)
+        self.assertEqual(db.load_days_resume(key, "alt.test"), 0)
+        rows, _total = db.load_group_headers(key, "alt.test", 100)
+        self.assertEqual(sorted(row[0] for row in rows), [1, 2, 3, 4, 5])
+
     def test_days_mode_stops_at_the_cutoff(self):
         articles = sample_articles(5)
         articles[1]["date"] = articles[2]["date"] = "Mon, 01 Jan 2020 10:00:00 +0000"

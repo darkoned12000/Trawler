@@ -75,7 +75,7 @@ Status: complete and tested against a real provider.
 
 Known small items from Phase 0:
 
-- ⬜ Hide the Description column when the server only repeats the group name
+- ✅ Hide the Description column when the server only repeats the group name
 - 🚧 Show estimated article counts more clearly (counts are `high - low + 1`, not exact) – the fetch dialog explains ranges and estimates; the group table still shows the raw count
 - ⬜ Move password storage to the system keyring (Secret Service / KWallet) with plain-file fallback
 
@@ -112,7 +112,7 @@ Known small items from Phase 0:
 - 🚧 Color coding: complete, incomplete, already downloaded, already seen (downloaded state arrives with the Phase 2 engine)
 - ✅ Selecting a header updates the right-side details panel without opening a separate window
 - ✅ Details panel shows collection metadata, file list, part counts, sizes, completion and available PAR2 information
-- 🚧 Queue the whole collection or selected files from the details panel – the Download button queues the selected collection/file; the file manifest has no per-file queue action
+- ✅ Queue the whole collection or selected files from the details panel (the manifest has a per-file Queue action)
 - ✅ Mark as read/unread; hide already seen items
 - ✅ Bookmark / star posts for later
 
@@ -170,17 +170,17 @@ Known small items from Phase 0:
 - 🚧 Register as the default handler for `.nzb` files and `nzb:` links (desktop entry + MIME type) – template files in `assets/`, install step pending
 - ✅ Export selected header-list items as an NZB file
 - ✅ Watch folder: auto-import NZBs dropped into a chosen directory
-- 🚧 Merge multiple NZBs, split large ones, and detect duplicates already in the queue or history (import merges and dedupes by message-ID; the split helper has no UI yet)
+- ✅ Merge multiple NZBs (multi-select import), split large ones (File → Split NZB…) and detect duplicates already in the queue or history
 
 ### 3.2 PAR2
-- 🚧 Detect `.par2` files in a download and prioritize them correctly (download index par2 first, extra recovery blocks only when needed) – the index is used first; fetching more recovery blocks on demand is not implemented
+- ✅ Detect `.par2` files in a download and prioritize them correctly: the index is queued before the payload, and recovery volumes are held back until repair actually needs them
 - ✅ Verify with `par2` (par2cmdline or par2cmdline-turbo / multipar-equivalent)
 - 🚧 Repair automatically when blocks are missing; fetch just enough extra recovery volumes – repair works with the volumes already downloaded
 - ✅ Clear status display: verified / repaired / unrepairable (reported in the activity console and post-processing summary)
 
 ### 3.3 Extraction
 - ✅ Extract RAR (`unrar`/`unrar-free`/`7z`), ZIP, 7z, and split archives
-- 🚧 Password-protected archives: try a user-managed password list and NZB-embedded passwords (password list done; embedded passwords are parsed but not passed through yet)
+- ✅ Password-protected archives: a user-managed password list plus passwords embedded in the NZB are tried
 - ✅ Detect missing external tools and show how to install them
 - ✅ Delete archives and par2 files after success (configurable)
 - ✅ Move final files to a category-specific folder
@@ -188,6 +188,9 @@ Known small items from Phase 0:
 
 ### 3.4 Smart handling
 - ✅ **Deobfuscation:** rename files with randomized names using par2 metadata or archive contents
+- ✅ Assemble obfuscated multipart sets: same-named sparse yEnc part files are
+  merged after download and before PAR2 verification, so a fully downloaded
+  set becomes one verifiable file
 - ✅ Sanitize file names (illegal characters, length limits)
 - ✅ Detect and flag suspicious executables or fake archives before extraction
 - 💡 Pre-flight checks: warn about suspicious extensions inside archives, password-protected files with no known password, or sizes that do not match the claimed content
@@ -276,7 +279,7 @@ remaining UI/UX work.
 - ✅ Posting binaries: yEnc encoding, splitting, PAR2 creation, NZB creation, upload job (the queue is in-memory)
 - ✅ Posting and replying to text articles with identity management
 - ✅ Article caching so re-browsing a group is instant (SQLite, newest 500 articles)
-- 💡 Header compression (`XFEATURE COMPRESS GZIP` / `COMPRESS DEFLATE`) to speed up large header downloads
+- ✅ Header compression (`XFEATURE COMPRESS GZIP` / `COMPRESS DEFLATE`) to speed up large header downloads
 - 💡 Kill-file / filters to hide spam posters or junk subjects, with a learning filter (right-click "junk" hides similar subjects or posters)
 - ✅ Poster profiles / reputation: everything a poster has posted, their typical completeness and your download history from them (cached posts; download history is not linked yet)
 - 🚧 Preview media while downloading (sequential download mode for video) – sequential downloading is a setting; the built-in player is not implemented
@@ -325,6 +328,8 @@ of it is committed work.
   collections, downloads and the queue, settings
 - ✅ Learning Center content translated into German, French and Spanish
   (translations/learning_*.json; English remains the source and fallback)
+- ✅ Learning Center topic: where NZBs come from (indexers, Usenet search
+  engines, RSS, *arr apps, the groups themselves) and how to judge a source
 
 ### Browse and information hierarchy
 - ✅ Search is the starting point, with a scope selector (all sources /
@@ -343,6 +348,8 @@ of it is committed work.
 - ✅ Consistent group selection: single click selects (and shows cached posts),
   double click opens the group; Subscribe and Fetch headers are explicit
   buttons/menu actions
+- ✅ Multi-select in the post list: shift/ctrl selection and a Download
+  selected action that queues all chosen posts as one batch (deduplicated)
 
 ### Details panel and previews
 - ✅ Details panel structured as an **Overview** (with Posting and Download
@@ -359,6 +366,10 @@ of it is committed work.
   recovery relationships, samples/NFO/SFV/subtitles, and suspicious files
   (executables, tiny media, oversized info files)
 - ⬜ Flag uncertain subject parsing (ambiguous file name or multipart numbers)
+- ✅ NFO viewer: CP437/ANSI-safe rendering, fixed-width with no wrapping,
+  copy/save (in the Article preview tab and View → NFO / checksum viewer)
+- ✅ SFV/MD5/SHA1 viewer: a per-file checksum table with present / mismatch /
+  missing states and a verify action against a chosen folder
 
 ### Workflows
 - ✅ Wish list / saved items: save a collection or post with a category and
@@ -386,6 +397,41 @@ of it is committed work.
   partial, red failed, blue selection, gray inactive), a typography scale and
   spacing instead of a bordered box around every panel
 - 💡 Optional "terminal" theme beside dark and light
+
+### Download-manager parity (vs. SABnzbd)
+The core download workflow already matches SABnzbd's everyday use (NZB
+intake, multi-server priority and fill, persistent queue, history, PAR2/SFV,
+extraction, categories, scripts, speed/schedule/quota, SAB-compatible API
+subset). The remaining gaps worth closing:
+
+- ⬜ Full SABnzbd API compatibility beyond the current subset (helps *arr
+  apps and existing tools, and partly substitutes for a web UI)
+- ⬜ Optional web UI and headless/daemon mode for NAS and remote access
+- ⬜ Notification targets beyond desktop/webhook (email, Apprise-style) with
+  per-event toggles
+- ⬜ Post-processing depth: direct unpack while downloading, cleanup lists
+  (NFO/SFV/sample/subtitles), per-category scripts, file permissions and
+  pre-queue scripts
+- ⬜ Packaging and cross-distro CI (see Packaging and distribution)
+- ⬜ Large-data, fuzz and stress testing (see Testing plan)
+
+### Download engine efficiency
+- ✅ Header compression (RFC 8054 `COMPRESS DEFLATE`, falling back to
+  `XFEATURE COMPRESS GZIP`) and TCP keepalive
+- ✅ Priority preemption: a higher-priority queue item pauses the active
+  download and the preempted item resumes afterwards
+- ✅ Failure classification (missing article / auth / rate limit / timeout /
+  connection error) with per-kind cooldowns and clearer status text
+- ✅ File preallocation before writing, so a late disk-full cannot waste a
+  finished download
+- ✅ Fuzz tests for the NZB, subject and codec parsers, plus a 20,000-header
+  grouping test
+- ⬜ Pipeline several article bodies on one connection
+- ⬜ Adaptive per-server connection counts, a provider benchmark and per-server
+  speed caps
+- ⬜ Direct unpack while downloading and structured per-file post-processing
+  results
+- ⬜ TLS session reuse (Python's ssl module does not expose it)
 
 ### Suggested order
 Interface refinement → collection intelligence → discovery and help →
@@ -479,16 +525,16 @@ trawler/
 Deferred architectural improvements from the external review – not bugs, but
 worth doing before the engine grows further:
 
-- ⬜ Long-lived connection pools owned by the queue instead of one pool per downloaded file
-- ⬜ One global part queue across files so small files do not leave connections idle
-- ⬜ Pipeline `STAT` requests in the availability check
-- ⬜ Move NZB import, the watch-folder scan and auto-download scanning off the UI thread
-- ⬜ Separate user-paused items from globally paused ones (and persist that state)
-- ⬜ Byte-accurate progress: decoded bytes for items vs. wire bytes for the meter
-- ⬜ Use `BODY` on the download path to skip the email parser
-- ⬜ Persist a batch-finished flag so post-processing can never run twice
-- ⬜ Guard the details panel when an availability result arrives for a node no longer in the model
-- ⬜ Only mark RSS items seen after a successful import decision
+- ✅ Long-lived connection pools owned by the queue instead of one pool per downloaded file
+- ✅ One global part queue across files so small files do not leave connections idle (several queued files share one part executor and download concurrently; sequential mode stays single-file)
+- ✅ Pipeline `STAT` requests in the availability check (`stat_many` sends every request before reading the replies)
+- ✅ Move NZB import, the watch-folder scan and auto-download scanning off the UI thread (`BackgroundTask`, with results applied on the UI thread)
+- ✅ Separate user-paused items from globally paused ones (and persist that state: `pause_kind` + the saved `queue_paused_all` flag; schedule pauses resume automatically)
+- ✅ Byte-accurate progress: item progress and totals share one unit (the queued article sizes), while the speed meter uses wire bytes
+- ✅ Use `BODY` on the download path to skip the email parser (`body_raw` + header-free decoding)
+- ✅ Persist a batch-finished flag so post-processing can never run twice (`processed_batches` survives restarts and is cleared on retry)
+- ✅ Guard the details panel when an availability result arrives for a node no longer in the model (the panel only refreshes when that node is still selected)
+- ✅ Only mark RSS items seen after a successful import decision (a failed import returns -1 and stays unseen)
 
 ---
 

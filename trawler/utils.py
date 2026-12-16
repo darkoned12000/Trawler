@@ -92,10 +92,20 @@ def like_pattern(term):
     return f"%{escaped}%"
 
 
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+    *(f"COM{number}" for number in range(1, 10)),
+    *(f"LPT{number}" for number in range(1, 10)),
+}
+
+
 def safe_filename(name):
     """Strip directories and characters that are unsafe in a file name."""
     name = (name or "").replace("\\", "/").split("/")[-1]
     name = re.sub(r'[\x00-\x1f<>:"|?*]', "_", name).strip(" .")
+    # Windows refuses CON, NUL, AUX.par2, COM1.txt, ... regardless of extension.
+    if name.split(".", 1)[0].upper() in WINDOWS_RESERVED_NAMES:
+        name = "_" + name
     return name[:200] or "download.bin"
 
 

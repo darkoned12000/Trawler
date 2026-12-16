@@ -3,6 +3,7 @@
 Also exposes a SABnzbd-compatible subset (`/api`) so Sonarr/Radarr can use
 Trawler as a download client.
 """
+import hmac
 import json
 import re
 import threading
@@ -27,9 +28,10 @@ class ApiServer(QObject):
     pause_requested = Signal()
     resume_requested = Signal()
     add_requested = Signal(bytes)
-    sab_add_requested = Signal(bytes, str)      # NZB data, batch id
-    sab_addurl_requested = Signal(str, str)     # NZB URL, batch id
-    sab_delete_requested = Signal(str)          # batch id
+    sab_add_requested = Signal(bytes, str, str, str)   # NZB data, batch id, category, filename
+    sab_addurl_requested = Signal(str, str, str)       # NZB URL, batch id, category
+    sab_delete_requested = Signal(str)                 # batch id
+    open_requested = Signal(str)                       # NZB path or nzblnk:// URI
 
     def __init__(self, server_key, port=8765, token="", parent=None):
         super().__init__(parent)
@@ -116,7 +118,7 @@ class ApiServer(QObject):
                 "timeleft": "0:00:00",
                 "index": index,
                 "priority": "Normal",
-                "cat": "",
+                "cat": items[0].get("category", "") or "",
             })
         return {"queue": {"slots": slots, "noofslots": len(slots)}}
 
@@ -133,7 +135,7 @@ class ApiServer(QObject):
                 "name": items[0]["name"],
                 "status": "Failed" if failed else "Completed",
                 "bytes": sum(i["total_bytes"] for i in items),
-                "category": "",
+                "category": items[0].get("category", "") or "",
                 "storage": storage,
                 "fail_message": error,
             })
@@ -153,7 +155,9 @@ class ApiServer(QObject):
             def _authorised(self):
                 if not self._local_request():
                     return False
-                if api.token and self.headers.get("X-Api-Token") != api.token:
+                if api.token and not hmac.compare_digest(
+                    str(self.headers.get("X-Api-Token") or ""), str(api.token)
+                ):
                     return False
                 return True
 
@@ -175,7 +179,15 @@ class ApiServer(QObject):
 
             def do_POST(self):
                 parsed = urllib.parse.urlparse(self.path)
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    self._json({"error": "invalid content length"}, 400)
+                    return
+                if length < 0:
+                    # read(-1) would read until EOF and could block forever.
+                    self._json({"error": "invalid content length"}, 400)
+                    return
                 if length > MAX_BODY:
                     self._json({"error": "payload too large"}, 413)
                     return
@@ -196,6 +208,12 @@ class ApiServer(QObject):
                         self._json({"error": "empty NZB"}, 400)
                         return
                     api.add_requested.emit(bytes(body))
+                elif path == "/open":
+                    target = body.decode("utf-8", "replace").strip()
+                    if not target:
+                        self._json({"error": "empty target"}, 400)
+                        return
+                    api.open_requested.emit(target)
                 else:
                     self._json({"error": "not found"}, 404)
                     return
@@ -208,12 +226,12 @@ class ApiServer(QObject):
                     for key, values in urllib.parse.parse_qs(parsed.query).items()
                 }
                 key = params.get("apikey") or self.headers.get("X-Api-Token") or ""
-                if api.token and key != api.token:
+                if api.token and not hmac.compare_digest(str(key), str(api.token)):
                     self._json({"status": False, "error": "API key incorrect"}, 403)
                     return
                 mode = params.get("mode", "")
                 if mode == "version":
-                    self._json({"version": "3.7.2"})
+                    self._json({"version": "4.3.3"})
                 elif mode == "get_config":
                     self._json({
                         "config": {
@@ -226,18 +244,21 @@ class ApiServer(QObject):
                     })
                 elif mode in ("addfile", "addurl"):
                     batch = uuid.uuid4().hex[:12]
+                    category = params.get("cat", "")
                     if mode == "addurl":
                         url = params.get("name", "")
                         if not url:
                             self._json({"status": False, "error": "missing URL"})
                             return
-                        api.sab_addurl_requested.emit(url, batch)
+                        api.sab_addurl_requested.emit(url, batch, category)
                     else:
-                        data = multipart_file(body, self.headers.get("Content-Type", ""))
+                        filename, data = multipart_upload(
+                            body, self.headers.get("Content-Type", "")
+                        )
                         if not data:
                             self._json({"status": False, "error": "no NZB in upload"})
                             return
-                        api.sab_add_requested.emit(data, batch)
+                        api.sab_add_requested.emit(data, batch, category, filename)
                     self._json({"status": True, "nzo_ids": [api.nzo_id(batch)]})
                 elif mode == "queue":
                     self._json(api.queue_payload())
@@ -250,8 +271,10 @@ class ApiServer(QObject):
                     api.resume_requested.emit()
                     self._json({"status": True})
                 elif mode == "delete":
-                    api.sab_delete_requested.emit(api.batch_from_nzo(params.get("value", "")))
-                    self._json({"status": True})
+                    batch = api.batch_from_nzo(params.get("value", ""))
+                    if batch:
+                        api.sab_delete_requested.emit(batch)
+                    self._json({"status": bool(batch)})
                 else:
                     self._json({"status": False, "error": f"unsupported mode: {mode}"})
 
@@ -269,11 +292,11 @@ class ApiServer(QObject):
         return Handler
 
 
-def multipart_file(body, content_type):
-    """Pull the uploaded file out of a multipart/form-data body."""
+def multipart_upload(body, content_type):
+    """Pull the uploaded file (and its filename) out of a multipart/form-data body."""
     match = re.search(r'boundary="?([^";]+)"?', content_type or "")
     if not match:
-        return b""
+        return "", b""
     boundary = b"--" + match.group(1).encode()
     for chunk in body.split(boundary):
         if b"\r\n\r\n" not in chunk:
@@ -283,5 +306,14 @@ def multipart_file(body, content_type):
             continue
         if content.endswith(b"\r\n"):
             content = content[:-2]
-        return content
-    return b""
+        filename = ""
+        found = re.search(rb'filename="?([^";\r\n]+)"?', headers, re.IGNORECASE)
+        if found:
+            filename = found.group(1).decode("utf-8", "replace")
+        return filename, content
+    return "", b""
+
+
+def multipart_file(body, content_type):
+    """Pull the uploaded file out of a multipart/form-data body."""
+    return multipart_upload(body, content_type)[1]

@@ -14,6 +14,141 @@ class HeaderProtocolTests(unittest.TestCase):
         client.login("", "")
         return client
 
+    def test_stat_many_pipelines_requests(self):
+        articles = sample_articles(2)
+        with FakeNNTPServer(handler_for(articles)) as server:
+            client = self.connect(server)
+            try:
+                results = list(client.stat_many([
+                    "<msg1@example.com>", "<gone@example.com>", "<msg2@example.com>",
+                ]))
+            finally:
+                client.quit()
+        self.assertEqual(results, [
+            ("<msg1@example.com>", True),
+            ("<gone@example.com>", False),
+            ("<msg2@example.com>", True),
+        ])
+
+    def test_header_compression_deflate(self):
+        with FakeNNTPServer(handler_for(sample_articles(5)), compress="deflate") as server:
+            client = self.connect(server)
+            try:
+                self.assertTrue(client.enable_compression())
+                self.assertEqual(client.compression, "deflate")
+                self.assertEqual(client.group("alt.test"), (5, 1, 5))
+                _mode, rows = client.fetch_overview(1, 5)
+                self.assertEqual(len(rows), 5)
+            finally:
+                client.quit()
+
+    def test_header_compression_gzip_fallback(self):
+        with FakeNNTPServer(handler_for(sample_articles(5)), compress="gzip") as server:
+            client = self.connect(server)
+            try:
+                self.assertTrue(client.enable_compression())
+                self.assertEqual(client.compression, "gzip")
+                _mode, rows = client.fetch_overview(1, 5)
+                self.assertEqual(len(rows), 5)
+            finally:
+                client.quit()
+
+    def test_header_compression_accepts_a_zlib_wrapped_deflate_stream(self):
+        # Some servers send a zlib header even though RFC 8054 specifies raw
+        # RFC 1951 DEFLATE; the client sniffs the first bytes and handles both.
+        with FakeNNTPServer(handler_for(sample_articles(5)), compress="deflate-zlib") as server:
+            client = self.connect(server)
+            try:
+                self.assertTrue(client.enable_compression())
+                self.assertEqual(client.group("alt.test"), (5, 1, 5))
+                _mode, rows = client.fetch_overview(1, 5)
+                self.assertEqual(len(rows), 5)
+            finally:
+                client.quit()
+
+    def test_compression_handles_servers_that_mislabel_the_stream(self):
+        for mode in ("gzip-zlib", "gzip-raw", "deflate-plain", "deflate-reset"):
+            with self.subTest(mode):
+                with FakeNNTPServer(handler_for(sample_articles(5)), compress=mode) as server:
+                    client = self.connect(server)
+                    try:
+                        client.enable_compression()
+                        self.assertEqual(client.group("alt.test"), (5, 1, 5))
+                        _mode, rows = client.fetch_overview(1, 5)
+                        self.assertEqual(len(rows), 5)
+                    finally:
+                        client.quit()
+
+    def test_capabilities_choose_the_compression_command(self):
+        base = handler_for(sample_articles(5))
+
+        def handler(command, arg):
+            if command == "CAPABILITIES":
+                return "101 Capability list:", [
+                    "VERSION 2", "READER", "XFEATURE COMPRESS GZIP",
+                ]
+            return base(command, arg)
+
+        with FakeNNTPServer(handler, compress="gzip") as server:
+            client = self.connect(server)
+            try:
+                self.assertEqual(
+                    client.capabilities(), {"VERSION", "READER", "XFEATURE"}
+                )
+                self.assertTrue(client.enable_compression())
+                self.assertEqual(client.compression, "gzip")
+                _mode, rows = client.fetch_overview(1, 5)
+                self.assertEqual(len(rows), 5)
+            finally:
+                client.quit()
+        self.assertFalse(
+            any(command.upper().startswith("COMPRESS") for command in server.commands)
+        )
+
+    def test_compression_is_optional(self):
+        with FakeNNTPServer(handler_for(sample_articles(2))) as server:
+            client = self.connect(server)
+            try:
+                self.assertFalse(client.enable_compression())
+                self.assertEqual(client.compression, "")
+                self.assertEqual(client.group("alt.test"), (2, 1, 2))
+            finally:
+                client.quit()
+
+    def test_fetch_overview_many_pipelines_ranges(self):
+        with FakeNNTPServer(handler_for(sample_articles(10)), compress="deflate") as server:
+            client = self.connect(server)
+            try:
+                self.assertTrue(client.enable_compression())
+                mode, blocks = client.fetch_overview_many([(1, 3), (4, 7), (8, 10)])
+                self.assertEqual(mode, "over")
+                self.assertEqual([len(block) for block in blocks], [3, 4, 3])
+            finally:
+                client.quit()
+
+    def test_fetch_overview_many_falls_back_to_hdr(self):
+        with FakeNNTPServer(handler_for(sample_articles(6), support=("HDR",))) as server:
+            client = self.connect(server)
+            try:
+                mode, blocks = client.fetch_overview_many([(1, 3), (4, 6)])
+                self.assertEqual(mode, "hdr")
+                self.assertEqual([len(block) for block in blocks], [3, 3])
+            finally:
+                client.quit()
+
+    def test_a_long_multi_line_payload_does_not_break_the_status_line(self):
+        # Regression: a single >64 KiB read used to trip the "oversized
+        # response line" check even though the status line ended long before.
+        articles = sample_articles(1)
+        articles[1]["body"] = "x" * 70000
+        with FakeNNTPServer(handler_for(articles)) as server:
+            client = self.connect(server)
+            try:
+                _headers, body = client.article_raw("<msg1@example.com>")
+                self.assertGreater(len(body), 69000)
+            finally:
+                client.quit()
+
     def test_group_and_over(self):
         articles = sample_articles(5)
         with FakeNNTPServer(handler_for(articles)) as server:

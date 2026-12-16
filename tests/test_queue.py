@@ -1,4 +1,5 @@
 """The persistent download queue: scheduling, pause/resume, retry and ordering."""
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -174,6 +175,155 @@ class QueueManagerTests(QtTestCase):
         self.manager._maybe_start()
         self.assertTrue(process_until(self.app, lambda: self.item()["status"] == "completed"), self.item())
 
+
+    def test_retry_keeps_final_path_when_the_move_back_fails(self):
+        articles, parts = yenc_multipart(b"abc")
+        self.start(articles)
+        self.manager.pause_all()
+        self.enqueue(parts)
+        item = self.item()
+        final = Path(self._tmp.name) / "damaged.bin"
+        final.write_bytes(b"damaged")
+        db.queue_update(item["id"], status="failed", final_path=str(final))
+        self.manager.reload()
+        item = self.item()
+        with patch("trawler.queue.shutil.move", side_effect=OSError("nope")):
+            self.manager.retry_item(item["id"])
+        self.assertEqual(self.item()["final_path"], str(final))
+        self.assertEqual(db.queue_items(self.manager.server)[0]["final_path"], str(final))
+
+
+    def test_processed_batches_are_loaded_into_a_new_manager(self):
+        db.mark_batch_processed(self.key, "b1")
+        self.manager = QueueManager({"host": "news.example.com", "port": 563})
+        self.assertIn("b1", self.manager._finished_batches)
+
+
+    def test_progress_uses_item_bytes_and_speed_uses_wire_bytes(self):
+        articles, parts = yenc_multipart(b"abc")
+        self.start(articles)
+        self.manager.pause_all()
+        self.enqueue(parts)
+        item = self.item()
+        self.manager.active_id = item["id"]
+        item["status"] = "downloading"
+        item["done_bytes"] = 500
+        item["total_bytes"] = 1000
+        item["wire_bytes"] = 800
+        self.manager._job_wire_bytes = 800
+        self.manager._last_wire_sample = (time.monotonic() - 1, 0)
+        self.manager._sample()
+        self.assertEqual(item["progress_bytes"], 500)  # decoded/queued bytes, not wire
+        self.assertGreater(item["speed"], 0)             # speed comes from wire bytes
+
+    def test_speed_is_measured_across_the_whole_job(self):
+        self.manager = QueueManager({"host": "news.example.com", "port": 563})
+        self.manager._maybe_start = lambda: None
+        first = {
+            "id": 1, "status": "completed", "total_bytes": 100, "done_bytes": 100,
+            "speed": 0.0, "eta": 0, "progress_bytes": 100, "wire_bytes": 100,
+        }
+        second = {
+            "id": 2, "status": "downloading", "total_bytes": 1000, "done_bytes": 200,
+            "speed": 0.0, "eta": 0, "progress_bytes": 200, "wire_bytes": 0,
+        }
+        self.manager.items = [first, second]
+        self.manager.active_ids = [1, 2]
+        self.manager.active_id = 1  # the first file already finished
+        self.manager._job_wire_bytes = 900
+        self.manager._last_wire_sample = (time.monotonic() - 2, 100)
+        self.manager._sample()
+        self.assertGreater(second["speed"], 0)
+        self.assertEqual(second["progress_bytes"], 200)
+        self.assertGreater(second["eta"], 0)
+
+    def test_global_and_user_pauses_are_separate(self):
+        self.manager = QueueManager({"host": "news.example.com", "port": 563})
+        self.manager._maybe_start = lambda: None
+        db.queue_insert(self.key, "g", "a.bin", "/tmp/a", "/tmp", 1, 1, 1, 0, [(1, "<a>", 1, 1)])
+        db.queue_insert(self.key, "g", "b.bin", "/tmp/b", "/tmp", 1, 1, 1, 1, [(1, "<b>", 1, 1)])
+        self.manager.reload()
+        first, second = self.manager.items
+        self.manager.pause_item(first["id"])
+        self.manager.pause_all()
+        self.assertEqual(first["pause_kind"], "user")
+        self.assertEqual(second["pause_kind"], "global")
+        self.manager.resume_all()
+        self.assertEqual(first["status"], "paused")
+        self.assertEqual(second["status"], "queued")
+
+    def test_global_pause_state_survives_a_restart(self):
+        self.manager = QueueManager({"host": "news.example.com", "port": 563})
+        self.manager.pause_all()
+        restarted = QueueManager({"host": "news.example.com", "port": 563})
+        self.assertTrue(restarted._paused_all)
+        restarted.resume_all()
+        self.assertFalse(restarted._paused_all)
+
+    def test_schedule_paused_items_are_requeued(self):
+        db.queue_insert(self.key, "g", "a.bin", "/tmp/a", "/tmp", 1, 1, 1, 0, [(1, "<a>", 1, 1)])
+        self.manager = QueueManager({"host": "news.example.com", "port": 563})
+        db.queue_update(self.manager.items[0]["id"], status="paused", pause_kind="schedule")
+        self.manager.reload()
+        self.manager._resume_schedule_paused()
+        self.assertEqual(self.manager.items[0]["status"], "queued")
+        self.assertEqual(self.manager.items[0]["pause_kind"], "")
+
+    def test_pools_are_reused_between_downloads(self):
+        data = b"x" * 300
+        articles, parts = yenc_multipart(data, chunk=100)
+        self.start(articles)
+        self.enqueue([dict(part) for part in parts], name="one.bin")
+        self.assertTrue(process_until(self.app, lambda: self.item(0)["status"] == "completed"), self.item(0))
+        self.assertTrue(self.manager._pools)
+        pool = next(iter(self.manager._pools.values()))
+        self.enqueue([dict(part) for part in parts], name="two.bin")
+        self.assertTrue(process_until(self.app, lambda: self.item(1)["status"] == "completed"), self.item(1))
+        self.assertIs(next(iter(self.manager._pools.values())), pool)
+
+    def test_queued_files_share_one_download_job(self):
+        data = b"x" * 500
+        articles, parts = yenc_multipart(data, chunk=100)
+        self.start(articles)
+        self.manager.pause_all()
+        self.enqueue([dict(part) for part in parts], name="one.bin")
+        self.enqueue([dict(part) for part in parts], name="two.bin")
+        self.manager.resume_all()
+        self.assertEqual(len(self.manager.active_ids), 2)
+        self.assertTrue(
+            process_until(
+                self.app,
+                lambda: all(item["status"] == "completed" for item in self.manager.items),
+                timeout=10,
+            ),
+            self.manager.items,
+        )
+        downloads = Path(self._tmp.name) / "downloads"
+        saved = [path for path in downloads.iterdir() if path.is_file()]
+        self.assertEqual(len(saved), 2)
+        self.assertTrue(all(path.stat().st_size == len(data) for path in saved))
+
+    def test_higher_priority_preempts_the_active_download(self):
+        data = b"x" * 5000
+        articles, parts = yenc_multipart(data, chunk=200)
+        self.start(articles, delay=0.05)
+        self.enqueue([dict(part) for part in parts], name="low.bin")
+        self.assertTrue(
+            process_until(self.app, lambda: self.item(0)["status"] == "downloading")
+        )
+        self.enqueue([dict(part) for part in parts], name="high.bin")
+        high_id = self.item(1)["id"]
+        self.manager.set_priority(high_id, 3)
+        low = next(item for item in self.manager.items if item["name"] == "low.bin")
+        self.assertEqual(low["pause_kind"], "preempted")
+        self.assertTrue(
+            process_until(
+                self.app,
+                lambda: all(item["status"] == "completed" for item in self.manager.items),
+                timeout=15,
+            ),
+            self.manager.items,
+        )
 
     def test_completion_is_recorded_in_history(self):
         data = bytes(range(64))

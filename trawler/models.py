@@ -5,7 +5,7 @@ from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QMimeData, Q
 from PySide6.QtGui import QColor, QFont
 
 from .learning import help_text
-from .parsing import common_title, file_category, parse_subject
+from .parsing import common_title, file_category, group_category, parse_subject
 from .utils import (
     date_with_age, display_header_date, format_duration, format_speed, human_size,
     normalize_message_id, parse_references,
@@ -46,6 +46,18 @@ class GroupModel(QAbstractTableModel):
     def total(self):
         return len(self._all)
 
+    @property
+    def descriptions_are_redundant(self):
+        """True when every description is empty or just repeats the group name."""
+        if not self._all:
+            return False
+        for row in self._all:
+            name = row[0].casefold()
+            description = (row[2] or "").casefold()
+            if description and description not in ("—", name):
+                return False
+        return True
+
     def set_data(self, rows):
         prepared = []
         posting_labels = {
@@ -60,15 +72,18 @@ class GroupModel(QAbstractTableModel):
             flag = row[3] if len(row) > 3 else ""
             posting = posting_labels.get(flag.lower(), "Unknown")
             prepared.append((name, count, description, posting,
-                             f"{name} {description} {posting}".lower()))
+                             f"{name} {description} {posting}".lower(),
+                             group_category(name, description)))
         self._all = prepared
 
-    def apply_filter(self, text="", hide_empty=False):
+    def apply_filter(self, text="", hide_empty=False, category=""):
         terms = text.lower().split()
         self.beginResetModel()
         self._rows = [
             row for row in self._all
-            if (not hide_empty or row[1] > 0) and all(term in row[4] for term in terms)
+            if (not hide_empty or row[1] > 0)
+            and (not category or row[5] == category)
+            and all(term in row[4] for term in terms)
         ]
         self._sort_rows()
         self.endResetModel()
@@ -95,6 +110,13 @@ class GroupModel(QAbstractTableModel):
             return f"{row[1]:,}" if index.column() == 1 else row[index.column()]
         if role == Qt.TextAlignmentRole and index.column() == 1:
             return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ForegroundRole and index.column() == 3:
+            # Posting permission at a glance: green, amber, red.
+            return {
+                "Allowed": QColor("#3f9b55"),
+                "Moderated": QColor("#c77d2f"),
+                "Read-only": QColor("#c0392b"),
+            }.get(row[3])
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
@@ -781,7 +803,12 @@ class QueueModel(QAbstractTableModel):
                 "completed": QColor("#2c7fb8"),
             }.get(item["status"])
         if role == Qt.ToolTipRole:
-            return item.get("error") or item.get("temp_path") or item["name"]
+            reason = {
+                "global": "Paused by Pause all",
+                "user": "Paused by you",
+                "schedule": "Waiting for the download window",
+            }.get(item.get("pause_kind") or "")
+            return reason or item.get("error") or item.get("temp_path") or item["name"]
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
@@ -994,6 +1021,19 @@ def _par2_base(name):
     if not lower.endswith(".par2"):
         return None
     return re.sub(r"\.vol\d+[+\-]\d+$", "", lower[:-5])
+
+
+def download_rank(name):
+    """Fetch order: PAR2 index first, data files, then recovery volumes."""
+    lower = (name or "").lower()
+    if lower.endswith(".par2"):
+        return 0 if ".vol" not in lower else 2
+    return 1
+
+
+def download_order(nodes):
+    """Sort file nodes so the PAR2 index arrives before the payload."""
+    return sorted(nodes, key=lambda node: download_rank(node.name))
 
 
 def analyze_collection(nodes):

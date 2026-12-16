@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trawler"
+version = "0.1.0"
+description = "A GUI-first Usenet newsreader, browser and downloader"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "PySide6>=6.6",
+    "defusedxml>=0.7",
+]
+
+[project.optional-dependencies]
+fast = ["sabctools"]
+
+[project.scripts]
+trawler = "trawler.main:main"
+
+[project.gui-scripts]
+trawler-gui = "trawler.main:main"
+
+[tool.setuptools]
+packages = ["trawler"]

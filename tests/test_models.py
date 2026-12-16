@@ -251,6 +251,18 @@ class SummaryTests(QtTestCase):
         self.assertEqual(reasons["tiny.mkv"], "unusually small media file")
         self.assertNotIn("sample.mkv", reasons)
 
+    def test_download_order_puts_the_par2_index_first(self):
+        nodes = [
+            models.PostNode("file", "b.vol00+01.par2"),
+            models.PostNode("file", "movie.mkv"),
+            models.PostNode("file", "a.par2"),
+            models.PostNode("file", "z.vol01+02.par2"),
+        ]
+        self.assertEqual(
+            [node.name for node in models.download_order(nodes)],
+            ["a.par2", "movie.mkv", "b.vol00+01.par2", "z.vol01+02.par2"],
+        )
+
     def test_post_summary_and_text(self):
         roots = models.build_post_nodes([
             header(1, '"Movie.part01.rar" yEnc (1/2)', size=100),

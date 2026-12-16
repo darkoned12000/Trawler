@@ -1,6 +1,7 @@
 """Persistent download queue: scheduling, pause/resume and speed tracking."""
 import copy
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -10,6 +11,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import config, db
 from .automation import download_window
 from .jobs import DownloadJob
+from .pool import ConnectionPool
 from .utils import human_size, safe_filename, unique_path
 
 PRIORITY_LEVELS = [("low", 0), ("normal", 1), ("high", 2), ("force", 3)]
@@ -33,15 +35,20 @@ class QueueManager(QObject):
         self.config = config
         self.server = self._server_key()
         self.items = []
+        self._pools = {}
+        self._pool_lock = threading.Lock()
         self.job = None
         self.active_id = None
+        self.active_ids = []
         self._active_batch = None
-        self._paused_all = False
+        self._paused_all = db.get_setting("queue_paused_all", "0") == "1"
         self._pending_parts = []
         self._consecutive_failures = 0
-        self._last_sample = {}
+        self._job_wire_bytes = 0
+        self._last_wire_sample = None
         self._last_progress = {}
-        self._finished_batches = set()
+        self._finished_batches = db.load_processed_batches(self.server)
+        self._preempted = set()
         self._schedule_waiting = False
         self.speed_history = []
         self._timer = QTimer(self)
@@ -62,14 +69,15 @@ class QueueManager(QObject):
         key = self._server_key()
         if key == self.server:
             return
-        item = self._active_item()
-        if item is not None:
+        for item in self._active_items():
             db.queue_update(item["id"], status="paused")
         if self.job is not None:
             self.job.cancel()
+        self._drop_pools()
         self.server = key
         self.job = None
         self.active_id = None
+        self._finished_batches = db.load_processed_batches(self.server)
         self.reload()
 
     def start(self):
@@ -78,15 +86,18 @@ class QueueManager(QObject):
 
     def shutdown(self):
         self._timer.stop()
-        item = self._active_item()
-        if item is not None:
-            db.queue_update(item["id"], status="paused")
+        for item in self._active_items():
+            db.queue_update(
+                item["id"], status="paused",
+                pause_kind="global" if self._paused_all else "user",
+            )
         self._flush_parts()
         if self.job is not None:
             self.job.cancel()
             if self.job.wait(10000):
                 self.job = None
                 self.active_id = None
+        self._drop_pools()
 
     # -- loading -----------------------------------------------------------
     def reload(self):
@@ -110,6 +121,7 @@ class QueueManager(QObject):
             item["speed"] = 0.0
             item["eta"] = 0
             item["live_bytes"] = 0
+            item["wire_bytes"] = 0
             item["run_start_bytes"] = item["done_bytes"]
             item["progress_bytes"] = item["done_bytes"]
         if live and self.active_id is not None:
@@ -122,11 +134,55 @@ class QueueManager(QObject):
         self.items_changed.emit()
         self.values_changed.emit()
 
+    def _should_preempt(self):
+        if self._preempted or self.job is None:
+            return False
+        active = self._active_items()
+        queued = [item for item in self.items if item["status"] == "queued"]
+        if not active or not queued:
+            return False
+        active_priority = max(int(item.get("priority", 0)) for item in active)
+        return max(int(item.get("priority", 0)) for item in queued) > active_priority
+
+    def _preempt_active(self):
+        self.log.emit("A higher-priority download is waiting; pausing the current one.")
+        for item in self._active_items():
+            self._preempted.add(item["id"])
+        self._pause_active("Preempted by a higher-priority download.", kind="preempted")
+
+    def _requeue_preempted(self):
+        for item_id in self._preempted:
+            item = self._item(item_id)
+            if item is not None and item["status"] == "paused" and item.get("pause_kind") == "preempted":
+                db.queue_update(item_id, status="queued", pause_kind="")
+                item["status"] = "queued"
+                item["pause_kind"] = ""
+        self._preempted.clear()
+
+    def _resume_schedule_paused(self):
+        """Re-queue items paused only because the download window closed."""
+        for item in self.items:
+            if item["status"] == "paused" and item.get("pause_kind") == "schedule":
+                db.queue_update(item["id"], status="queued", pause_kind="")
+                item["status"] = "queued"
+                item["pause_kind"] = ""
+
     def _item(self, item_id):
         return next((item for item in self.items if item["id"] == item_id), None)
 
+    def _active_items(self):
+        wanted = set(self.active_ids or ([self.active_id] if self.active_id else []))
+        return [item for item in self.items if item["id"] in wanted]
+
     def _active_item(self):
         return self._item(self.active_id) if self.active_id is not None else None
+
+    def _current_item(self):
+        """The first active item still downloading (active_ids[0] may be done)."""
+        return next(
+            (item for item in self._active_items() if item["status"] == "downloading"),
+            None,
+        )
 
     def active_item(self):
         return self._active_item()
@@ -153,7 +209,8 @@ class QueueManager(QObject):
                 self.server, group_name, name, str(temp_path), str(final_dir),
                 max(file.get("expected_parts") or 0, len(parts)),
                 sum(part[3] for part in parts),
-                1, position, parts, batch=batch,
+                1, position, parts, batch=batch, password=file.get("password", ""),
+                category=file.get("category", ""),
             )
             position += 1
             added += 1
@@ -163,6 +220,38 @@ class QueueManager(QObject):
             self._maybe_start()
         return added
 
+    def _pool_bytes(self, nbytes):
+        # Pools outlive jobs, so forward to whichever job is active right now.
+        job = self.job
+        if job is not None:
+            job.on_bytes(nbytes)
+
+    def _pool_for(self, entry):
+        key = (
+            db.server_key(entry.get("host", ""), int(entry.get("port", 563))),
+            int(entry.get("connections", 4)),
+            bool(entry.get("ssl", True)),
+            entry.get("username", ""),
+        )
+        with self._pool_lock:
+            pool = self._pools.get(key)
+            if pool is None:
+                pool = ConnectionPool(
+                    entry,
+                    max(1, int(entry.get("connections", 4))),
+                    log=self.log.emit,
+                    on_bytes=self._pool_bytes,
+                )
+                self._pools[key] = pool
+            return pool
+
+    def _drop_pools(self):
+        with self._pool_lock:
+            pools = list(self._pools.values())
+            self._pools.clear()
+        for pool in pools:
+            pool.close()
+
     def _default_dir(self):
         configured = self.config.get("download_dir")
         return Path(configured) if configured else Path.home() / "Downloads" / "Trawler"
@@ -170,7 +259,12 @@ class QueueManager(QObject):
     # -- scheduling --------------------------------------------------------
     def _maybe_start(self):
         while True:
-            if self.job is not None or self._paused_all:
+            if self.job is not None:
+                if self._should_preempt():
+                    self._preempt_active()
+                self._schedule_timer.stop()
+                return
+            if self._paused_all:
                 self._schedule_timer.stop()
                 return
             if not download_window(self.config):
@@ -184,56 +278,69 @@ class QueueManager(QObject):
                 return
             self._schedule_waiting = False
             self._schedule_timer.stop()
-            item = next(
-                (candidate for candidate in self.items if candidate["status"] == "queued"), None
-            )
-            if item is None:
+            self._resume_schedule_paused()
+            queued = [item for item in self.items if item["status"] == "queued"]
+            if not queued:
                 return
-            temp_path = Path(item["temp_path"])
-            if item["done_parts"] and not temp_path.exists():
-                # The partial file vanished: the done marks are no longer true.
-                db.queue_reset_parts(item["id"], "done", "pending")
-                item["done_parts"] = 0
-                item["done_bytes"] = 0
-            try:
-                temp_path.parent.mkdir(parents=True, exist_ok=True)
-                free = shutil.disk_usage(temp_path.parent).free
-            except OSError as exc:
-                self._fail(item, f"Could not prepare the download folder: {exc}")
-                continue
-            remaining = max(0, item["total_bytes"] - item["done_bytes"])
-            if free < remaining + MIN_FREE_BYTES:
-                self._fail(
-                    item,
-                    f"Not enough disk space: {human_size(remaining)} needed, {human_size(free)} free.",
-                )
-                continue
-            parts = db.queue_parts(item["id"], ("pending",))
-            if not parts:
-                self._finish_without_job(item)
-                self._check_batch(item.get("batch") or "")
-                continue
-
-            item["status"] = "downloading"
-            db.queue_update(item["id"], status="downloading", error="")
-            self.active_id = item["id"]
-            self._active_batch = item.get("batch") or ""
-            item["live_bytes"] = 0
-            item["run_start_bytes"] = item["done_bytes"]
-            item["progress_bytes"] = item["done_bytes"]
-            self._last_sample[item["id"]] = (time.monotonic(), item["done_bytes"])
-            files = [{
-                "name": item["name"],
-                "path": item["temp_path"],
-                "expected_parts": item["expected_parts"],
-                "parts": [
-                    {"message_id": part[1], "article": part[0], "number": part[2], "bytes": part[3]}
-                    for part in parts
-                ],
-            }]
+            limit = max(1, int(config.primary_server(self.config).get("connections", 4)))
+            files, active_ids = [], []
+            for item in queued[:limit]:
+                temp_path = Path(item["temp_path"])
+                if item["done_parts"] and not temp_path.exists():
+                    # The partial file vanished: the done marks are no longer true.
+                    db.queue_reset_parts(item["id"], "done", "pending")
+                    item["done_parts"] = 0
+                    item["done_bytes"] = 0
+                try:
+                    temp_path.parent.mkdir(parents=True, exist_ok=True)
+                    free = shutil.disk_usage(temp_path.parent).free
+                except OSError as exc:
+                    self._fail(item, f"Could not prepare the download folder: {exc}")
+                    continue
+                remaining = max(0, item["total_bytes"] - item["done_bytes"])
+                if free < remaining + MIN_FREE_BYTES:
+                    self._fail(
+                        item,
+                        f"Not enough disk space: {human_size(remaining)} needed, {human_size(free)} free.",
+                    )
+                    continue
+                parts = db.queue_parts(item["id"], ("pending",))
+                if not parts:
+                    self._finish_without_job(item)
+                    self._check_batch(item.get("batch") or "")
+                    continue
+                item["status"] = "downloading"
+                db.queue_update(item["id"], status="downloading", error="")
+                item["live_bytes"] = 0
+                item["wire_bytes"] = 0
+                item["run_start_bytes"] = item["done_bytes"]
+                item["progress_bytes"] = item["done_bytes"]
+                active_ids.append(item["id"])
+                files.append({
+                    "queue_id": item["id"],
+                    "name": item["name"],
+                    "path": item["temp_path"],
+                    "expected_parts": item["expected_parts"],
+                    "password": item.get("password", ""),
+                    "parts": [
+                        {"message_id": part[1], "article": part[0],
+                         "number": part[2], "bytes": part[3]}
+                        for part in parts
+                    ],
+                })
+            if not files:
+                if any(item["status"] == "queued" for item in self.items):
+                    continue
+                return
+            self.active_ids = active_ids
+            self.active_id = active_ids[0]
+            self._job_wire_bytes = 0
+            self._last_wire_sample = None
+            active = self._item(self.active_id)
+            self._active_batch = active.get("batch") if active else ""
             job = DownloadJob(
-                copy.deepcopy(self.config), files, temp_path.parent, self,
-                min_free_bytes=MIN_FREE_BYTES,
+                copy.deepcopy(self.config), files, Path(files[0]["path"]).parent, self,
+                min_free_bytes=MIN_FREE_BYTES, pool_for=self._pool_for,
             )
             self.job = job
             job.progress.connect(self._on_progress)
@@ -242,6 +349,9 @@ class QueueManager(QObject):
             job.fill_report.connect(self._on_fill_report)
             job.part_done.connect(self._on_part_done)
             job.part_missing.connect(self._on_part_missing)
+            job.file_named.connect(self._on_file_named)
+            job.encrypted_archive.connect(self._on_encrypted_archive)
+            job.item_finished.connect(self._on_item_finished)
             job.disk_low.connect(self._on_disk_low)
             job.log.connect(self.log)
             job.succeeded.connect(self._on_succeeded)
@@ -259,6 +369,7 @@ class QueueManager(QObject):
             return
         if db.queue_batch_pending(self.server, batch) == 0 and batch not in self._finished_batches:
             self._finished_batches.add(batch)
+            db.mark_batch_processed(self.server, batch)
             self.batch_finished.emit(batch)
 
     # -- job signals -------------------------------------------------------
@@ -274,10 +385,10 @@ class QueueManager(QObject):
             self._last_progress[self.active_id] = bucket
         self.log.emit(message)
 
-    def _on_file_named(self, name):
+    def _on_file_named(self, queue_id, name):
         if self.sender() is not self.job:
             return
-        item = self._active_item()
+        item = self._item(queue_id)
         if item is None or not name:
             return
         item["name"] = name
@@ -294,20 +405,20 @@ class QueueManager(QObject):
     def _on_bytes_progress(self, nbytes):
         if self.sender() is not self.job:
             return
-        item = self._active_item()
-        if item is None:
-            return
-        item["live_bytes"] = nbytes
-        item["progress_bytes"] = min(
-            item["total_bytes"],
-            max(item["done_bytes"], item["run_start_bytes"] + nbytes),
-        )
+        # nbytes is cumulative for the whole job, not one file: several files
+        # download in parallel, so measure it globally.
+        self._job_wire_bytes = nbytes
+        item = self._current_item()
+        if item is not None:
+            # Wire bytes drive the speed meter only; the item's progress bar is
+            # based on the (same-unit) done_bytes it was queued with.
+            item["wire_bytes"] = nbytes
         self.values_changed.emit()
 
-    def _on_part_done(self, article, nbytes):
+    def _on_part_done(self, queue_id, article, nbytes):
         if self.sender() is not self.job:
             return
-        item = self._active_item()
+        item = self._item(queue_id)
         if item is None:
             return
         self._pending_parts.append((item["id"], article, "done"))
@@ -317,10 +428,10 @@ class QueueManager(QObject):
             self._flush_parts()
         self.values_changed.emit()
 
-    def _on_part_missing(self, article):
+    def _on_part_missing(self, queue_id, article):
         if self.sender() is not self.job:
             return
-        item = self._active_item()
+        item = self._item(queue_id)
         if item is None:
             return
         self._pending_parts.append((item["id"], article, "missing"))
@@ -337,40 +448,62 @@ class QueueManager(QObject):
             return
         self._pause_active(f"Low disk space ({human_size(free)} free); download paused.")
 
+    def _on_encrypted_archive(self, name):
+        if self.sender() is not self.job:
+            return
+        if not self.config.get("pause_encrypted_archives", True):
+            self.log.emit(f"{name}: the archive has encrypted headers.")
+            return
+        configured = bool((self.config.get("archive_passwords") or "").strip())
+        if not configured:
+            try:
+                configured = (config.CONFIG_DIR / "passwords.txt").is_file()
+            except OSError:
+                configured = False
+        if configured:
+            self.log.emit(
+                f"{name}: encrypted archive headers detected; the configured "
+                "passwords will be tried after the download."
+            )
+            return
+        self._pause_active(
+            f"{name}: the archive has encrypted headers and no password is set. "
+            "Add it in Settings → Post-processing, then resume the queue.",
+        )
+
     def _on_succeeded(self, summary):
         if self.sender() is not self.job:
             return
         self._consecutive_failures = 0
-        self.log.emit(summary)
-        item = self._active_item()
+
+    def _on_item_finished(self, queue_id, summary, ok):
+        if self.sender() is not self.job:
+            return
+        item = self._item(queue_id)
         if item is None:
             return
+        if item["status"] == "paused":
+            return  # cancelled by a pause; keep the partial file for resume
         self._flush_parts()
-        discovered = None
-        job = self.job
-        if job is not None:
-            discovered = getattr(job, "discovered", {}).get(item["temp_path"])
-        if discovered and discovered != item["name"]:
-            item["name"] = discovered
-            db.queue_update(item["id"], name=discovered)
-            self.log.emit(f"Renamed the download to '{discovered}' from its article header.")
-        if item["missing_parts"] or db.queue_parts(item["id"], ("pending",)):
+        self.log.emit(summary)
+        if not ok:
+            self._fail(item, summary)
+        elif item["missing_parts"] or db.queue_parts(item["id"], ("pending",)):
             temp = Path(item["temp_path"])
             if temp.exists() and temp.stat().st_size:
-                # Move the damaged file to the final folder so the batch's
-                # PAR2 step can repair it, but keep it retryable.
                 self._keep_damaged(item, "Some parts are missing; PAR2 may repair the file.")
             else:
                 self._fail(item, "Some parts could not be downloaded; retry to fetch the missing ones.")
         else:
             self._complete(item)
+        self._check_batch(item.get("batch") or "")
 
     def _on_failed(self, message):
         if self.sender() is not self.job:
             return
-        item = self._active_item()
-        if item is not None:
-            self._fail(item, message)
+        for item in self._active_items():
+            if item["status"] == "downloading":
+                self._fail(item, message)
         self._consecutive_failures += 1
         if self._consecutive_failures >= 3 and not self._paused_all:
             self.log.emit("Several downloads failed in a row; pausing the queue.")
@@ -379,9 +512,9 @@ class QueueManager(QObject):
     def _on_cancelled(self, message):
         if self.sender() is not self.job:
             return
-        item = self._active_item()
-        if item is not None and item["status"] == "downloading":
-            self._fail(item, message)
+        for item in self._active_items():
+            if item["status"] == "downloading":
+                self._fail(item, message)
 
     def _on_finished(self):
         if self.sender() is not self.job:
@@ -389,6 +522,8 @@ class QueueManager(QObject):
         finished_job = self.job
         self.job = None
         self.active_id = None
+        self.active_ids = []
+        self._requeue_preempted()
         self._flush_parts()
         batch = self._active_batch
         self._active_batch = None
@@ -459,54 +594,67 @@ class QueueManager(QObject):
         else:
             self._complete(item)
 
-    def _pause_active(self, message=None):
-        item = self._active_item()
+    def _pause_active(self, message=None, kind="user"):
+        items = [
+            item for item in self._active_items() if item["status"] == "downloading"
+        ]
         # A failure has already set the real status; pausing must not hide it.
-        if item is None or self.job is None or item["status"] != "downloading":
+        if not items or self.job is None:
             return
-        db.queue_update(item["id"], status="paused")
-        item["status"] = "paused"
+        for item in items:
+            db.queue_update(item["id"], status="paused", pause_kind=kind)
+            item["status"] = "paused"
+            item["pause_kind"] = kind
         if message:
-            self.log.emit(f"{item['name']}: {message}")
+            self.log.emit(f"{items[0]['name']}: {message}")
         self.items_changed.emit()
         self.job.cancel()
+        self._drop_pools()
 
     # -- user actions ------------------------------------------------------
     def pause_item(self, item_id):
         item = self._item(item_id)
         if item is None:
             return
-        if item_id == self.active_id:
+        if item_id in self.active_ids:
             self._pause_active()
         elif item["status"] == "queued":
-            db.queue_update(item_id, status="paused")
+            db.queue_update(item_id, status="paused", pause_kind="user")
             item["status"] = "paused"
+            item["pause_kind"] = "user"
             self.items_changed.emit()
 
     def resume_item(self, item_id):
         item = self._item(item_id)
         if item is None or item["status"] != "paused":
             return
-        db.queue_update(item_id, status="queued")
+        db.queue_update(item_id, status="queued", pause_kind="")
         item["status"] = "queued"
+        item["pause_kind"] = ""
         self.items_changed.emit()
         self._maybe_start()
 
     def pause_all(self):
+        """Pause everything, remembering that it was a global pause."""
         self._paused_all = True
+        db.set_setting("queue_paused_all", "1")
         for item in self.items:
             if item["status"] == "queued":
-                db.queue_update(item["id"], status="paused")
+                db.queue_update(item["id"], status="paused", pause_kind="global")
                 item["status"] = "paused"
-        self._pause_active()
+                item["pause_kind"] = "global"
+        self._pause_active(kind="global")
         self.items_changed.emit()
 
     def resume_all(self):
+        """Resume globally paused items; items paused by the user stay paused."""
         self._paused_all = False
+        db.set_setting("queue_paused_all", "0")
         for item in self.items:
-            if item["status"] == "paused":
-                db.queue_update(item["id"], status="queued")
+            if item["status"] == "paused" and item.get("pause_kind") == "global":
+                db.queue_update(item["id"], status="queued", pause_kind="")
                 item["status"] = "queued"
+                item["pause_kind"] = ""
         self.items_changed.emit()
         self._maybe_start()
 
@@ -529,8 +677,9 @@ class QueueManager(QObject):
         item = self._item(item_id)
         if item is None:
             return
-        if item_id == self.active_id and self.job is not None:
-            self.job.cancel()
+        if item_id in self.active_ids and self.job is not None:
+            self._pause_active()
+            self.active_ids = []
             self.active_id = None
         db.queue_delete(item_id)
         self._cleanup_paths(item, delete_file=delete_file)
@@ -551,17 +700,21 @@ class QueueManager(QObject):
         # so this retry continues in the same partial file.
         final = item.get("final_path")
         temp = Path(item["temp_path"])
+        kept_final = ""
         if final and Path(final).exists() and not temp.exists():
             try:
                 temp.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(final, temp)
-            except OSError:
-                pass
-        db.queue_update(item_id, status="queued", error="", final_path="")
+            except OSError as exc:
+                # Keep the reference: the damaged file is still on disk.
+                kept_final = final
+                self.log.emit(f"Could not move {final} back for retry: {exc}")
+        db.queue_update(item_id, status="queued", error="", final_path=kept_final)
         self._finished_batches.discard(item.get("batch"))
+        db.clear_batch_processed(self.server, item.get("batch"))
         item["status"] = "queued"
         item["error"] = ""
-        item["final_path"] = ""
+        item["final_path"] = kept_final
         item["missing_parts"] = 0
         self.items_changed.emit()
         self._maybe_start()
@@ -603,33 +756,35 @@ class QueueManager(QObject):
     # -- speed sampling ----------------------------------------------------
     def _sample(self):
         now = time.monotonic()
-        item = self._active_item()
-        speed = 0.0
+        item = self._current_item()
         for other in self.items:
             other["speed"] = 0.0
             other["eta"] = 0
             if other is not item:
                 other["progress_bytes"] = other["done_bytes"]
-        if item is not None and item["status"] == "downloading":
-            progress = min(
-                item["total_bytes"],
-                max(item["done_bytes"], item["run_start_bytes"] + item["live_bytes"]),
-            )
-            item["progress_bytes"] = progress
-            last_time, last_bytes = self._last_sample.get(item["id"], (now, progress))
-            elapsed = now - last_time
-            if elapsed > 0:
-                speed = max(0.0, (progress - last_bytes) / elapsed)
-            self._last_sample[item["id"]] = (now, progress)
+        speed = 0.0
+        if item is not None:
+            item["progress_bytes"] = item["done_bytes"]
+            wire = self._job_wire_bytes
+            if self._last_wire_sample is not None:
+                last_time, last_wire = self._last_wire_sample
+                elapsed = now - last_time
+                if elapsed > 0:
+                    speed = max(0.0, (wire - last_wire) / elapsed)
+            self._last_wire_sample = (now, wire)
             item["speed"] = speed
-            remaining = max(0, item["total_bytes"] - progress)
+            remaining = sum(
+                max(0, active["total_bytes"] - active["done_bytes"])
+                for active in self._active_items()
+                if active["status"] == "downloading"
+            )
             item["eta"] = int(remaining / speed) if speed > 0 else 0
         self.speed_history = (self.speed_history + [speed])[-120:]
         self.speeds_changed.emit(speed, speed)
         self.values_changed.emit()
         if self.job is not None and not download_window(self.config):
-            active = self._active_item()
+            active = self._current_item()
             if active is not None and active["status"] == "downloading":
-                self._pause_active("The download window closed.")
+                self._pause_active("The download window closed.", kind="schedule")
         elif self.job is None and not self._paused_all:
             self._maybe_start()

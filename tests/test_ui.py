@@ -4,10 +4,10 @@ import os
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from trawler import bandwidth, config, db, dialogs, learning, nntp, nzb, ui
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox, QTableView
 from tests.base import QtTestCase, process_until
@@ -92,6 +92,18 @@ class MainWindowTests(QtTestCase):
         self.win.post_tree.setCurrentIndex(self.win.post_model.index(0, 0))
         self.app.processEvents()
         self.assertEqual(self.win.detail_title.text(), "A lone post")
+
+    def test_revisiting_a_post_shows_the_cached_article(self):
+        self.seed_sample()
+        db.cache_article("<a4>", b"cached body")
+        self.win._show_group("alt.ui")
+        row = next(
+            index for index, node in enumerate(self.win.post_model.roots())
+            if node.kind == "file"
+        )
+        self.win.post_tree.setCurrentIndex(self.win.post_model.index(row, 0))
+        self.app.processEvents()
+        self.assertEqual(self.win.article_preview.toPlainText(), "cached body")
 
     def test_unknown_group_shows_the_empty_state(self):
         self.win._show_group("alt.nothing")
@@ -207,6 +219,30 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.group_tabs.tabText(0), "Discover")
         self.assertEqual(self.win.group_tabs.tabText(1), "My Groups")
 
+    def test_discover_defaults_to_active_groups(self):
+        db.save_groups(self.key, [
+            ("zzz.dead", 0, "", "y", 0, 0),
+            ("alt.small", 5, "", "y", 5, 1),
+            ("alt.busy", 500, "", "y", 500, 1),
+        ])
+        self.win._load_group_cache()
+        self.assertTrue(self.win.hide_empty_groups.isChecked())
+        self.assertEqual(self.win.all_groups_model.rowCount(), 2)
+        self.assertEqual(self.win.all_groups_model.name_at(0), "alt.busy")
+
+    def test_discover_category_filter(self):
+        db.save_groups(self.key, [
+            ("comp.lang.python", 10, "", "y", 10, 1),
+            ("alt.binaries.movies", 20, "", "y", 20, 1),
+        ])
+        self.win._load_group_cache()
+        combo = self.win.group_category_filter
+        combo.setCurrentIndex(combo.findData("Computers"))
+        self.assertEqual(self.win.all_groups_model.rowCount(), 1)
+        self.assertEqual(self.win.all_groups_model.name_at(0), "comp.lang.python")
+        combo.setCurrentIndex(0)
+        self.assertEqual(self.win.all_groups_model.rowCount(), 2)
+
     def test_double_click_opens_a_group_instead_of_subscribing(self):
         db.save_groups(self.key, [("alt.ui", 4, "", "y", 10, 1)])
         self.win._load_group_cache()
@@ -301,6 +337,13 @@ class MainWindowTests(QtTestCase):
         self.win._download_wishlist_item(items[0])
         self.assertEqual(self.win.queue_model.rowCount(), len(collection.children))
 
+    def test_import_failure_returns_minus_one_and_rss_stays_unseen(self):
+        self.assertEqual(self.win.import_nzb(b"<nzb><file>", label="bad.nzb"), -1)
+        item = {"nzb_url": "http://example/1.nzb", "title": "Bad"}
+        self.win._rss_nzb_ready(item, b"not an nzb")
+        self.assertFalse(db.is_rss_seen(item["nzb_url"]))
+        self.assertIn("stays unseen", self.win.log_box.toPlainText())
+
     def test_wishlist_dialog_lists_items_and_emits_download(self):
         item = {
             "id": 1, "name": "X.bin", "group_name": "alt.x", "size": 10,
@@ -318,6 +361,27 @@ class MainWindowTests(QtTestCase):
         dialog._download()
         self.assertEqual(received[0]["name"], "X.bin")
         dialog.deleteLater()
+
+    def test_multi_selection_queues_every_selected_post(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        model = self.win.post_model
+        selection = self.win.post_tree.selectionModel()
+        for row in (0, 1):
+            selection.select(
+                model.index(row, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows
+            )
+        self.app.processEvents()
+        self.assertIn("2", self.win.download_btn.text())
+        queued = []
+
+        def fake_enqueue(files, group, directory, batch=None):
+            queued.extend(files)
+            return len(files)
+
+        with patch.object(self.win.queue_manager, "enqueue", side_effect=fake_enqueue):
+            self.win._download_selected()
+        self.assertEqual(len(queued), 3)  # collection (2 files) + lone post
 
     def test_import_nzb_from_bytes(self):
         self.win.queue_manager.set_config(self.win.config)
@@ -525,6 +589,40 @@ class MainWindowTests(QtTestCase):
         self.win._show_group("alt.ui")
         self.assertEqual(calls, [1])
 
+    def test_auto_rules_do_not_reset_app_state(self):
+        self.win._log_lines = ["kept"]
+        self.win._postprocess_queue = [(["x"], [], None)]
+        self.win._details_visible = True
+        self.win.config["auto_rules"] = [{"group": "alt.ui"}]
+        with patch.object(ui, "scan_auto_downloads", return_value=[]):
+            self.win._run_auto_rules()
+            self.assertTrue(process_until(self.app, lambda: not self.win._auto_scanning))
+        self.assertEqual(self.win._log_lines, ["kept"])
+        self.assertEqual(len(self.win._postprocess_queue), 1)
+        self.assertTrue(self.win._details_visible)
+
+    def test_health_delegate_paints_a_bar(self):
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QPainter, QPixmap
+        from PySide6.QtWidgets import QStyleOptionViewItem
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        node = self.win.post_model.roots()[0]
+        node.health_value = 80
+        self.win.post_model.refresh_node(node)
+        pixmap = QPixmap(120, 24)
+        painter = QPainter(pixmap)
+        option = QStyleOptionViewItem()
+        option.rect = QRect(0, 0, 120, 24)
+        delegate = self.win.post_tree.itemDelegateForColumn(1)
+        delegate.paint(painter, option, self.win.post_model.index(0, 1))
+        painter.end()
+
+    def test_api_add_uses_a_bound_main_thread_slot(self):
+        with patch.object(self.win, "import_nzb") as import_nzb:
+            self.win._api_add_nzb(b"data")
+        import_nzb.assert_called_once_with(b"data", label="API NZB")
+
     def test_tag_action_persists(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
@@ -634,12 +732,18 @@ class MainWindowTests(QtTestCase):
         )
         self.win.file_manifest.selectRow(par2_row)
         self.assertTrue(self.win.preview_file_btn.isEnabled())
+        self.assertTrue(self.win.queue_file_btn.isEnabled())
+        queued = []
+        with patch.object(self.win, "_start_download", side_effect=queued.append):
+            self.win._queue_manifest_file()
+        self.assertEqual(queued[0].name, self.win._manifest_nodes[par2_row].name)
         multipart_row = next(
             row for row, node in enumerate(self.win._manifest_nodes)
             if node.name.endswith(".rar")
         )
         self.win.file_manifest.selectRow(multipart_row)
         self.assertFalse(self.win.preview_file_btn.isEnabled())
+        self.assertTrue(self.win.queue_file_btn.isEnabled())
 
     def test_post_composer_validation_and_clear(self):
         composer = dialogs.PostComposer({}, "alt.ui")
@@ -730,6 +834,9 @@ class MainWindowTests(QtTestCase):
 
     def test_learning_center_navigates_and_filters(self):
         self.assertEqual(self.win.learning_topics.count(), len(learning.TOPICS))
+        # Internal links must reach the handler instead of opening the OS.
+        self.assertFalse(self.win.learning_view.openExternalLinks())
+        self.assertFalse(self.win.learning_view.openLinks())
         glossary_row = next(
             row for row, topic in enumerate(learning.TOPICS) if topic["id"] == "glossary"
         )
@@ -742,6 +849,12 @@ class MainWindowTests(QtTestCase):
         self.win.learning_search.setText("")
         self.win._learning_link_clicked(QUrl("topic:glossary"))
         self.assertEqual(self.win.learning_topics.currentRow(), glossary_row)
+        with patch.object(self.win, "open_group_directory") as directory:
+            self.win._learning_link_clicked(QUrl("action:directory"))
+        directory.assert_called_once()
+        with patch.object(self.win, "open_settings") as settings:
+            self.win._learning_link_clicked(QUrl("action:settings-indexers"))
+        settings.assert_called_once_with(section=4)
 
     def test_column_widths_are_interactive_and_remembered(self):
         header = self.win.post_tree.header()
@@ -760,6 +873,17 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(table.columnWidth(1), 800)  # health was last
         self.assertEqual(table.columnWidth(2), 400)  # size was fourth
         self.assertEqual(self.win.config["posts_columns_version"], 2)
+
+    def test_description_column_hides_when_it_repeats_the_group_name(self):
+        db.save_groups(self.key, [("alt.one", 1, "alt.one", "y", 1, 1)])
+        self.win._load_group_cache()
+        self.assertTrue(self.win.all_groups_table.isColumnHidden(2))
+        self.assertFalse(self.win.description_column_action.isEnabled())
+
+        db.save_groups(self.key, [("alt.one", 1, "A real description", "y", 1, 1)])
+        self.win._load_group_cache()
+        self.assertFalse(self.win.all_groups_table.isColumnHidden(2))
+        self.assertTrue(self.win.description_column_action.isEnabled())
 
     def test_download_directory_comes_from_config(self):
         self.assertEqual(self.win._download_dir(), Path.home() / "Downloads" / "Trawler")
@@ -784,6 +908,34 @@ class MainWindowTests(QtTestCase):
         self.assertIn("900.0 MB of 1 GB", self.win.quota_label.text())
         self.assertIn("(88%)", self.win.quota_label.text())
         self.assertIn("quota warning", self.win.log_box.toPlainText())
+
+    def test_import_nzb_ignores_history_names_with_new_message_ids(self):
+        # Obfuscated releases reuse generic file names (1.rar, data.bin, ...):
+        # only a message-ID overlap may mark an NZB entry as a duplicate.
+        self.win.queue_manager.set_config(self.win.config)
+        self.win.queue_manager.pause_all()
+        db.add_history(self.key, "memory.bin", "alt.ui", 10, "completed", "/dl/memory.bin")
+        data = nzb.build_nzb([{
+            "subject": '"memory.bin" yEnc (1/1)', "poster": "a@b", "date": 0,
+            "groups": ["alt.ui"], "filename": "memory.bin", "password": "",
+            "segments": [{"number": 1, "bytes": 10, "message_id": "<memory@test>"}],
+        }])
+        self.assertEqual(self.win.import_nzb(data, label="memory.nzb"), 1)
+
+    def test_import_nzb_keeps_the_embedded_password(self):
+        self.win.queue_manager.set_config(self.win.config)
+        self.win.queue_manager.pause_all()
+        data = nzb.build_nzb([{
+            "subject": '"locked.rar" yEnc (1/1)', "poster": "a@b", "date": 0,
+            "groups": ["alt.ui"], "filename": "locked.rar", "password": "secret",
+            "segments": [{"number": 1, "bytes": 10, "message_id": "<locked@test>"}],
+        }])
+        self.assertEqual(self.win.import_nzb(data, label="locked.nzb"), 1)
+        self.assertEqual(self.win.queue_manager.items[0]["password"], "secret")
+        captured = {}
+        with patch.object(self.win, "_run_next_postprocess"):
+            self.win._start_postprocess(["/tmp/locked.rar"], ["secret"])
+        self.assertEqual(self.win._postprocess_queue[-1], (["/tmp/locked.rar"], ["secret"], None))
 
     def test_import_nzb_queues_files_and_skips_duplicates(self):
         self.win.queue_manager.set_config(self.win.config)
@@ -818,6 +970,9 @@ class MainWindowTests(QtTestCase):
         old = time.time() - 120
         os.utime(path, (old, old))
         self.win._scan_watch_folder()
+        self.assertTrue(process_until(
+            self.app, lambda: len(self.win.queue_manager.items) == 1
+        ))
         self.assertEqual(len(self.win.queue_manager.items), 1)
         self.assertFalse(path.exists())
         self.assertTrue((watch / "imported" / "drop.nzb").exists())
@@ -848,6 +1003,57 @@ class MainWindowTests(QtTestCase):
         self.win._log("another line")
         self.assertEqual(bar.value(), 0)
 
+    def test_info_file_preview_uses_the_info_viewer(self):
+        self.win.preview_message_id = "<x>"
+        self.win.preview_name = "readme.nfo"
+        self.win.preview_raw_shown = False
+        self.win._article_loaded("<x>", "hello")
+        self.assertIs(self.win.article_stack.currentWidget(), self.win.info_viewer)
+        self.win._clear_preview()
+        self.assertIs(self.win.article_stack.currentWidget(), self.win.preview_page)
+
+    def test_preview_font_size_controls(self):
+        self.assertEqual(self.win.article_preview.font().pointSize(), 9)
+        self.win._adjust_preview_font(2)
+        self.assertEqual(self.win.article_preview.font().pointSize(), 11)
+        self.assertEqual(self.win.config["preview_font_size"], 11)
+        for _ in range(30):
+            self.win._adjust_preview_font(-1)
+        self.assertEqual(self.win.article_preview.font().pointSize(), ui.MainWindow.PREVIEW_MIN_FONT)
+
+    def test_preview_wrap_toggle(self):
+        self.win._set_preview_wrap(False)
+        self.assertEqual(self.win.article_preview.lineWrapMode(), ui.QPlainTextEdit.NoWrap)
+        self.assertFalse(self.win.config["preview_wrap"])
+        self.win._set_preview_wrap(True)
+        self.assertEqual(self.win.article_preview.lineWrapMode(), ui.QPlainTextEdit.WidgetWidth)
+
+    def test_preview_highlights_quotes_urls_and_signatures(self):
+        self.win.article_preview.setPlainText(
+            "> quoted\nhttps://example.com/x\n-- \nsignature line"
+        )
+        self.win.article_highlighter.rehighlight()
+        document = self.win.article_preview.document()
+
+        def formats(row):
+            return document.findBlockByNumber(row).layout().formats()
+
+        self.assertTrue(any(
+            entry.format.foreground().color().name() == "#6a9955"
+            for entry in formats(0)
+        ))
+        self.assertTrue(any(entry.format.fontUnderline() for entry in formats(1)))
+        self.assertTrue(any(entry.format.fontItalic() for entry in formats(3)))
+
+    def test_raw_info_preview_is_not_overwritten_by_the_text_preview(self):
+        self.win.preview_message_id = "<y>"
+        self.win.preview_name = "set.sfv"
+        self.win._article_raw_ready("<y>", b"good.bin AABBCCDD\n")
+        self.assertTrue(self.win.preview_raw_shown)
+        self.assertEqual(self.win.info_viewer.table.rowCount(), 1)
+        self.win._article_loaded("<y>", "raw text")
+        self.assertIs(self.win.article_stack.currentWidget(), self.win.info_viewer)
+
     def test_read_article_button_only_for_single_part_posts(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
@@ -869,13 +1075,92 @@ class MainWindowTests(QtTestCase):
         self.win._save_config()
         self.assertEqual(json.loads(config.CONFIG_FILE.read_text())["password"], "secret")
 
+    def test_recovery_volumes_are_held_back(self):
+        self.seed([
+            nntp.header_record(1, '[01/03] - "Show.rar" yEnc (1/1)', "a@b", "Mon, 07 Dec 2026 09:00:00 +0000", "<a1>", "", 100, 1),
+            nntp.header_record(2, '[02/03] - "Show.par2" yEnc (1/1)', "a@b", "Mon, 07 Dec 2026 09:01:00 +0000", "<a2>", "", 20, 1),
+            nntp.header_record(3, '[03/03] - "Show.vol00+01.par2" yEnc (1/1)', "a@b", "Mon, 07 Dec 2026 09:02:00 +0000", "<a3>", "", 20, 1),
+        ])
+        self.win._show_group("alt.ui")
+        collection = next(n for n in self.win.post_model.roots() if n.kind == "collection")
+        calls = []
+
+        def fake_enqueue(files, group, directory, batch=None):
+            calls.append((files, group, batch))
+            return len(files)
+
+        with patch.object(self.win.queue_manager, "enqueue", side_effect=fake_enqueue):
+            self.win._start_download(collection)
+        self.assertEqual([file["name"] for file in calls[0][0]], ["Show.par2", "Show.rar"])
+        self.assertEqual(len(self.win._recovery_holds), 1)
+        held = next(iter(self.win._recovery_holds.values()))
+        self.assertEqual([file["name"] for file in held["files"]], ["Show.vol00+01.par2"])
+        self.assertEqual(held["group"], "alt.ui")
+
+    def test_failed_repair_downloads_held_recovery_volumes(self):
+        held = {
+            "files": [{"name": "Show.vol00+01.par2", "parts": []}],
+            "group": "alt.ui",
+        }
+        self.win._recovery_holds["batch1"] = held
+        self.win._postprocess_batch = "batch1"
+        calls = []
+        with patch.object(
+            self.win.queue_manager, "enqueue",
+            side_effect=lambda files, group, directory: calls.append((files, group)) or 1,
+        ):
+            self.win._postprocess_finished("PAR2: repair failed – not enough recovery data")
+        self.assertEqual(calls, [(held["files"], "alt.ui")])
+        self.assertNotIn("batch1", self.win._recovery_holds)
+
+    def test_successful_repair_drops_held_recovery_volumes(self):
+        self.win._recovery_holds["batch1"] = {
+            "files": [{"name": "x.par2", "parts": []}], "group": "alt.ui",
+        }
+        self.win._postprocess_batch = "batch1"
+        with patch.object(self.win.queue_manager, "enqueue") as enqueue:
+            self.win._postprocess_finished("PAR2: all files verified.")
+        enqueue.assert_not_called()
+        self.assertNotIn("batch1", self.win._recovery_holds)
+
+    def test_split_nzb_writes_parts(self):
+        source = Path(self._tmp.name) / "big.nzb"
+        entries = [
+            {
+                "subject": f'"file{index}.bin" yEnc (1/1)', "poster": "a@b", "date": 0,
+                "groups": ["alt.ui"], "filename": f"file{index}.bin", "password": "",
+                "segments": [{"number": 1, "bytes": 10, "message_id": f"<m{index}>"}],
+            }
+            for index in range(3)
+        ]
+        nzb.write_nzb(source, entries)
+        with patch.object(ui.QFileDialog, "getOpenFileName", return_value=(str(source), "")),              patch.object(ui.QInputDialog, "getInt", return_value=(2, True)):
+            self.win._split_nzb_dialog()
+        parts = sorted(source.parent.glob("big.part*.nzb"))
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(len(nzb.parse_nzb(parts[0])), 2)
+        self.assertEqual(len(nzb.parse_nzb(parts[1])), 1)
+
     def test_postprocess_retry_requeues_last_batch(self):
         self.win._last_postprocess_paths = ["/tmp/x"]
         with patch.object(self.win, "_run_next_postprocess") as run:
             self.win._retry_postprocess()
-        self.assertEqual(self.win._postprocess_queue[-1], ["/tmp/x"])
+        self.assertEqual(self.win._postprocess_queue[-1], (["/tmp/x"], [], None))
         run.assert_called_once()
         self.assertEqual(self.win._last_postprocess_paths, [])
+
+    def test_embedded_password_is_added_to_postprocess_settings(self):
+        self.win.config["archive_passwords"] = "known"
+        captured = {}
+
+        def fake_job(paths, settings, parent=None):
+            captured.update(settings)
+            return MagicMock()
+
+        with patch.object(ui, "PostProcessJob", side_effect=fake_job):
+            self.win._postprocess_queue.append((["/tmp/x"], ["secret"], None))
+            self.win._run_next_postprocess()
+        self.assertEqual(captured["passwords"], ["known", "secret"])
 
     def test_saving_settings_keeps_other_config(self):
         self.win.config["column_widths"] = {"posts": [11, 12, 13, 14, 15, 16, 17]}
@@ -1117,6 +1402,11 @@ class HeaderFetchDialogTests(QtTestCase):
         self.assertIn("range is not cached", dialog.info_label.text())
         self.assertIn("exact range is read from the server", dialog.summary.text())
 
+    def test_days_mode_warns_about_large_groups(self):
+        dialog = dialogs.HeaderFetchDialog("alt.test", 1000, 1, 1000, 0)
+        dialog.mode.setCurrentIndex(dialog.mode.findData("days"))
+        self.assertIn("cancel at any time", dialog.summary.text())
+
     def test_days_mode_returns_the_choice(self):
         dialog = dialogs.HeaderFetchDialog("alt.test", 1000, 100, 1000, 0)
         dialog.mode.setCurrentIndex(dialog.mode.findData("days"))
@@ -1133,6 +1423,50 @@ class HeaderFetchDialogTests(QtTestCase):
             dialog.info_label.heightForWidth(dialog.info_label.width()),
         )
         dialog.close()
+
+
+class LogFormattingTests(unittest.TestCase):
+    def test_error_lines_are_red_and_bold(self):
+        html = dialogs.format_log_html("[12:00:00] Header download failed: boom", dark=False)
+        self.assertIn("#b42318", html)
+        self.assertIn("font-weight:600", html)
+        self.assertIn("Header download failed: boom", html)
+
+    def test_success_lines_are_green(self):
+        html = dialogs.format_log_html("[12:00:00] Saved /tmp/x.mkv.", dark=True)
+        self.assertIn("#7ee787", html)
+
+    def test_html_in_messages_is_escaped(self):
+        html = dialogs.format_log_html("[1] <script> & stuff")
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt; &amp; stuff", html)
+
+    def test_timestamp_is_kept_but_muted(self):
+        html = dialogs.format_log_html("[12:34:56] hello")
+        self.assertIn("[12:34:56]", html)
+        self.assertIn("hello", html)
+        self.assertIn("#64748b", html)
+
+
+class ActivityDrawerTests(QtTestCase):
+    def setUp(self):
+        super().setUp()
+        self.win = ui.MainWindow()
+
+    def tearDown(self):
+        self.win.close()
+        super().tearDown()
+
+    def test_activity_drawer_shows_fifteen_lines(self):
+        spacing = self.win.log_box.fontMetrics().lineSpacing()
+        self.assertGreaterEqual(self.win.log_box.height(), spacing * 15)
+
+    def test_activity_entries_are_marked_up(self):
+        self.win._log("Header download failed: boom")
+        text = self.win.log_box.toPlainText()
+        self.assertIn("Header download failed: boom", text)
+        document_html = self.win.log_box.document().toHtml()
+        self.assertIn("font-weight:600", document_html)
 
 
 if __name__ == "__main__":

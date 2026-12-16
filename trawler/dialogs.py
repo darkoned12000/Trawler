@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from PySide6.QtCore import QLocale, QTime, Qt, Signal
-from PySide6.QtGui import QFont, QGuiApplication
+from PySide6.QtGui import QFont, QGuiApplication, QPalette
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QTableView,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
@@ -187,6 +188,11 @@ class ServerSettingsDialog(QDialog):
         )
         watch_note.setWordWrap(True)
         downloads_form.addRow(watch_note)
+        self.nntp_compression = QCheckBox(
+            "Use NNTP compression when fetching headers (disable if header downloads time out)"
+        )
+        self.nntp_compression.setChecked(bool(self.config.get("nntp_compression", True)))
+        downloads_form.addRow("", self.nntp_compression)
         self._add_section("Downloads", downloads_page)
         self.download_browse.clicked.connect(self._choose_download_dir)
         self.watch_browse.clicked.connect(lambda: self._choose_folder(self.nzb_watch_folder))
@@ -233,6 +239,9 @@ class ServerSettingsDialog(QDialog):
         self.monthly_quota_gb.setSuffix(" GB")
         self.monthly_quota_gb.setSpecialValueText("No quota")
         bandwidth_form.addRow("Monthly quota", self.monthly_quota_gb)
+        self.quota_auto_pause = QCheckBox("Pause the download queue when the quota is reached")
+        self.quota_auto_pause.setChecked(bool(self.config.get("quota_auto_pause", False)))
+        bandwidth_form.addRow("", self.quota_auto_pause)
         quota_note = QLabel(
             "The schedule overrides the plain speed limit while enabled. A quota of 0 "
             "disables tracking; usage is counted per calendar month and only warns."
@@ -264,6 +273,14 @@ class ServerSettingsDialog(QDialog):
         self.archive_passwords = QLineEdit(self.config.get("archive_passwords", ""))
         self.archive_passwords.setPlaceholderText("Comma-separated passwords to try")
         post_form.addRow("Archive passwords", self.archive_passwords)
+
+        self.pause_encrypted_archives = QCheckBox(
+            "Pause downloads when a RAR has encrypted headers and no password is set"
+        )
+        self.pause_encrypted_archives.setChecked(
+            bool(self.config.get("pause_encrypted_archives", True))
+        )
+        post_form.addRow("", self.pause_encrypted_archives)
 
         script_row = QHBoxLayout()
         self.postprocess_script = QLineEdit(self.config.get("postprocess_script", ""))
@@ -965,13 +982,16 @@ class ServerSettingsDialog(QDialog):
             "night_start": self.night_start.time().toString("HH:mm"),
             "night_end": self.night_end.time().toString("HH:mm"),
             "monthly_quota_gb": self.monthly_quota_gb.value(),
+            "quota_auto_pause": self.quota_auto_pause.isChecked(),
             "nzb_watch_folder": self.nzb_watch_folder.text().strip(),
+            "nntp_compression": self.nntp_compression.isChecked(),
             "sequential_download": self.sequential_download.isChecked(),
             "par2_verify": self.par2_verify.isChecked(),
             "auto_extract": self.auto_extract.isChecked(),
             "delete_after_extract": self.delete_after_extract.isChecked(),
             "category_folder": self.category_folder.text().strip(),
             "archive_passwords": self.archive_passwords.text().strip(),
+            "pause_encrypted_archives": self.pause_encrypted_archives.isChecked(),
             "postprocess_script": self.postprocess_script.text().strip(),
             "indexers": [dict(entry) for entry in self.indexer_entries],
             "rss_feeds": [dict(entry) for entry in self.rss_entries],
@@ -1301,7 +1321,9 @@ class HeaderFetchDialog(QDialog):
         else:
             self.summary.setText(
                 f"Fetches from the newest article backwards until posts older than "
-                f"{self.days.value()} days are reached."
+                f"{self.days.value()} days are reached. Busy binary groups can contain "
+                "hundreds of thousands of headers in that span; you can cancel at any "
+                "time and the fetched headers are kept."
             )
         self.summary.setMinimumHeight(self.summary.heightForWidth(640))
 
@@ -1528,6 +1550,69 @@ class StatisticsDialog(QDialog):
         layout.addWidget(buttons)
 
 
+# --------------------------------------------------------------------------
+# Activity log colouring
+# --------------------------------------------------------------------------
+# Substrings checked in order; the first matching rule wins.
+# (needles, light-theme colour, dark-theme colour, bold)
+LOG_COLOR_RULES = (
+    (("failed", "failure", "error", "refused", "denied", "timed out", "timeout",
+      "could not", "unexpected", "invalid", "not enough", "no server",
+      "not found", "unavailable"),
+     "#b42318", "#ff7b72", True),
+    (("cancelled", "canceled", "aborted", "stopped"),
+     "#6d4aff", "#c4a7ff", False),
+    (("warning", "warn", "missing", "expired", "low disk", "quota", "paused",
+      "preempted"),
+     "#9a6700", "#e3b341", True),
+    (("saved", "completed", "complete", "finished", "succeeded", "success",
+      "downloaded", "verified", "repaired"),
+     "#1a7f37", "#7ee787", True),
+    (("connected", "connecting", "connection", "compression", "ssl", "tls",
+      "logged in", "login", "authenticated"),
+     "#0b5cad", "#79c0ff", False),
+    (("fetched", "fetching", "headers", "opened", "loaded", "cached"),
+     "#6f42c1", "#d2a8ff", False),
+    (("subscribed", "unsubscribed"),
+     "#0f766e", "#56d4c0", False),
+    (("queued", "queue", "download", "speed", "wire"),
+     "#0e7490", "#67e8f9", False),
+    (("post-processing", "postprocessing", "extract", "extracting", "par2",
+      "repair", "archive"),
+     "#a13d00", "#ffa657", False),
+    (("rss", "watch folder", "auto", "indexer", "webhook"),
+     "#7a5c00", "#d4b106", False),
+)
+
+
+def format_log_html(line, dark=False):
+    """HTML for one activity line: muted timestamp, colour-coded message."""
+    text = str(line)
+    stamp = ""
+    message = text
+    if text.startswith("[") and "] " in text:
+        stamp, message = text[1:].split("] ", 1)
+        stamp = f"[{stamp}] "
+    escaped = html.escape(message).replace("\n", "<br>")
+    lowered = message.lower()
+    colour, bold = "", False
+    for needles, light, dark_colour, is_bold in LOG_COLOR_RULES:
+        if any(needle in lowered for needle in needles):
+            colour = dark_colour if dark else light
+            bold = is_bold
+            break
+    style = f"color:{colour};" if colour else ""
+    if colour and bold:
+        style += "font-weight:600;"
+    body = f'<span style="{style}">{escaped}</span>' if style else escaped
+    stamp_colour = "#8b93a1" if dark else "#64748b"
+    prefix = (
+        f'<span style="color:{stamp_colour};">{html.escape(stamp)}</span>'
+        if stamp else ""
+    )
+    return prefix + body
+
+
 class LogViewerDialog(QDialog):
     """Filterable activity log with a diagnostics export."""
 
@@ -1540,7 +1625,7 @@ class LogViewerDialog(QDialog):
         self.filter = QLineEdit()
         self.filter.setPlaceholderText("Filter…")
         layout.addWidget(self.filter)
-        self.view = QPlainTextEdit()
+        self.view = QTextEdit()
         self.view.setReadOnly(True)
         font = QFont("Monospace")
         font.setStyleHint(QFont.TypeWriter)
@@ -1567,7 +1652,9 @@ class LogViewerDialog(QDialog):
         return [line for line in self.lines if term in line.lower()]
 
     def _refresh(self):
-        self.view.setPlainText(redact_secrets("\n".join(self.visible_lines())))
+        entries = [redact_secrets(line) for line in self.visible_lines()]
+        dark = self.palette().color(QPalette.Window).lightness() < 128
+        self.view.setHtml("<br>".join(format_log_html(line, dark) for line in entries))
 
     def _copy_all(self):
         QGuiApplication.clipboard().setText(self.view.toPlainText())

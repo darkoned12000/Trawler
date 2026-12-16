@@ -138,6 +138,9 @@ class ConnectionPool:
                 + list(self._connecting)
             )
             self._idle.clear()
+            self._checked_out.clear()
+            self._connecting.clear()
+            self._count = 0
             self._condition.notify_all()
         for client in clients:
             if client.sock:

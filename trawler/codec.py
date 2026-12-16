@@ -17,6 +17,8 @@ import base64
 import binascii
 import quopri
 import zlib
+from email import policy
+from email.parser import BytesParser
 
 # yEnc adds 42 to every byte; a translate table does that at C speed.
 _YENC_TABLE = bytes((value - 42) & 0xFF for value in range(256))
@@ -234,6 +236,35 @@ def decode_base64(data):
     }
 
 
+def _raw_result(body):
+    return {
+        "encoding": "raw", "name": "", "size": len(body), "part": 0, "total": 0,
+        "begin": 0, "end": 0, "data": body, "pcrc32": None, "crc32": None,
+    }
+
+
+def looks_base64(body):
+    """A conservative guess for base64 bodies fetched without headers."""
+    sample = b"".join((body or b"").split())[:4096]
+    if len(sample) < 16:
+        return False
+    alphabet = frozenset(
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+    )
+    return all(byte in alphabet for byte in sample)
+
+
+def decode_body(body):
+    """Pick a decoder from the body alone (used by BODY fetches)."""
+    if b"=ybegin" in body[:2048]:
+        return decode_yenc(body)
+    if body.lstrip().startswith(b"begin "):
+        return decode_uu(body)
+    if looks_base64(body):
+        return decode_base64(body)
+    return _raw_result(body)
+
+
 def decode_article(headers, body):
     """Pick the right decoder for one fetched article body."""
     if b"=ybegin" in body[:2048]:
@@ -243,10 +274,7 @@ def decode_article(headers, body):
         return decode_base64(body)
     if body.lstrip().startswith(b"begin "):
         return decode_uu(body)
-    return {
-        "encoding": "raw", "name": "", "size": len(body), "part": 0, "total": 0,
-        "begin": 0, "end": 0, "data": body, "pcrc32": None, "crc32": None,
-    }
+    return _raw_result(body)
 
 
 # --------------------------------------------------------------------------
@@ -324,6 +352,69 @@ def _with_media(preview, data):
     return preview
 
 
+MAX_PREVIEW_MEDIA = 8 * 1024 * 1024
+
+
+def _mime_preview(headers, body):
+    """Text and embedded media from a MIME multipart article, or None.
+
+    Binary attachments (a base64 JPEG inside a text post, for example) are
+    decoded and handed to the preview's image slot instead of dumping the
+    base64 source into the text pane.
+    """
+    content_type = (headers.get_content_type() or "").lower()
+    if not content_type.startswith("multipart/"):
+        return None
+    try:
+        message = BytesParser(policy=policy.default).parsebytes(
+            headers.as_bytes() + b"\r\n" + body
+        )
+    except Exception:
+        return None
+    texts, images, attachments = [], [], []
+    for part in message.walk():
+        if part.is_multipart():
+            continue
+        kind = (part.get_content_type() or "").lower()
+        try:
+            payload = part.get_payload(decode=True) or b""
+        except Exception:
+            continue
+        if kind.startswith("text/"):
+            try:
+                text = part.get_content()
+            except Exception:
+                text = payload.decode(
+                    part.get_content_charset() or "utf-8", "replace"
+                )
+            if isinstance(text, str) and text.strip():
+                texts.append(text)
+        elif kind.startswith("image/"):
+            images.append((part.get_filename() or kind, payload))
+        elif payload:
+            attachments.append((part.get_filename() or kind, len(payload)))
+    if not texts and not images and not attachments:
+        return None
+    preview = {
+        "kind": "text",
+        "text": "\n\n".join(texts) or "(This post contains no text.)",
+    }
+    notes = []
+    for name, data in images:
+        if len(data) <= MAX_PREVIEW_MEDIA:
+            notes.append(f"Embedded image: {name} ({len(data):,} bytes) - shown above.")
+        else:
+            notes.append(f"Embedded image: {name} ({len(data):,} bytes) - too large to preview.")
+    for name, size in attachments:
+        notes.append(f"Attachment: {name} ({size:,} bytes).")
+    if notes:
+        preview["text"] += "\n\n" + "\n".join(notes)
+    if images and len(images[0][1]) <= MAX_PREVIEW_MEDIA:
+        preview["image_bytes"] = images[0][1]
+        preview["image_name"] = images[0][0]
+    return preview
+
+
 def preview_article(headers, body):
     """Describe an article for the preview pane.
 
@@ -356,11 +447,21 @@ def preview_article(headers, body):
         }, decoded["data"])
     if transfer == "quoted-printable":
         body = quopri.decodestring(body)
+    mime = _mime_preview(headers, body)
+    if mime is not None:
+        return mime
     charset = headers.get_content_charset() or "utf-8"
     try:
-        text = body.decode(charset, "replace")
+        text = body.decode(charset)
     except LookupError:
         text = body.decode("utf-8", "replace")
+    except UnicodeDecodeError:
+        # Old NFO/text posts often claim UTF-8 (or say nothing) while using
+        # CP437 box drawing; replacement characters would mangle them.
+        try:
+            text = body.decode("cp437")
+        except UnicodeDecodeError:
+            text = body.decode("utf-8", "replace")
     return {"kind": "text", "text": text.replace("\r\n", "\n")}
 
 
