@@ -16,6 +16,7 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
 from . import codec
+from . import nzb
 from .db import (
     add_server_stats,
     db_connect,
@@ -41,6 +42,12 @@ from .nntp import (
     TooManyConnections,
 )
 from .pool import ConnectionPool
+from .posting import (
+    binary_subject,
+    build_binary_articles_from_file,
+    build_text_article,
+    nzb_entries,
+)
 from .postproc import is_encrypted_rar_header
 from .utils import human_size, safe_filename, unique_path
 
@@ -446,7 +453,7 @@ class DownloadJob(QThread):
     errors is put on a short cooldown, and corrupt parts are retried elsewhere.
     """
     progress = Signal(int, int, str)   # parts done, parts total, message
-    bytes_progress = Signal(int)      # wire bytes fetched in this run
+    bytes_progress = Signal("qint64")  # wire bytes fetched in this run (64-bit)
     part_done = Signal(int, int, int)  # queue id, article number, bytes written
     part_missing = Signal(int, int)    # queue id, article number the server no longer has
     disk_low = Signal(int)             # free bytes left on the target filesystem
@@ -1158,6 +1165,77 @@ class WebhookJob(QThread):
                 self.log.emit(f"Webhook returned {response.status}.")
         except (urllib.error.URLError, OSError) as exc:
             self.log.emit(f"Webhook failed: {exc}")
+
+
+class PostPrepareJob(QThread):
+    """Create PAR2 files and build the articles for a post off the UI thread."""
+    progress = Signal(str)
+    prepared = Signal(list, str)   # [(message-ID, article bytes)], NZB path
+    failed = Signal(str)
+
+    def __init__(self, request, parent=None):
+        super().__init__(parent)
+        self.request = request
+
+    def _create_par2_files(self, path):
+        """Create a PAR2 set next to a file; returns the .par2 paths."""
+        if shutil.which("par2") is None:
+            self.progress.emit("PAR2 creation skipped: the par2 tool is not installed.")
+            return []
+        result = subprocess.run(
+            ["par2", "create", "-q", "-r10", str(path) + ".par2", str(path)],
+            cwd=str(path.parent), capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            self.progress.emit(
+                f"PAR2 creation failed: {result.stderr.strip() or result.stdout.strip()}"
+            )
+            return []
+        return sorted(path.parent.glob(path.name + "*.par2"))
+
+    def run(self):
+        request = self.request
+        identity = request["identity"]
+        groups = request["groups"]
+        try:
+            if request["kind"] == "text":
+                self.prepared.emit(
+                    [build_text_article(
+                        identity, request["subject"], request["body"], groups,
+                        references=request.get("references", ""),
+                        supersedes=request.get("supersedes", ""),
+                    )],
+                    "",
+                )
+                return
+            path = Path(request["file"])
+            par2_files = self._create_par2_files(path) if request["create_par2"] else []
+            uploads = [(path, request["subject"])] + [
+                (par2, f"{request['subject']} [PAR2]") for par2 in par2_files
+            ]
+            articles, nzb_files = [], []
+            for upload, subject in uploads:
+                self.progress.emit(f"Encoding {upload.name}…")
+                parts = build_binary_articles_from_file(
+                    identity, subject, groups, upload, upload.name,
+                    request["part_size"],
+                    progress=lambda done, total, name: self.progress.emit(
+                        f"Encoding {name}: {done}/{total} part(s)…"
+                    ),
+                )
+                articles.extend(parts)
+                nzb_files.append(
+                    nzb_entries(
+                        identity, binary_subject(upload.name), groups, parts, upload.name
+                    )
+                )
+            nzb_path = ""
+            if nzb_files:
+                nzb_path = str(path.with_name(path.name + ".nzb"))
+                nzb.write_nzb(Path(nzb_path), nzb_files, title=request["subject"])
+            self.prepared.emit(articles, nzb_path)
+        except Exception as exc:  # keep the UI alive no matter what
+            self.failed.emit(f"Could not prepare the post: {exc}")
 
 
 class PostJob(QThread):

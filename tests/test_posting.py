@@ -1,6 +1,8 @@
 """Composing and posting articles."""
+import tempfile
 import unittest
 from email import message_from_bytes
+from pathlib import Path
 
 from trawler import codec, jobs, nntp, posting
 from tests.base import QtTestCase, process_until
@@ -55,6 +57,27 @@ class ArticleBuilderTests(unittest.TestCase):
             self.assertEqual(decoded["part"], number)
             self.assertEqual(decoded["total"], len(articles))
             self.assertEqual(decoded["name"], "file.bin")
+            rebuilt.extend(decoded["data"])
+        self.assertEqual(bytes(rebuilt), data)
+
+    def test_file_articles_stream_and_roundtrip(self):
+        data = bytes(range(256)) * 20
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "file.bin"
+            path.write_bytes(data)
+            progress = []
+            articles = posting.build_binary_articles_from_file(
+                {"name": "A", "email": "a@b"}, "My file", ["alt.test"], path,
+                "file.bin", part_size=1024,
+                progress=lambda done, total, name: progress.append((done, total)),
+            )
+        self.assertEqual(len(articles), (len(data) + 1023) // 1024)
+        self.assertEqual(progress[-1], (len(articles), len(articles)))
+        rebuilt = bytearray()
+        for number, (_msgid, article) in enumerate(articles, 1):
+            body = article.split(b"\r\n\r\n", 1)[1]
+            decoded = codec.decode_yenc(body)
+            self.assertEqual(decoded["part"], number)
             rebuilt.extend(decoded["data"])
         self.assertEqual(bytes(rebuilt), data)
 

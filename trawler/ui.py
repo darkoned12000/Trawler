@@ -16,9 +16,9 @@ from PySide6.QtCore import (
     QByteArray, QEvent, QLocale, QModelIndex, QPointF, QRect, Qt, QTimer, QUrl,
 )
 from PySide6.QtGui import (
-    QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QKeySequence,
-    QPainter, QPalette, QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter,
-    QTextCharFormat,
+    QAction, QActionGroup, QColor, QFont, QFontDatabase, QGuiApplication, QIcon,
+    QKeySequence, QLinearGradient, QPainter, QPalette, QPen, QPixmap, QPolygonF,
+    QShortcut, QSyntaxHighlighter, QTextCharFormat,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -143,6 +143,7 @@ from .jobs import (
     IndexerSearchJob,
     NzbUrlFetchJob,
     PostJob,
+    PostPrepareJob,
     RssCheckJob,
     SearchIndexJob,
     WebhookJob,
@@ -201,7 +202,6 @@ def install_qt_message_filter():
     every Unicode script, and Wayland reports a benign grab limitation during
     Qt's own drag operations. Both are harmless but flood the terminal.
     """
-    import sys
     from PySide6.QtCore import qInstallMessageHandler
 
     def handler(mode, context, message):
@@ -277,6 +277,7 @@ class SparklineDelegate(QStyledItemDelegate):
         if not series:
             return
         painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
         rect = option.rect.adjusted(3, 4, -3, -4)
         peak = max(series) or 1
         step = rect.width() / max(1, len(series) - 1)
@@ -380,6 +381,7 @@ class SpeedGraph(QWidget):
         values = self._values
         if len(values) < 2:
             return
+        painter.setRenderHint(QPainter.Antialiasing, True)
         peak = max(values) or 1.0
         width, height = self.width(), self.height()
         step = width / (len(values) - 1)
@@ -388,10 +390,14 @@ class SpeedGraph(QWidget):
             for index, value in enumerate(values)
         ]
         area = QPolygonF([QPointF(0, height)] + points + [QPointF(width, height)])
+        colour = self.palette().highlight().color()
+        gradient = QLinearGradient(0, 0, 0, height)
+        gradient.setColorAt(0, QColor(colour.red(), colour.green(), colour.blue(), 70))
+        gradient.setColorAt(1, QColor(colour.red(), colour.green(), colour.blue(), 5))
         painter.setPen(Qt.NoPen)
-        painter.setBrush(self.palette().highlight())
+        painter.setBrush(gradient)
         painter.drawPolygon(area)
-        painter.setPen(QPen(self.palette().highlight().color().darker(130), 1))
+        painter.setPen(QPen(colour.darker(130), 1.5))
         painter.drawPolyline(QPolygonF(points))
 
 
@@ -407,6 +413,7 @@ class MainWindow(QMainWindow):
         self.postprocess_job = None
         self.post_job = None
         self._post_queue = []
+        self._post_prepare_job = None
         self.search_index_job = None
         self.indexer_job = None
         self.indexer_fetch_job = None
@@ -437,6 +444,8 @@ class MainWindow(QMainWindow):
         self._log_lines = []
         self.article_cache = {}
         self.article_html_cache = {}
+        self._article_pixmap = None
+        self._article_pixmap_width = 0
         self.pending_article = None
         self.preview_message_id = None
         self.preview_name = ""
@@ -665,7 +674,6 @@ class MainWindow(QMainWindow):
         self.watched_check.setAccessibleName("Show watched threads only")
         self.threads_check = QCheckBox(self.tr("Threads"))
         self.threads_check.setAccessibleName("Group posts into threads")
-        self.threads_check.setToolTip(self.tr("Group text posts into reply threads"))
         self.filters_btn = QToolButton()
         self.filters_btn.setText(self.tr("Filters ▾"))
         self.filters_btn.setCheckable(True)
@@ -700,7 +708,6 @@ class MainWindow(QMainWindow):
         self.indexer_category = QComboBox()
         for value, label in INDEXER_CATEGORIES:
             self.indexer_category.addItem(label, value)
-        self.indexer_category.setToolTip(self.tr("Category used for indexer searches (press Enter to run them)"))
         self.clear_filters_btn = QPushButton(self.tr("Clear"))
         for widget in (self.min_size, self.max_size, self.max_age, self.min_completion,
                        self.indexer_category, self.clear_filters_btn):
@@ -762,9 +769,6 @@ class MainWindow(QMainWindow):
         middle.addWidget(self.headers_note)
         load_more_row = QHBoxLayout()
         self.load_more_btn = QPushButton(self.tr("Show older results"))
-        self.load_more_btn.setToolTip(
-            self.tr("Widen the local header window; this does not fetch from the server")
-        )
         self.load_more_btn.hide()
         self.load_more_label = QLabel("")
         self.load_more_label.setObjectName("mutedHint")
@@ -981,8 +985,7 @@ class MainWindow(QMainWindow):
         self.log_box.document().setMaximumBlockCount(500)
         self.log_box.setPlaceholderText(self.tr("Connection and download messages appear here."))
         self.log_box.setToolTip(self.tr("Select text and press Ctrl+C, or use 'Copy all'."))
-        log_font = QFont("Monospace")
-        log_font.setStyleHint(QFont.TypeWriter)
+        log_font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         log_font.setPointSize(9)
         self.log_box.setFont(log_font)
         # Show 15 lines without scrolling (the old 160 px cap showed ~9).
@@ -2071,6 +2074,7 @@ class MainWindow(QMainWindow):
         self.article_preview.setPlaceholderText(hint)
         self.article_image.hide()
         self.article_image.clear()
+        self._article_pixmap = None
 
     def _load_article_for(self, node):
         if len(node.parts) != 1:
@@ -2132,8 +2136,7 @@ class MainWindow(QMainWindow):
 
     def _apply_preview_style(self, *_):
         size = self._preview_font_size()
-        font = QFont("Monospace")
-        font.setStyleHint(QFont.TypeWriter)
+        font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         font.setPointSize(size)
         self.article_preview.setFont(font)
         self.preview_font_label.setText(self.tr("{size} pt").format(size=size))
@@ -2204,11 +2207,27 @@ class MainWindow(QMainWindow):
         pixmap = QPixmap.fromImage(image)
         if pixmap.isNull():
             return
+        self._article_pixmap = pixmap
+        self._article_pixmap_width = 0
+        self._rescale_article_image()
+
+    def _rescale_article_image(self):
+        """Fit the preview image to the pane, re-scaling when the splitter moves."""
+        pixmap = getattr(self, "_article_pixmap", None)
+        if pixmap is None or pixmap.isNull():
+            return
         width = max(240, self.article_image.width() or 320)
+        if width == getattr(self, "_article_pixmap_width", 0):
+            return
+        self._article_pixmap_width = width
         self.article_image.setPixmap(
             pixmap.scaled(width, 320, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         )
         self.article_image.show()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rescale_article_image()
 
     def _article_html_ready(self, message_id, html):
         self.article_html_cache[message_id] = html
@@ -2542,7 +2561,11 @@ class MainWindow(QMainWindow):
 
     def _submit_post(self, request):
         """Start the post, or queue it when one is already running."""
-        if self.post_job is not None and self.post_job.isRunning():
+        busy = (
+            (self.post_job is not None and self.post_job.isRunning())
+            or (self._post_prepare_job is not None and self._post_prepare_job.isRunning())
+        )
+        if busy:
             self._post_queue.append(request)
             self._log(f"Post queued ({len(self._post_queue)} waiting).")
             self.post_composer.status.setText(
@@ -2593,40 +2616,25 @@ class MainWindow(QMainWindow):
         return sorted(path.parent.glob(path.name + "*.par2"))
 
     def _start_post(self, request):
-        identity = request["identity"]
-        groups = request["groups"]
-        articles = []
-        nzb_files = []
-        nzb_path = None
-        if request["kind"] == "text":
-            articles.append(
-                build_text_article(
-                    identity, request["subject"], request["body"], groups,
-                    references=request.get("references", ""),
-                    supersedes=request.get("supersedes", ""),
-                )
+        if self._post_prepare_job is not None and self._post_prepare_job.isRunning():
+            return
+        self.post_composer.status.setText("Preparing the post…")
+        self._post_prepare_job = PostPrepareJob(request, self)
+        self._post_prepare_job.progress.connect(self._log)
+        self._post_prepare_job.prepared.connect(
+            lambda articles, nzb_path, req=request: self._post_prepared(
+                req, articles, nzb_path
             )
-        else:
-            path = Path(request["file"])
-            par2_files = self._create_par2_files(path) if request["create_par2"] else []
-            uploads = [(path, request["subject"])] + [
-                (par2, f"{request['subject']} [PAR2]") for par2 in par2_files
-            ]
-            for upload, subject in uploads:
-                data = upload.read_bytes()
-                parts = build_binary_articles(
-                    identity, subject, groups, data, upload.name, request["part_size"]
-                )
-                articles.extend(parts)
-                nzb_files.append(
-                    nzb_entries(identity, binary_subject(upload.name), groups, parts, upload.name)
-                )
-            if nzb_files:
-                nzb_path = path.with_name(path.name + ".nzb")
-                nzb.write_nzb(nzb_path, nzb_files, title=request["subject"])
+        )
+        self._post_prepare_job.failed.connect(self._post_failed)
+        self._post_prepare_job.finished.connect(self._post_prepare_finished)
+        self._post_prepare_job.start()
+
+    def _post_prepared(self, request, articles, nzb_path):
         if not articles:
             QMessageBox.information(self, "Nothing to post", "There was nothing to send.")
             return
+        groups = request["groups"]
         self.post_job = PostJob(dict(self.config), articles, self)
         self.post_job.progress.connect(lambda done, total, message: self._log(message))
         self.post_job.posted.connect(
@@ -2640,6 +2648,13 @@ class MainWindow(QMainWindow):
         self.post_job.finished.connect(self._post_finished)
         self._log(f"Posting {len(articles)} article(s) to {', '.join(groups)}…")
         self.post_job.start()
+
+    def _post_prepare_finished(self):
+        job = self.sender()
+        if job is self._post_prepare_job:
+            self._post_prepare_job = None
+        if self.post_job is None:
+            self._post_queue_next()
 
     def _post_done(self, message, nzb_path):
         self._log(message + (f" NZB saved to {nzb_path}." if nzb_path else ""))
@@ -2669,7 +2684,10 @@ class MainWindow(QMainWindow):
     def _post_finished(self):
         self.post_job = None
         self.post_send_btn.setEnabled(True)
-        while self._post_queue and self.post_job is None:
+        self._post_queue_next()
+
+    def _post_queue_next(self):
+        while self._post_queue and self.post_job is None and self._post_prepare_job is None:
             self._start_post(self._post_queue.pop(0))
 
     def _show_poster_profile(self, node):
@@ -4941,7 +4959,6 @@ class MainWindow(QMainWindow):
         """
 
     def _palette_for(self, app, theme):
-        from PySide6.QtGui import QColor, QPalette
         if theme == "dark":
             return self._dark_palette(app)
         if theme == "light":
@@ -4963,7 +4980,6 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _dark_palette(app):
-        from PySide6.QtGui import QColor, QPalette
         palette = QPalette(app.style().standardPalette())
         colors = {
             QPalette.Window: "#20242b",
@@ -5315,6 +5331,7 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip(self.tr("Trawler"))
         self.tray.activated.connect(self._tray_activated)
         self.tray.show()
+        self.queue_manager.items_changed.connect(self._update_tray_pause_text)
 
     def _app_icon(self):
         path = config.LOGO_FILE
@@ -5454,21 +5471,27 @@ class MainWindow(QMainWindow):
             return
         self._save_layout()
         self._save_config()
+        if self.api_server is not None:
+            self.api_server.stop()
+            self.api_server = None
         self.dbus.unregister()
         super().closeEvent(event)
 
     def _stop_all_jobs(self, timeout_ms=10000):
         """Cancel everything first, then wait once. True when nothing runs."""
         for job in (self.header_job, self.article_job, self.availability_job,
-                    self.search_index_job, self.post_job, self.postprocess_job):
-            if job and job.isRunning():
+                    self.search_index_job, self.post_job, self.postprocess_job,
+                    self.indexer_job, self.indexer_fetch_job):
+            if job and job.isRunning() and hasattr(job, "cancel"):
                 job.cancel()
         self.queue_manager.shutdown()
         running = [
             job for job in (
                 self.header_job, self.article_job, self.availability_job,
                 self.search_index_job, self.indexer_job, self.indexer_fetch_job,
-                self.postprocess_job, self.post_job, self.queue_manager.job,
+                self.postprocess_job, self.post_job, self._post_prepare_job,
+                self.queue_manager.job,
+                self._rss_job, self._rss_fetch_job, *self._sab_jobs,
                 *self._background_jobs,
             )
             if job is not None and job.isRunning()

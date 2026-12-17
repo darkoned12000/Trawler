@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from email.header import Header
 from email.utils import format_datetime, formataddr
+from pathlib import Path
 
 from . import codec
 
@@ -96,6 +97,24 @@ def binary_subject(name, number=0, total=0):
     return f"{label} ({number}/{total})" if total else label
 
 
+def _binary_part(identity, groups, name, piece, number, total_parts, begin, end,
+                 size, whole_crc, line_length, domain):
+    msgid = new_message_id(domain)
+    body = codec.encode_yenc(
+        piece, name=name, part=number, total=total_parts,
+        begin=begin + 1, end=end, size=size,
+        line_length=line_length, whole_crc=whole_crc,
+    )
+    headers = article_headers(
+        identity, binary_subject(name, number, total_parts), groups, msgid,
+        extra={
+            "Content-Type": "application/octet-stream",
+            "Content-Transfer-Encoding": "8bit",
+        },
+    )
+    return msgid, ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + body
+
+
 def build_binary_articles(identity, subject, groups, data, name,
                           part_size=DEFAULT_PART_SIZE, line_length=DEFAULT_LINE_LENGTH):
     """Split a file into yEnc parts. Returns [(message-ID, article bytes)]."""
@@ -107,21 +126,39 @@ def build_binary_articles(identity, subject, groups, data, name,
     for number in range(1, total_parts + 1):
         begin = (number - 1) * part_size
         end = min(len(data), begin + part_size)
-        piece = data[begin:end]
-        msgid = new_message_id(domain)
-        body = codec.encode_yenc(
-            piece, name=name, part=number, total=total_parts,
-            begin=begin + 1, end=end, size=len(data),
-            line_length=line_length, whole_crc=whole_crc,
-        )
-        headers = article_headers(
-            identity, binary_subject(name, number, total_parts), groups, msgid,
-            extra={
-                "Content-Type": "application/octet-stream",
-                "Content-Transfer-Encoding": "8bit",
-            },
-        )
-        articles.append((msgid, ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + body))
+        articles.append(_binary_part(
+            identity, groups, name, data[begin:end], number, total_parts,
+            begin, end, len(data), whole_crc, line_length, domain,
+        ))
+    return articles
+
+
+def build_binary_articles_from_file(identity, subject, groups, path, name,
+                                    part_size=DEFAULT_PART_SIZE,
+                                    line_length=DEFAULT_LINE_LENGTH,
+                                    progress=None):
+    """Like build_binary_articles, reading one part at a time from disk.
+
+    ``progress(number, total_parts, name)`` is called per encoded part.
+    """
+    path = Path(path)
+    part_size = max(1024, int(part_size))
+    size = path.stat().st_size
+    total_parts = max(1, (size + part_size - 1) // part_size)
+    whole_crc = codec.crc32_file(path) if size else 0
+    domain = identity_domain(identity)
+    articles = []
+    with open(path, "rb") as handle:
+        for number in range(1, total_parts + 1):
+            piece = handle.read(part_size)
+            begin = (number - 1) * part_size
+            end = begin + len(piece)
+            articles.append(_binary_part(
+                identity, groups, name, piece, number, total_parts,
+                begin, end, size, whole_crc, line_length, domain,
+            ))
+            if progress is not None:
+                progress(number, total_parts, name)
     return articles
 
 
