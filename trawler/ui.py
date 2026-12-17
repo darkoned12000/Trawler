@@ -414,6 +414,7 @@ class MainWindow(QMainWindow):
         self.post_job = None
         self._post_queue = []
         self._post_prepare_job = None
+        self._post_generation = 0
         self.search_index_job = None
         self.indexer_job = None
         self.indexer_fetch_job = None
@@ -1032,7 +1033,7 @@ class MainWindow(QMainWindow):
         self.post_reload_timer = QTimer(self)
         self.post_reload_timer.setSingleShot(True)
         self.post_reload_timer.setInterval(250)
-        self.post_reload_timer.timeout.connect(self._reload_posts)
+        self.post_reload_timer.timeout.connect(self._reload_posts_async)
         self.global_search.textChanged.connect(self._schedule_post_reload)
         self.search_scope.currentIndexChanged.connect(self._scope_changed)
         self.regex_check.toggled.connect(self._schedule_post_reload)
@@ -1630,16 +1631,62 @@ class MainWindow(QMainWindow):
             "hide_junk": self.hide_junk.isChecked(),
         }
 
-    def _reload_posts(self):
-        scope = self._search_scope()
+    def _post_view_inputs(self):
+        """Everything the post view depends on, read once on the UI thread."""
         query = self.global_search.text().strip()
-        category_mode = bool(self.category_label and not query)
-        if scope != "indexers" and not query and not category_mode and not self.current_group:
-            return
-        filters = self._post_filters()
+        return {
+            "key": self._server_key(),
+            "scope": self._search_scope(),
+            "query": query,
+            "category_label": self.category_label,
+            "category_mode": bool(self.category_label and not query),
+            "filters": self._post_filters(),
+            "smart": self.smart_check.isChecked(),
+            "regex": self.regex_check.isChecked(),
+            "group": self.current_group or "",
+            "search_group": self.search_group,
+            "subscribed_groups": [row[0] for row in self.subscribed_groups],
+            "threaded": self.threads_check.isChecked(),
+            "watched_only": self.watched_check.isChecked(),
+            "junk_rules": [dict(rule) for rule in self.config.get("junk_rules") or []],
+            "limit": self.post_load_limit,
+        }
+
+    def _reload_posts(self):
+        """Reload synchronously (used by actions and tests)."""
+        self._post_generation += 1
+        inputs = self._post_view_inputs()
+        view = self._compute_post_view(inputs)
+        if view is not None:
+            self._apply_post_view(inputs, view)
+
+    def _reload_posts_async(self):
+        """Reload off the UI thread; a newer request discards older results."""
+        self._post_generation += 1
+        generation = self._post_generation
+        inputs = self._post_view_inputs()
+        self._run_background(
+            lambda: self._compute_post_view(inputs),
+            lambda view: self._apply_async_posts(generation, inputs, view),
+        )
+
+    def _apply_async_posts(self, generation, inputs, view):
+        if generation != self._post_generation or view is None:
+            return  # a newer reload is already on its way
+        self._apply_post_view(inputs, view)
+
+    def _compute_post_view(self, inputs):
+        """The post view for these inputs, computed without touching widgets."""
+        query = inputs["query"]
+        if (
+            inputs["scope"] != "indexers" and not query
+            and not inputs["category_mode"] and not inputs["group"]
+        ):
+            return None
+        filters = inputs["filters"]
         parsed = (
             parse_natural_query(query)
-            if query and self.smart_check.isChecked() and not self.regex_check.isChecked()
+            if query and inputs["smart"] and not inputs["regex"]
             else None
         )
         effective_query = (parsed["text"] or query) if parsed else query
@@ -1649,18 +1696,11 @@ class MainWindow(QMainWindow):
         file_type = filters["file_type"] or (parsed["file_type"] if parsed else "")
 
         try:
-            if scope == "indexers":
-                rows, total = [], 0
-                self.posts_title.setText(
-                    "<b>Indexer search</b>" + (f" · {html.escape(query)}" if query else "")
-                )
-            else:
-                rows, total = self._fetch_posts(
-                    query, effective_query, category_mode, filters, min_size, max_size, max_age
-                )
+            rows, total, title, log = self._fetch_posts(
+                inputs, effective_query, min_size, max_size, max_age
+            )
         except sqlite3.Error as exc:
-            self._log(f"Could not load posts: {exc}")
-            return
+            return {"error": f"Could not load posts: {exc}"}
         headers = []
         for row in rows:
             header = {
@@ -1673,36 +1713,53 @@ class MainWindow(QMainWindow):
                 header["tag"] = ""
                 header["note"] = ""
             else:
-                header["group_name"] = self.current_group or ""
+                header["group_name"] = inputs["group"]
                 header["tag"] = row[11] if len(row) > 11 else ""
                 header["note"] = row[12] if len(row) > 12 else ""
             headers.append(header)
-        rules = self.config.get("junk_rules") or []
+        rules = inputs["junk_rules"]
         if filters["hide_junk"] and rules:
             headers = [header for header in headers if not junk.is_junk(header, rules)]
-        roots = None
-        threaded = self.threads_check.isChecked()
-        self.post_model.set_threaded(threaded)
+        threaded = inputs["threaded"]
         if threaded:
             roots = filter_thread_nodes(
-                build_thread_nodes(headers, self.current_group or ""),
+                build_thread_nodes(headers, inputs["group"]),
                 filters["hide_seen"],
             )
         else:
             roots = filter_post_nodes(
-                build_post_nodes(headers, self.current_group or ""),
+                build_post_nodes(headers, inputs["group"]),
                 file_type,
                 filters["min_completion"],
                 filters["hide_seen"],
             )
-        watched = watched_ids(self._server_key(), self.current_group or "")
+        watched = watched_ids(inputs["key"], inputs["group"])
         unread = self._mark_watched(roots, watched)
-        if self.watched_check.isChecked():
+        if inputs["watched_only"]:
             roots = [root for root in roots if root.watched]
+        return {
+            "title": title, "rows": rows, "total": total, "roots": roots,
+            "threaded": threaded, "unread": unread, "parsed": parsed, "log": log,
+        }
+
+    def _apply_post_view(self, inputs, view):
+        if view.get("error"):
+            self._log(view["error"])
+            return
+        if view.get("log"):
+            self._log(view["log"])
+        query = inputs["query"]
+        scope = inputs["scope"]
+        category_mode = inputs["category_mode"]
+        threaded = view["threaded"]
+        rows, total, parsed = view["rows"], view["total"], view["parsed"]
+        roots = view["roots"]
+        self.posts_title.setText(view["title"])
+        self.post_model.set_threaded(threaded)
         self.watched_check.blockSignals(True)
         self.watched_check.setText(
-            self.tr("Watched ({count})").format(count=unread)
-            if unread else self.tr("Watched")
+            self.tr("Watched ({count})").format(count=view["unread"])
+            if view["unread"] else self.tr("Watched")
         )
         self.watched_check.blockSignals(False)
         show_indexer = scope in ("all", "indexers") and bool(self.indexer_results) and (
@@ -1964,40 +2021,44 @@ class MainWindow(QMainWindow):
         if not self._finished_job("indexer_fetch_job"):
             return
 
-    def _fetch_posts(self, query, effective_query, category_mode, filters,
-                     min_size, max_size, max_age):
-        if category_mode:
-            self.posts_title.setText(f"<b>Category</b> · {html.escape(self.category_label)}")
-            return [], 0
-        scope = self._search_scope()
+    def _fetch_posts(self, inputs, effective_query, min_size, max_size, max_age):
+        """Query rows for the post list; returns (rows, total, title, log)."""
+        key = inputs["key"]
+        scope = inputs["scope"]
+        query = inputs["query"]
+        if inputs["category_mode"]:
+            return [], 0, f"<b>Category</b> · {html.escape(inputs['category_label'])}", ""
         group_name = ""
         group_names = None
         if scope == "subscribed":
-            group_names = [row[0] for row in self.subscribed_groups]
+            group_names = inputs["subscribed_groups"]
             if not group_names:
-                self.posts_title.setText("<b>Search</b> · no subscribed groups")
-                return [], 0
+                return [], 0, "<b>Search</b> · no subscribed groups", ""
         elif scope == "group":
-            group_name = self.current_group or ""
+            group_name = inputs["group"]
             if not group_name:
-                self.posts_title.setText("<b>Search</b> · no group selected")
-                return [], 0
+                return [], 0, "<b>Search</b> · no group selected", ""
         else:
-            group_name = self.search_group
+            group_name = inputs["search_group"]
+        if scope == "indexers":
+            return [], 0, (
+                "<b>Indexer search</b>" + (f" · {html.escape(query)}" if query else "")
+            ), ""
         if query:
-            if self.regex_check.isChecked():
+            log = ""
+            if inputs["regex"]:
                 try:
                     rows, total = search_headers_regex(
-                        self._server_key(), effective_query, self.post_load_limit,
+                        key, effective_query, inputs["limit"],
                         group_name, min_size, max_size, max_age,
                         group_names=group_names,
                     )
                 except ValueError as exc:
-                    self._log(str(exc))
+                    log = str(exc)
                     rows, total = [], 0
             else:
                 rows, total = search_headers(
-                    self._server_key(), effective_query, self.post_load_limit,
+                    key, effective_query, inputs["limit"],
                     group_name, min_size, max_size, max_age,
                     group_names=group_names,
                 )
@@ -2006,14 +2067,13 @@ class MainWindow(QMainWindow):
                 "group": f" · {group_name}",
                 "headers": " · cached headers",
             }.get(scope, "")
-            self.posts_title.setText(f"<b>Search</b> · {html.escape(query)}{html.escape(scope_label)}")
-            return dedupe_crossposts(rows), total
+            title = f"<b>Search</b> · {html.escape(query)}{html.escape(scope_label)}"
+            return dedupe_crossposts(rows), total, title, log
         rows, total = load_group_headers(
-            self._server_key(), self.current_group, self.post_load_limit,
-            filters["search_text"], min_size, max_size, max_age,
+            key, inputs["group"], inputs["limit"],
+            inputs["filters"]["search_text"], min_size, max_size, max_age,
         )
-        self.posts_title.setText(f"<b>Posts</b> · {html.escape(self.current_group or '')}")
-        return rows, total
+        return rows, total, f"<b>Posts</b> · {html.escape(inputs['group'])}", ""
 
     def _clear_post_filters(self):
         widgets = (

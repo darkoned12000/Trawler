@@ -1317,6 +1317,26 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(rows["<old>"], "superseded")
         self.assertEqual(rows["<new>"], "posted")
 
+    def test_async_post_reload_updates_the_model(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        self.win.post_search.setText("lone")
+        self.win._reload_posts_async()
+        self.assertTrue(process_until(self.app, lambda: self.win.post_model.rowCount() == 1))
+
+    def test_async_post_reload_drops_stale_results(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        with patch.object(self.win, "_run_background") as first_request:
+            self.win._reload_posts_async()
+        with patch.object(self.win, "_run_background") as second_request:
+            self.win._reload_posts_async()
+        with patch.object(self.win, "_apply_post_view") as apply_view:
+            first_request.call_args.args[1]("stale result")  # older generation
+            apply_view.assert_not_called()
+            second_request.call_args.args[1]("fresh result")
+            apply_view.assert_called_once()
+
     def test_watch_filter_and_next_unread(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
