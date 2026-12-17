@@ -18,6 +18,14 @@ class SafeFilenameTests(unittest.TestCase):
         self.assertEqual(safe_filename(""), "download.bin")
         self.assertEqual(safe_filename("..."), "download.bin")
 
+    def test_long_names_are_capped_in_bytes_and_keep_the_extension(self):
+        name = safe_filename("\u6f22" * 300 + ".nfo")
+        self.assertLessEqual(len(name.encode("utf-8")), 200)
+        self.assertTrue(name.endswith(".nfo"))
+        ascii_name = safe_filename("a" * 300 + ".bin")
+        self.assertEqual(len(ascii_name), 200)
+        self.assertTrue(ascii_name.endswith(".bin"))
+
 
 if __name__ == "__main__":
     unittest.main()

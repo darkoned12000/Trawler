@@ -12,7 +12,6 @@ import signal
 import struct
 import subprocess
 import uuid
-import zlib
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
@@ -315,14 +314,6 @@ def parse_sfv(path):
     return entries
 
 
-def crc32_file(path):
-    value = 0
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            value = zlib.crc32(block, value)
-    return value & 0xFFFFFFFF
-
-
 # --------------------------------------------------------------------------
 # Assembling obfuscated multipart sets
 # --------------------------------------------------------------------------
@@ -505,7 +496,7 @@ class PostProcessJob(QThread):
     def _terminate(process):
         try:
             os.killpg(process.pid, signal.SIGTERM)
-        except OSError:
+        except (AttributeError, OSError):  # no os.killpg on Windows
             try:
                 process.terminate()
             except OSError:
@@ -746,7 +737,7 @@ class PostProcessJob(QThread):
                 bad.append(f"{name} (missing)")
                 continue
             try:
-                actual = crc32_file(path)
+                actual = codec.crc32_file(path)
             except OSError as exc:
                 bad.append(f"{name} ({exc})")
                 continue

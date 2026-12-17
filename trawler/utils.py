@@ -99,6 +99,22 @@ WINDOWS_RESERVED_NAMES = {
 }
 
 
+MAX_FILENAME_BYTES = 200  # keeps us under the usual 255-byte NAME_MAX
+
+
+def _truncate_filename(name, limit=MAX_FILENAME_BYTES):
+    """Trim name to limit UTF-8 bytes, keeping its extension when possible."""
+    if len(name.encode("utf-8", "replace")) <= limit:
+        return name
+    suffix = Path(name).suffix
+    if len(suffix.encode("utf-8", "replace")) > 32:
+        suffix = ""
+    budget = limit - len(suffix.encode("utf-8", "replace"))
+    stem = name[: len(name) - len(suffix)] if suffix else name
+    stem = stem.encode("utf-8", "replace")[:budget].decode("utf-8", "ignore")
+    return (stem.rstrip(" .") + suffix) or "download.bin"
+
+
 def safe_filename(name):
     """Strip directories and characters that are unsafe in a file name."""
     name = (name or "").replace("\\", "/").split("/")[-1]
@@ -106,7 +122,7 @@ def safe_filename(name):
     # Windows refuses CON, NUL, AUX.par2, COM1.txt, ... regardless of extension.
     if name.split(".", 1)[0].upper() in WINDOWS_RESERVED_NAMES:
         name = "_" + name
-    return name[:200] or "download.bin"
+    return _truncate_filename(name) if name else "download.bin"
 
 
 def unique_path(directory, name):

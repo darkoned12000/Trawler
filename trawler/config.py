@@ -7,6 +7,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from . import secrets
+
 APP_TITLE = "Trawler"
 LEGACY_APP_NAME = "usenet-groups"
 
@@ -26,6 +28,8 @@ DATA_DIR = _xdg_base("XDG_DATA_HOME", ".local/share") / APP_NAME
 
 CONFIG_FILE = CONFIG_DIR / "config.json"
 PLUGIN_DIR = CONFIG_DIR / "plugins"
+ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
+LOGO_FILE = ASSETS_DIR / "Trawler_Logo.jpeg"
 TRANSLATIONS_DIR = Path(__file__).resolve().parent.parent / "translations"
 LAST_LOAD_ERROR = ""
 
@@ -76,6 +80,9 @@ DEFAULT_CONFIG = {
     "theme": "system",
     "preview_font_size": 9,
     "preview_wrap": True,
+    "junk_rules": [],
+    "hide_junk": True,
+    "pause_on_battery": False,
 }
 
 
@@ -94,7 +101,7 @@ def _normalise(loaded):
     merged["port"] = _as_int(merged.get("port"), 563, 1, 65535)
     merged["connections"] = _as_int(merged.get("connections"), 4, 1, 64)
     merged["api_port"] = _as_int(merged.get("api_port"), 8765, 1024, 65535)
-    for key in ("rss_feeds", "auto_rules", "indexers", "download_days", "servers"):
+    for key in ("rss_feeds", "auto_rules", "indexers", "download_days", "servers", "junk_rules"):
         if not isinstance(merged.get(key), list):
             merged[key] = []
     merged["servers"] = [
@@ -131,7 +138,7 @@ def load_config():
             detail = "it could not be moved aside"
         LAST_LOAD_ERROR = f"Your settings file was unreadable ({exc}); {detail} and defaults are used."
         return copy.deepcopy(DEFAULT_CONFIG)
-    return _normalise(loaded)
+    return _restore_passwords(_normalise(loaded))
 
 
 def _scrub_passwords(value):
@@ -146,12 +153,55 @@ def _scrub_passwords(value):
     return value
 
 
+def _credential_dicts(payload):
+    """The legacy top-level server mirror plus every server entry."""
+    yield payload
+    for entry in payload.get("servers") or []:
+        if isinstance(entry, dict):
+            yield entry
+
+
+def _stash_passwords(payload):
+    """Move remembered passwords into the keyring; returns the copy to save."""
+    payload = copy.deepcopy(payload)
+    for entry in _credential_dicts(payload):
+        password = entry.get("password")
+        if password and secrets.store_password(
+            entry.get("host", ""), entry.get("port", 563),
+            entry.get("username", ""), password,
+        ):
+            entry["password"] = ""
+    return payload
+
+
+def _restore_passwords(payload):
+    """Fill blank passwords back from the keyring where there is one."""
+    for entry in _credential_dicts(payload):
+        if entry.get("password") or not entry.get("host"):
+            continue
+        entry["password"] = secrets.load_password(
+            entry.get("host", ""), entry.get("port", 563), entry.get("username", "")
+        )
+    return payload
+
+
+def _forget_passwords(payload):
+    for entry in _credential_dicts(payload):
+        if entry.get("password"):
+            secrets.forget_password(
+                entry.get("host", ""), entry.get("port", 563), entry.get("username", "")
+            )
+
+
 def save_config(config):
     """Write the config atomically (mode 0600). Returns an error message or None."""
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         payload = dict(config)
-        if not payload.get("remember_password", True):
+        if payload.get("remember_password", True):
+            payload = _stash_passwords(payload)
+        else:
+            _forget_passwords(payload)
             payload = _scrub_passwords(payload)
         data = json.dumps(payload, indent=2)
         # Write a private temp file first, then swap it in: a crash can never

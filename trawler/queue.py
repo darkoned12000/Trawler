@@ -279,7 +279,18 @@ class QueueManager(QObject):
             self._schedule_waiting = False
             self._schedule_timer.stop()
             self._resume_schedule_paused()
-            queued = [item for item in self.items if item["status"] == "queued"]
+            now = time.time()
+            queued = [
+                item for item in self.items
+                if item["status"] == "queued"
+                and int(item.get("start_after") or 0) <= now
+            ]
+            if any(
+                item["status"] == "queued" and int(item.get("start_after") or 0) > now
+                for item in self.items
+            ):
+                # Some items are scheduled for later: wake up and re-check.
+                self._schedule_timer.start()
             if not queued:
                 return
             limit = max(1, int(config.primary_server(self.config).get("connections", 4)))
@@ -624,6 +635,17 @@ class QueueManager(QObject):
             item["pause_kind"] = "user"
             self.items_changed.emit()
 
+    def schedule_item(self, item_id, start_after):
+        """Start an item no earlier than ``start_after`` (epoch seconds, 0 = now)."""
+        item = self._item(item_id)
+        if item is None:
+            return
+        start_after = int(start_after or 0)
+        db.queue_update(item_id, start_after=start_after)
+        item["start_after"] = start_after
+        self.items_changed.emit()
+        self._maybe_start()
+
     def resume_item(self, item_id):
         item = self._item(item_id)
         if item is None or item["status"] != "paused":
@@ -721,8 +743,22 @@ class QueueManager(QObject):
 
     def set_priority(self, item_id, priority):
         db.queue_update(item_id, priority=int(priority))
-        self.reload()
+        item = self._item(item_id)
+        if item is not None:
+            item["priority"] = int(priority)
+            self._sort_items()
+            self.items_changed.emit()
         self._maybe_start()
+
+    def _sort_items(self):
+        """Keep the in-memory order identical to the queue query's ORDER BY."""
+        self.items.sort(
+            key=lambda entry: (
+                -int(entry.get("priority", 0)),
+                int(entry.get("position", 0)),
+                entry["id"],
+            )
+        )
 
     def move_item(self, item_id, delta):
         order = [item["id"] for item in self.items]
@@ -740,7 +776,12 @@ class QueueManager(QObject):
             return
         order.insert(target_index, order.pop(source_index))
         db.queue_set_positions(self.server, order)
-        self.reload()
+        for position, item_id in enumerate(order):
+            item = self._item(item_id)
+            if item is not None:
+                item["position"] = position
+        self._sort_items()
+        self.items_changed.emit()
 
     def clear_finished(self):
         finished = [

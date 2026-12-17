@@ -6,8 +6,22 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from trawler import config
+from trawler import config, secrets
 from tests.base import DatabaseTestCase
+
+
+class _FakeKeyring:
+    def __init__(self):
+        self.data = {}
+
+    def set_password(self, service, account, password):
+        self.data[(service, account)] = password
+
+    def get_password(self, service, account):
+        return self.data.get((service, account))
+
+    def delete_password(self, service, account):
+        self.data.pop((service, account), None)
 
 
 class ConfigTests(DatabaseTestCase):
@@ -27,6 +41,32 @@ class ConfigTests(DatabaseTestCase):
     def test_password_is_omitted_when_not_remembered(self):
         config.save_config({"password": "secret", "remember_password": False})
         self.assertEqual(json.loads(config.CONFIG_FILE.read_text())["password"], "")
+
+    def test_passwords_roundtrip_through_the_keyring(self):
+        backend = _FakeKeyring()
+        with patch.object(secrets, "_backend", return_value=backend):
+            config.save_config({
+                "host": "news.example.com", "port": 563, "username": "u",
+                "password": "secret", "remember_password": True,
+            })
+            saved = json.loads(config.CONFIG_FILE.read_text())
+            loaded = config.load_config()
+        self.assertEqual(saved["password"], "")
+        self.assertEqual(backend.data[("trawler", "news.example.com:563:u")], "secret")
+        self.assertEqual(loaded["password"], "secret")
+
+    def test_forgetting_a_password_clears_the_keyring(self):
+        backend = _FakeKeyring()
+        with patch.object(secrets, "_backend", return_value=backend):
+            config.save_config({
+                "host": "news.example.com", "port": 563, "username": "u",
+                "password": "secret", "remember_password": True,
+            })
+            config.save_config({
+                "host": "news.example.com", "port": 563, "username": "u",
+                "password": "secret", "remember_password": False,
+            })
+        self.assertEqual(backend.data, {})
 
 
 class LegacyMigrationTests(DatabaseTestCase):

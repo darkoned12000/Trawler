@@ -129,7 +129,7 @@ def db_connect():
     queue_columns = {row[1] for row in con.execute("PRAGMA table_info(queue)")}
     for column, decl in (("batch", "TEXT DEFAULT ''"), ("final_path", "TEXT DEFAULT ''"),
                          ("password", "TEXT DEFAULT ''"), ("pause_kind", "TEXT DEFAULT ''"),
-                         ("category", "TEXT DEFAULT ''")):
+                         ("category", "TEXT DEFAULT ''"), ("start_after", "INTEGER DEFAULT 0")):
         if column not in queue_columns:
             _add_column(con, "queue", column, decl)
     con.execute(
@@ -165,6 +165,27 @@ def db_connect():
         "created TEXT DEFAULT '')"
     )
     con.execute("CREATE INDEX IF NOT EXISTS idx_history_server ON history(server, id)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS post_drafts ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT DEFAULT '', groups TEXT DEFAULT '', "
+        "subject TEXT DEFAULT '', kind TEXT DEFAULT 'text', body TEXT DEFAULT '', "
+        "file TEXT DEFAULT '', part_size INTEGER DEFAULT 0, create_par2 INTEGER DEFAULT 0, "
+        "created TEXT DEFAULT '')"
+    )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS posted_articles ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT NOT NULL, message_id TEXT NOT NULL, "
+        "subject TEXT DEFAULT '', groups TEXT DEFAULT '', created TEXT DEFAULT '', "
+        "status TEXT DEFAULT 'posted')"
+    )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_posted_server ON posted_articles(server, id)"
+    )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS watched ("
+        "server TEXT NOT NULL, group_name TEXT NOT NULL, message_id TEXT NOT NULL, "
+        "created TEXT DEFAULT '', PRIMARY KEY(server, group_name, message_id))"
+    )
     con.execute(
         "CREATE TABLE IF NOT EXISTS wishlist ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT, name TEXT, group_name TEXT, "
@@ -446,13 +467,135 @@ def purge_group_headers(key, group_name):
     return count
 
 
+def cached_header_counts(key):
+    """[(group_name, cached_headers)] for one server, largest first."""
+    con = db_connect()
+    rows = con.execute(
+        "SELECT group_name, COUNT(*) FROM headers WHERE server = ? "
+        "GROUP BY group_name ORDER BY COUNT(*) DESC",
+        (key,),
+    ).fetchall()
+    con.close()
+    return rows
+
+
+def vacuum():
+    """Compact the database file and truncate the WAL."""
+    con = db_connect()
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("VACUUM")
+    finally:
+        con.close()
+
+
+# --------------------------------------------------------------------------
+# Post drafts and posted articles
+# --------------------------------------------------------------------------
+DRAFT_COLUMNS = (
+    "id", "name", "groups", "subject", "kind", "body", "file",
+    "part_size", "create_par2", "created",
+)
+
+
+def save_draft(name, groups, subject, kind, body, file="", part_size=0, create_par2=False):
+    con = db_connect()
+    with con:
+        cursor = con.execute(
+            "INSERT INTO post_drafts(name, groups, subject, kind, body, file, part_size, "
+            "create_par2, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                name, groups, subject, kind, body, file, int(part_size),
+                1 if create_par2 else 0, datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+    con.close()
+    return cursor.lastrowid
+
+
+def load_drafts():
+    con = db_connect()
+    rows = con.execute(
+        f"SELECT {', '.join(DRAFT_COLUMNS)} FROM post_drafts ORDER BY id DESC"
+    ).fetchall()
+    con.close()
+    return rows
+
+
+def delete_draft(draft_id):
+    con = db_connect()
+    with con:
+        con.execute("DELETE FROM post_drafts WHERE id = ?", (draft_id,))
+    con.close()
+
+
+def record_posted_articles(server, message_ids, subject, groups):
+    con = db_connect()
+    with con:
+        for message_id in message_ids:
+            con.execute(
+                "INSERT INTO posted_articles(server, message_id, subject, groups, created) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (server, message_id, subject, groups, datetime.now().isoformat(timespec="seconds")),
+            )
+    con.close()
+
+
+def posted_articles(server, limit=500):
+    con = db_connect()
+    rows = con.execute(
+        "SELECT id, message_id, subject, groups, created, status FROM posted_articles "
+        "WHERE server = ? ORDER BY id DESC LIMIT ?",
+        (server, limit),
+    ).fetchall()
+    con.close()
+    return rows
+
+
+def set_posted_status(server, message_id, status):
+    con = db_connect()
+    with con:
+        con.execute(
+            "UPDATE posted_articles SET status = ? WHERE server = ? AND message_id = ?",
+            (status, server, message_id),
+        )
+    con.close()
+
+
+def set_watched(key, group_name, message_id, watched=True):
+    con = db_connect()
+    with con:
+        if watched:
+            con.execute(
+                "INSERT OR REPLACE INTO watched(server, group_name, message_id, created) "
+                "VALUES (?, ?, ?, ?)",
+                (key, group_name, message_id, datetime.now().isoformat(timespec="seconds")),
+            )
+        else:
+            con.execute(
+                "DELETE FROM watched WHERE server = ? AND group_name = ? AND message_id = ?",
+                (key, group_name, message_id),
+            )
+    con.close()
+
+
+def watched_ids(key, group_name):
+    con = db_connect()
+    rows = con.execute(
+        "SELECT message_id FROM watched WHERE server = ? AND group_name = ?",
+        (key, group_name),
+    ).fetchall()
+    con.close()
+    return {row[0] for row in rows}
+
+
 # --------------------------------------------------------------------------
 # Download queue
 # --------------------------------------------------------------------------
 QUEUE_FIELDS = {
     "name", "temp_path", "final_dir", "expected_parts", "total_bytes",
     "priority", "position", "status", "error", "batch", "final_path",
-    "pause_kind", "category",
+    "pause_kind", "category", "start_after",
 }
 
 

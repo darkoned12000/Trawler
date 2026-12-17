@@ -172,6 +172,16 @@ class InfoViewer(QWidget):
             self.stack.setCurrentWidget(self.text)
             self.verify_btn.hide()
 
+    def clear(self):
+        """Reset to an empty text view."""
+        self._name = ""
+        self._raw = ""
+        self._entries = []
+        self.title.setText("")
+        self.text.clear()
+        self.stack.setCurrentWidget(self.text)
+        self.verify_btn.hide()
+
     def _fill_table(self, statuses=None):
         statuses = statuses or {}
         self.table.setRowCount(len(self._entries))
@@ -255,6 +265,7 @@ class InfoViewerDialog(QDialog):
                     break
             else:
                 self.viewer.set_verify_dir(str(path))
+                self.viewer.clear()
                 self.viewer.title.setText(
                     f"{path}: no NFO or checksum file found"
                 )

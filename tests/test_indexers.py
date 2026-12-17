@@ -90,6 +90,14 @@ class IndexerTests(unittest.TestCase):
         client = self.client()
         self.assertEqual(client.get_nzb("/getnzb/abc.nzb"), b"fake-nzb-bytes")
 
+    def test_check_reports_a_working_indexer(self):
+        self.assertIn("Connected", self.client().check())
+
+    def test_check_reports_connection_failure(self):
+        client = indexers.NewznabClient("Down", "http://127.0.0.1:1", "key")
+        with self.assertRaises(indexers.IndexerError):
+            client.check()
+
     def test_merge_dedupes_by_title_and_size(self):
         a = [{"title": "X", "size": 1}]
         b = [{"title": "x", "size": 1}, {"title": "Y", "size": 2}]

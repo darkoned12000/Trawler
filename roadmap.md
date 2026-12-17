@@ -280,7 +280,7 @@ remaining UI/UX work.
 - ✅ Posting and replying to text articles with identity management
 - ✅ Article caching so re-browsing a group is instant (SQLite, newest 500 articles)
 - ✅ Header compression (`XFEATURE COMPRESS GZIP` / `COMPRESS DEFLATE`) to speed up large header downloads
-- 💡 Kill-file / filters to hide spam posters or junk subjects, with a learning filter (right-click "junk" hides similar subjects or posters)
+- ✅ Kill-file / filters to hide spam posters or junk subjects, with a learning filter (right-click "Junk" hides a poster, a subject or similar subjects; scored rules with a manager dialog and a "Hide junk" toggle)
 - ✅ Poster profiles / reputation: everything a poster has posted, their typical completeness and your download history from them (cached posts; download history is not linked yet)
 - 🚧 Preview media while downloading (sequential download mode for video) – sequential downloading is a setting; the built-in player is not implemented
 - ✅ Thumbnail previews: fetch just the first part of an image or the first few MB of a video to show a preview before downloading the whole file (video frames use ffmpeg when installed)

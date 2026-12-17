@@ -396,5 +396,35 @@ class Phase8StorageTests(DatabaseTestCase):
         self.assertEqual(len(db.queue_parts(queue_id)), 2)
 
 
+class PostingStorageTests(DatabaseTestCase):
+    def test_drafts_roundtrip_and_delete(self):
+        draft_id = db.save_draft(
+            "My draft", "alt.test", "Subject", "text", "Body", "/tmp/f.bin", 750000, True,
+        )
+        rows = db.load_drafts()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], draft_id)
+        self.assertEqual(rows[0][3], "Subject")
+        self.assertEqual(rows[0][5], "Body")
+        self.assertEqual(rows[0][8], 1)
+        db.delete_draft(draft_id)
+        self.assertEqual(db.load_drafts(), [])
+
+    def test_posted_articles_roundtrip(self):
+        db.record_posted_articles(self.key, ["<a>", "<b>"], "Subject", "alt.test")
+        rows = db.posted_articles(self.key)
+        self.assertEqual([row[1] for row in rows], ["<b>", "<a>"])
+        self.assertEqual(rows[0][5], "posted")
+        db.set_posted_status(self.key, "<b>", "cancelled")
+        self.assertEqual(db.posted_articles(self.key)[0][5], "cancelled")
+
+
+    def test_watched_threads_roundtrip(self):
+        db.set_watched(self.key, "alt.test", "<a>")
+        self.assertEqual(db.watched_ids(self.key, "alt.test"), {"<a>"})
+        db.set_watched(self.key, "alt.test", "<a>", False)
+        self.assertEqual(db.watched_ids(self.key, "alt.test"), set())
+
+
 if __name__ == "__main__":
     unittest.main()

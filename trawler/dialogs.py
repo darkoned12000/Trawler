@@ -1,13 +1,25 @@
 """Settings, group directory and header fetch dialogs."""
 import html
+import json
 import re
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QLocale, QTime, Qt, Signal
-from PySide6.QtGui import QFont, QGuiApplication, QPalette
+from PySide6.QtCore import QDateTime, QLocale, QPointF, QTime, Qt, Signal
+from PySide6.QtGui import (
+    QAction,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QPainter,
+    QPalette,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -37,17 +49,62 @@ from PySide6.QtWidgets import (
 
 from . import config as app_config
 from .automation import WEEKDAYS
-from .db import delete_wishlist_item, find_newer_header, server_key, update_wishlist_health
-from .indexers import CATEGORIES as INDEXER_CATEGORIES
-from .jobs import AvailabilityJob, PortScanJob, ServerJob
+from .db import (
+    cached_header_counts,
+    delete_draft,
+    delete_wishlist_item,
+    find_newer_header,
+    load_drafts,
+    posted_articles,
+    purge_group_headers,
+    save_draft,
+    server_key,
+    set_posted_status,
+    update_wishlist_health,
+    vacuum,
+)
+from .indexers import CATEGORIES as INDEXER_CATEGORIES, NewznabClient
+from .jobs import AvailabilityJob, IndexerTestJob, PortScanJob, PostJob, ServerJob
 from .models import FILE_TYPE_FILTERS, PosterModel
 from .parsing import group_category, group_type
+from .posting import build_cancel_article
 from .postproc import find_tool
 from .utils import format_speed, human_size, redact_secrets
+
+
+def _eye_icon(colour):
+    """A small drawn eye (QLineEdit only displays actions that carry an icon)."""
+    pixmap = QPixmap(16, 16)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(colour, 1.6))
+    painter.drawEllipse(QPointF(8, 8), 7, 4.2)
+    painter.setBrush(colour)
+    painter.drawEllipse(QPointF(8, 8), 2.2, 2.2)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def add_reveal_action(field):
+    """Add a show/hide toggle to a password field."""
+    action = QAction(_eye_icon(field.palette().color(QPalette.Text)), "", field)
+    action.setCheckable(True)
+    action.setToolTip("Show password")
+
+    def _toggle(visible):
+        field.setEchoMode(QLineEdit.Normal if visible else QLineEdit.Password)
+        action.setToolTip("Hide password" if visible else "Show password")
+
+    action.toggled.connect(_toggle)
+    field.addAction(action, QLineEdit.TrailingPosition)
+    return action
+
 
 class ServerSettingsDialog(QDialog):
     activity = Signal(str)        # forwarded to the main activity console
     groups_downloaded = Signal()  # the group list was refreshed
+    saved = Signal(dict)          # settings were saved without closing the dialog
 
     def __init__(self, config, theme, parent=None):
         super().__init__(parent)
@@ -57,6 +114,7 @@ class ServerSettingsDialog(QDialog):
         self.config = dict(config)
         self.job = None
         self.port_job = None
+        self.indexer_job = None
         root = QVBoxLayout(self)
         body = QHBoxLayout()
         self.section_list = QListWidget()
@@ -78,9 +136,17 @@ class ServerSettingsDialog(QDialog):
         server_buttons = QHBoxLayout()
         self.server_add_btn = QPushButton("Add server")
         self.server_remove_btn = QPushButton("Remove server")
+        self.server_up_btn = QPushButton("↑")
+        self.server_up_btn.setToolTip("Move up (the first server is the primary)")
+        self.server_up_btn.setMaximumWidth(32)
+        self.server_down_btn = QPushButton("↓")
+        self.server_down_btn.setToolTip("Move down")
+        self.server_down_btn.setMaximumWidth(32)
         self.server_apply_btn = QPushButton("Apply changes")
         server_buttons.addWidget(self.server_add_btn)
         server_buttons.addWidget(self.server_remove_btn)
+        server_buttons.addWidget(self.server_up_btn)
+        server_buttons.addWidget(self.server_down_btn)
         server_buttons.addWidget(self.server_apply_btn)
         server_buttons.addStretch(1)
         server_layout.addLayout(server_buttons)
@@ -94,11 +160,12 @@ class ServerSettingsDialog(QDialog):
         self.port.setRange(1, 65535)
         self.use_ssl = QCheckBox("Use SSL/TLS")
         self.connections = QSpinBox()
-        self.connections.setRange(1, 16)
+        self.connections.setRange(1, 64)
         self.connections.setSuffix(" connections")
         self.username = QLineEdit()
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.Password)
+        self.password_reveal = add_reveal_action(self.password)
         self.remember_password = QCheckBox("Remember password on this computer")
         self.remember_password.setChecked(bool(self.config.get("remember_password", True)))
         self.priority = QSpinBox()
@@ -117,8 +184,10 @@ class ServerSettingsDialog(QDialog):
         self.proxy_username = QLineEdit()
         self.proxy_password = QLineEdit()
         self.proxy_password.setEchoMode(QLineEdit.Password)
+        self.proxy_password_reveal = add_reveal_action(self.proxy_password)
         password_note = QLabel(
-            "Stored in the config file (0600) until keyring support arrives."
+            "Stored in the system keyring when available, otherwise in the "
+            "config file (0600)."
         )
         password_note.setWordWrap(True)
         password_note.setObjectName("mutedHint")
@@ -153,7 +222,7 @@ class ServerSettingsDialog(QDialog):
         server_layout.addWidget(self.server_status)
         self.server_entries = []
         self._load_servers(self.config)
-        self._add_section("Servers", server_page)
+        self._add_section(self.tr("Servers"), server_page)
 
         downloads_page = QWidget()
         downloads_form = QFormLayout(downloads_page)
@@ -193,9 +262,15 @@ class ServerSettingsDialog(QDialog):
         )
         self.nntp_compression.setChecked(bool(self.config.get("nntp_compression", True)))
         downloads_form.addRow("", self.nntp_compression)
-        self._add_section("Downloads", downloads_page)
+        self.pause_on_battery = QCheckBox("Pause downloads while on battery power")
+        self.pause_on_battery.setChecked(bool(self.config.get("pause_on_battery", False)))
+        downloads_form.addRow("", self.pause_on_battery)
+        self.maintain_db_btn = QPushButton("Maintain database…")
+        downloads_form.addRow("", self.maintain_db_btn)
+        self._add_section(self.tr("Downloads"), downloads_page)
         self.download_browse.clicked.connect(self._choose_download_dir)
         self.watch_browse.clicked.connect(lambda: self._choose_folder(self.nzb_watch_folder))
+        self.maintain_db_btn.clicked.connect(self._open_database_maintenance)
 
         bandwidth_page = QWidget()
         bandwidth_form = QFormLayout(bandwidth_page)
@@ -248,7 +323,7 @@ class ServerSettingsDialog(QDialog):
         )
         quota_note.setWordWrap(True)
         bandwidth_form.addRow(quota_note)
-        self._add_section("Bandwidth", bandwidth_page)
+        self._add_section(self.tr("Bandwidth"), bandwidth_page)
 
         post_page = QWidget()
         post_form = QFormLayout(post_page)
@@ -296,7 +371,7 @@ class ServerSettingsDialog(QDialog):
         tools_label = QLabel(f"External tools – {tools}")
         tools_label.setWordWrap(True)
         post_form.addRow(tools_label)
-        self._add_section("Post-processing", post_page)
+        self._add_section(self.tr("Post-processing"), post_page)
         self.category_browse.clicked.connect(lambda: self._choose_folder(self.category_folder))
         self.script_browse.clicked.connect(self._choose_script)
 
@@ -311,25 +386,37 @@ class ServerSettingsDialog(QDialog):
         self.indexer_key = QLineEdit()
         self.indexer_key.setEchoMode(QLineEdit.Password)
         self.indexer_key.setPlaceholderText("API key")
+        self.indexer_key_reveal = add_reveal_action(self.indexer_key)
         self.indexer_add = QPushButton("Add indexer")
+        self.indexer_apply = QPushButton("Apply changes")
         self.indexer_remove = QPushButton("Remove selected")
+        self.indexer_test = QPushButton("Test connection")
+        self.indexer_status = QLabel("")
+        self.indexer_status.setObjectName("mutedHint")
+        self.indexer_status.setWordWrap(True)
         indexers_form.addRow("Configured", self.indexer_list)
         indexers_form.addRow("Name", self.indexer_name)
         indexers_form.addRow("URL", self.indexer_url)
         indexers_form.addRow("API key", self.indexer_key)
         indexer_actions = QHBoxLayout()
         indexer_actions.addWidget(self.indexer_add)
+        indexer_actions.addWidget(self.indexer_apply)
         indexer_actions.addWidget(self.indexer_remove)
+        indexer_actions.addWidget(self.indexer_test)
         indexer_actions.addStretch(1)
         indexers_form.addRow("", indexer_actions)
+        indexers_form.addRow(self.indexer_status)
         indexers_note = QLabel(
             "Newznab-compatible indexers. Press Enter in the global search box to query them."
         )
         indexers_note.setWordWrap(True)
         indexers_form.addRow(indexers_note)
-        self._add_section("Indexers", indexers_page)
+        self._add_section(self.tr("Indexers"), indexers_page)
         self.indexer_add.clicked.connect(self._add_indexer)
+        self.indexer_apply.clicked.connect(self._apply_indexer)
         self.indexer_remove.clicked.connect(self._remove_indexer)
+        self.indexer_test.clicked.connect(self._test_indexer)
+        self.indexer_list.currentRowChanged.connect(self._show_indexer)
         self._refresh_indexer_list()
 
         appearance_page = QWidget()
@@ -348,11 +435,22 @@ class ServerSettingsDialog(QDialog):
             self.language.addItem(label, code)
         language_index = self.language.findData(self.config.get("language", ""))
         self.language.setCurrentIndex(max(0, language_index))
-        appearance_form.addRow("Language", self.language)
-        language_note = QLabel("Language changes take effect after restarting Trawler.")
-        language_note.setWordWrap(True)
-        language_note.setObjectName("mutedHint")
-        appearance_form.addRow("", language_note)
+        self._language_baseline = self.config.get("language", "") or ""
+        self.language_note = QLabel(
+            "⚠ <b>You must restart Trawler for your language change to take effect.</b>"
+        )
+        self.language_note.setWordWrap(True)
+        self.language_note.setTextFormat(Qt.RichText)
+        self.language_note.setStyleSheet("color: #d9534f;")
+        language_row = QWidget()
+        language_layout = QVBoxLayout(language_row)
+        language_layout.setContentsMargins(0, 0, 0, 0)
+        language_layout.setSpacing(2)
+        language_layout.addWidget(self.language)
+        language_layout.addWidget(self.language_note)
+        appearance_form.addRow("Language", language_row)
+        self.language.currentIndexChanged.connect(self._update_language_note)
+        self._update_language_note()
         self.notifications_enabled = QCheckBox("Desktop notifications for finished downloads and errors")
         self.notifications_enabled.setChecked(bool(self.config.get("notifications_enabled", True)))
         appearance_form.addRow("", self.notifications_enabled)
@@ -389,9 +487,9 @@ class ServerSettingsDialog(QDialog):
         note = QLabel("Theme changes apply immediately when you save these settings.")
         note.setWordWrap(True)
         appearance_form.addRow(note)
-        self._add_section("RSS Feeds", self._build_rss_page())
-        self._add_section("Automation", self._build_automation_page())
-        self._add_section("Interface", appearance_page)
+        self._add_section(self.tr("RSS Feeds"), self._build_rss_page())
+        self._add_section(self.tr("Automation"), self._build_automation_page())
+        self._add_section(self.tr("Interface"), appearance_page)
         self.section_list.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.section_list.setCurrentRow(0)
         for page in self._pages:
@@ -401,7 +499,9 @@ class ServerSettingsDialog(QDialog):
                 page_layout.setSpacing(10)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
+        self.save_btn = buttons.button(QDialogButtonBox.Save)
+        self.cancel_btn = buttons.button(QDialogButtonBox.Cancel)
+        self.save_btn.clicked.connect(self._save)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
         self.test_btn.clicked.connect(lambda: self._run_job("test"))
@@ -411,12 +511,79 @@ class ServerSettingsDialog(QDialog):
         self.server_list.currentRowChanged.connect(self._show_server)
         self.server_add_btn.clicked.connect(self._add_server)
         self.server_remove_btn.clicked.connect(self._remove_server)
+        self.server_up_btn.clicked.connect(lambda: self._move_server(-1))
+        self.server_down_btn.clicked.connect(lambda: self._move_server(1))
         self.server_apply_btn.clicked.connect(self._apply_server)
         self.proxy_type.currentIndexChanged.connect(self._proxy_toggled)
         self.speed_limit_enabled.toggled.connect(self.speed_limit_kb.setEnabled)
         self.speed_limit_kb.setEnabled(self.speed_limit_enabled.isChecked())
         self.schedule_enabled.toggled.connect(self._schedule_toggled)
         self._schedule_toggled(self.schedule_enabled.isChecked())
+        self._dirty = False
+        self.save_btn.setObjectName("primaryBtn")
+        # Qt caches a widget's stylesheet match: re-polish after the name change.
+        self.save_btn.style().unpolish(self.save_btn)
+        self.save_btn.style().polish(self.save_btn)
+        self.save_btn.setEnabled(False)
+        self.cancel_btn.setText(self.tr("Close"))
+        self._baseline = self._snapshot()
+        self._track_changes()
+
+    def _update_language_note(self, *_):
+        changed = (self.language.currentData() or "") != self._language_baseline
+        self.language_note.setVisible(changed)
+
+    def _track_changes(self):
+        """Re-evaluate the dirty state whenever any control changes."""
+        for widget in self.findChildren(QWidget):
+            for name in (
+                "textChanged", "valueChanged", "currentIndexChanged",
+                "stateChanged", "toggled", "itemChanged",
+            ):
+                signal = getattr(widget, name, None)
+                if signal is None or not hasattr(signal, "connect"):
+                    continue
+                try:
+                    signal.connect(self._mark_dirty)
+                except (TypeError, RuntimeError):
+                    continue
+            model = widget.model() if hasattr(widget, "model") else None
+            if model is None:
+                continue
+            for name in ("rowsInserted", "rowsRemoved", "dataChanged"):
+                signal = getattr(model, name, None)
+                if signal is None:
+                    continue
+                try:
+                    signal.connect(self._mark_dirty)
+                except (TypeError, RuntimeError):
+                    continue
+
+    def _snapshot(self):
+        """The current settings, as a comparable string."""
+        return json.dumps(self.get_config(), sort_keys=True, default=str)
+
+    def _mark_dirty(self, *_args):
+        self._set_dirty(self._snapshot() != self._baseline)
+
+    def _set_dirty(self, dirty):
+        if dirty == self._dirty:
+            return
+        self._dirty = dirty
+        self.save_btn.setEnabled(dirty)
+        self.cancel_btn.setText(self.tr("Cancel") if dirty else self.tr("Close"))
+        self.save_btn.setToolTip(
+            "You have unsaved changes" if dirty else "Save your changes"
+        )
+
+    def _save(self):
+        """Apply the settings but keep the dialog open."""
+        settings = self.get_config()
+        self._baseline = json.dumps(settings, sort_keys=True, default=str)
+        self._language_baseline = self.language.currentData() or ""
+        self._update_language_note()
+        self._set_dirty(False)
+        self.saved.emit(settings)
 
     def _schedule_toggled(self, checked):
         for widget in (self.day_limit_kb, self.night_limit_kb, self.night_start, self.night_end):
@@ -671,11 +838,19 @@ class ServerSettingsDialog(QDialog):
 
     def _remove_rss_entry(self):
         row = self.rss_list.currentRow()
-        if row < 0 or len(self.rss_entries) <= 1:
+        if row < 0:
             return
         del self.rss_entries[row]
         self._refresh_rss_list()
-        self.rss_list.setCurrentRow(min(row, len(self.rss_entries) - 1))
+        if self.rss_entries:
+            self.rss_list.setCurrentRow(min(row, len(self.rss_entries) - 1))
+        else:
+            for widget in (self.rss_name, self.rss_url, self.rss_include, self.rss_exclude):
+                widget.clear()
+            self.rss_min_size.setValue(0)
+            self.rss_max_size.setValue(0)
+            self.rss_category.setCurrentIndex(0)
+            self.rss_enabled.setChecked(True)
 
     def _refresh_auto_rules(self):
         self.auto_rule_list.blockSignals(True)
@@ -760,6 +935,8 @@ class ServerSettingsDialog(QDialog):
     # -- server list -------------------------------------------------------
     def _load_servers(self, config):
         self.server_entries = [dict(entry) for entry in app_config.server_entries(config)]
+        # The list order is the priority order: the first row is the primary.
+        self.server_entries.sort(key=lambda entry: int(entry.get("priority", 0)))
         self.server_list.blockSignals(True)
         self.server_list.clear()
         for entry in self.server_entries:
@@ -866,11 +1043,27 @@ class ServerSettingsDialog(QDialog):
         self.server_list.setCurrentRow(len(self.server_entries) - 1)
         self._show_server(len(self.server_entries) - 1)
 
+    def _move_server(self, delta):
+        self._commit_server()
+        row = self.server_list.currentRow()
+        target = row + delta
+        if row < 0 or not 0 <= target < len(self.server_entries):
+            return
+        entries = self.server_entries
+        entries[row], entries[target] = entries[target], entries[row]
+        for index, entry in enumerate(entries):
+            entry["priority"] = index
+        self._load_servers({"servers": entries})
+        self.server_list.setCurrentRow(target)
+        self._show_server(target)
+
     def _remove_server(self):
         row = self.server_list.currentRow()
         if row < 0 or len(self.server_entries) <= 1:
             return
         del self.server_entries[row]
+        for index, entry in enumerate(self.server_entries):
+            entry["priority"] = index
         self._load_servers({"servers": self.server_entries})
 
     def _scan_ports(self):
@@ -942,16 +1135,91 @@ class ServerSettingsDialog(QDialog):
         self.indexer_url.clear()
         self.indexer_key.clear()
 
+    def _show_indexer(self, row):
+        if row < 0 or row >= len(self.indexer_entries):
+            return
+        entry = self.indexer_entries[row]
+        widgets = (self.indexer_name, self.indexer_url, self.indexer_key)
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.indexer_name.setText(entry.get("name", ""))
+        self.indexer_url.setText(entry.get("url", ""))
+        self.indexer_key.setText(entry.get("api_key", ""))
+        for widget in widgets:
+            widget.blockSignals(False)
+
+    def _apply_indexer(self):
+        row = self.indexer_list.currentRow()
+        if row < 0 or row >= len(self.indexer_entries):
+            return
+        url = self.indexer_url.text().strip()
+        if not url:
+            QMessageBox.warning(self, "Indexer", "Enter the indexer URL first.")
+            return
+        self.indexer_entries[row] = {
+            "name": self.indexer_name.text().strip() or url,
+            "url": url,
+            "api_key": self.indexer_key.text().strip(),
+        }
+        self._refresh_indexer_list()
+        self.indexer_list.setCurrentRow(row)
+
+    def _test_indexer(self):
+        url = self.indexer_url.text().strip()
+        if not url:
+            QMessageBox.warning(self, "Indexer", "Enter the indexer URL first.")
+            return
+        if self.indexer_job is not None and self.indexer_job.isRunning():
+            return
+        client = NewznabClient(
+            self.indexer_name.text().strip() or url,
+            url,
+            self.indexer_key.text().strip(),
+        )
+        self.indexer_test.setEnabled(False)
+        self.indexer_status.setText(
+            f"<b>Connecting to {html.escape(client.name)}…</b>"
+        )
+        self.indexer_job = IndexerTestJob(client, self)
+        self.indexer_job.succeeded.connect(self._indexer_test_done)
+        self.indexer_job.failed.connect(self._indexer_test_failed)
+        self.indexer_job.finished.connect(self._indexer_test_finished)
+        self.indexer_job.start()
+
+    def _indexer_test_done(self, message):
+        self.indexer_status.setText(
+            f'<span style="color: #3f9b55; font-weight: 600;">'
+            f"{html.escape(message)}</span>"
+        )
+
+    def _indexer_test_failed(self, message):
+        self.indexer_status.setText(
+            f'<span style="color: #c0392b; font-weight: 600;">'
+            f"{html.escape(message)}</span>"
+        )
+
+    def _indexer_test_finished(self):
+        self.indexer_test.setEnabled(True)
+
     def _remove_indexer(self):
         row = self.indexer_list.currentRow()
         if row >= 0:
             del self.indexer_entries[row]
             self._refresh_indexer_list()
+            for widget in (self.indexer_name, self.indexer_url, self.indexer_key):
+                widget.clear()
 
     def _refresh_indexer_list(self):
         self.indexer_list.clear()
         for entry in self.indexer_entries:
             self.indexer_list.addItem(f"{entry['name']} | {entry['url']}")
+
+    def _open_database_maintenance(self):
+        primary = app_config.primary_server(self.config)
+        key = server_key(primary.get("host", ""), int(primary.get("port", 563)))
+        dialog = DatabaseMaintenanceDialog(key, self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def get_config(self):
         self._commit_server()
@@ -986,6 +1254,7 @@ class ServerSettingsDialog(QDialog):
             "nzb_watch_folder": self.nzb_watch_folder.text().strip(),
             "nntp_compression": self.nntp_compression.isChecked(),
             "sequential_download": self.sequential_download.isChecked(),
+            "pause_on_battery": self.pause_on_battery.isChecked(),
             "par2_verify": self.par2_verify.isChecked(),
             "auto_extract": self.auto_extract.isChecked(),
             "delete_after_extract": self.delete_after_extract.isChecked(),
@@ -1061,12 +1330,30 @@ class ServerSettingsDialog(QDialog):
         if self.port_job is not None and self.port_job.isRunning():
             self.server_status.setText("Wait for the port scan to finish.")
             return
+        if self.indexer_job is not None and self.indexer_job.isRunning():
+            self.indexer_status.setText("Wait for the indexer test to finish.")
+            return
         super().accept()
 
     def reject(self):
         if self.job and self.job.isRunning():
             QMessageBox.information(self, "Request in progress", "Wait for the server request to finish before closing Settings.")
             return
+        if self.indexer_job is not None and self.indexer_job.isRunning():
+            self.indexer_status.setText("Wait for the indexer test to finish.")
+            return
+        if self._dirty and self.isVisible():
+            answer = QMessageBox.question(
+                self,
+                "Unsaved changes",
+                "You have unsaved changes. Save them before closing?",
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+                QMessageBox.Save,
+            )
+            if answer == QMessageBox.Cancel:
+                return
+            if answer == QMessageBox.Save:
+                self._save()
         super().reject()
 
     def _job_failed(self, message):
@@ -1373,6 +1660,211 @@ class ShortcutDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class JunkRulesDialog(QDialog):
+    """Manage the kill-file rules that hide or score posts."""
+
+    KINDS = (
+        ("Poster contains", "author"),
+        ("Subject contains", "subject"),
+        ("Similar subject", "subject_key"),
+    )
+
+    def __init__(self, rules, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Junk rules")
+        self.resize(680, 460)
+        self.rule_data = [dict(rule) for rule in rules]
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Posts whose total score is negative are hidden while "
+            "\u201cHide junk\u201d is on. Negative scores hide, positive scores rescue."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.rule_list = QListWidget()
+        layout.addWidget(self.rule_list, 1)
+        form = QFormLayout()
+        self.kind = QComboBox()
+        for label, value in self.KINDS:
+            self.kind.addItem(label, value)
+        self.pattern = QLineEdit()
+        self.score = QSpinBox()
+        self.score.setRange(-1000, 1000)
+        self.score.setValue(-100)
+        self.enabled = QCheckBox("Enabled")
+        self.enabled.setChecked(True)
+        form.addRow("Match", self.kind)
+        form.addRow("Pattern", self.pattern)
+        form.addRow("Score", self.score)
+        form.addRow("", self.enabled)
+        layout.addLayout(form)
+        actions = QHBoxLayout()
+        self.add_btn = QPushButton("Add rule")
+        self.apply_btn = QPushButton("Apply changes")
+        self.remove_btn = QPushButton("Remove selected")
+        actions.addWidget(self.add_btn)
+        actions.addWidget(self.apply_btn)
+        actions.addWidget(self.remove_btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.rule_list.currentRowChanged.connect(self._show_rule)
+        self.add_btn.clicked.connect(self._add_rule)
+        self.apply_btn.clicked.connect(self._apply_rule)
+        self.remove_btn.clicked.connect(self._remove_rule)
+        self._refresh()
+
+    def rules(self):
+        return [dict(rule) for rule in self.rule_data]
+
+    def _label(self, rule):
+        kind = dict((value, label) for label, value in self.KINDS).get(
+            rule.get("kind"), rule.get("kind", "")
+        )
+        state = "" if rule.get("enabled", True) else " (disabled)"
+        return f"{kind}: {rule.get('pattern', '')}  [{int(rule.get('score', 0) or 0)}]{state}"
+
+    def _refresh(self):
+        self.rule_list.blockSignals(True)
+        self.rule_list.clear()
+        for rule in self.rule_data:
+            self.rule_list.addItem(self._label(rule))
+        self.rule_list.blockSignals(False)
+
+    def _show_rule(self, row):
+        if row < 0 or row >= len(self.rule_data):
+            return
+        rule = self.rule_data[row]
+        index = self.kind.findData(rule.get("kind", "author"))
+        self.kind.setCurrentIndex(max(0, index))
+        self.pattern.setText(rule.get("pattern", ""))
+        self.score.setValue(int(rule.get("score", 0) or 0))
+        self.enabled.setChecked(bool(rule.get("enabled", True)))
+
+    def _form_rule(self):
+        return {
+            "kind": self.kind.currentData(),
+            "pattern": self.pattern.text().strip(),
+            "score": self.score.value(),
+            "enabled": self.enabled.isChecked(),
+        }
+
+    def _add_rule(self):
+        rule = self._form_rule()
+        if not rule["pattern"]:
+            QMessageBox.warning(self, "Junk rule", "Enter a pattern first.")
+            return
+        self.rule_data.append(rule)
+        self._refresh()
+        self.rule_list.setCurrentRow(len(self.rule_data) - 1)
+
+    def _apply_rule(self):
+        row = self.rule_list.currentRow()
+        if row < 0 or row >= len(self.rule_data):
+            return
+        rule = self._form_rule()
+        if not rule["pattern"]:
+            QMessageBox.warning(self, "Junk rule", "Enter a pattern first.")
+            return
+        self.rule_data[row] = rule
+        self._refresh()
+        self.rule_list.setCurrentRow(row)
+
+    def _remove_rule(self):
+        row = self.rule_list.currentRow()
+        if row >= 0:
+            del self.rule_data[row]
+            self._refresh()
+
+
+class DatabaseMaintenanceDialog(QDialog):
+    """Purge cached headers per group and compact the database."""
+
+    def __init__(self, key, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Database maintenance")
+        self.resize(560, 420)
+        self.key = key
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Cached headers make browsing fast but the database grows with every "
+            "group you fetch. Purging a group deletes its cached headers and "
+            "reading state; compacting reclaims the freed space."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(["Group", "Cached headers"])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        layout.addWidget(self.table, 1)
+        actions = QHBoxLayout()
+        self.purge_btn = QPushButton("Purge selected")
+        self.vacuum_btn = QPushButton("Compact database")
+        self.refresh_btn = QPushButton("Refresh")
+        actions.addWidget(self.purge_btn)
+        actions.addWidget(self.vacuum_btn)
+        actions.addWidget(self.refresh_btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        self.status = QLabel("")
+        self.status.setObjectName("mutedHint")
+        layout.addWidget(self.status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.purge_btn.clicked.connect(self._purge_selected)
+        self.vacuum_btn.clicked.connect(self._vacuum)
+        self.refresh_btn.clicked.connect(self._refresh)
+        self._refresh()
+
+    def _refresh(self):
+        rows = cached_header_counts(self.key)
+        self.table.setRowCount(len(rows))
+        for row, (group, count) in enumerate(rows):
+            self.table.setItem(row, 0, QTableWidgetItem(group))
+            self.table.setItem(row, 1, QTableWidgetItem(f"{count:,}"))
+        total = sum(count for _group, count in rows)
+        self.status.setText(
+            f"{len(rows)} group(s), {total:,} cached header(s) for {self.key}."
+        )
+
+    def _purge_selected(self):
+        groups = {
+            self.table.item(index.row(), 0).text()
+            for index in self.table.selectionModel().selectedRows()
+        }
+        if not groups:
+            QMessageBox.information(self, "Purge headers", "Select one or more groups first.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Purge headers",
+            f"Delete the cached headers of {len(groups)} group(s)? "
+            "They can be fetched again from the server.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        removed = sum(purge_group_headers(self.key, group) for group in sorted(groups))
+        self._refresh()
+        self.status.setText(
+            f"Purged {removed:,} header(s) - use Compact database to reclaim the space."
+        )
+
+    def _vacuum(self):
+        vacuum()
+        self._refresh()
+        self.status.setText("Database compacted.")
+
+
 PROVIDER_PRESETS = [
     ("Custom", "", 563, True, 4),
     ("Eweka", "news.eweka.nl", 563, True, 4),
@@ -1392,6 +1884,15 @@ class FirstRunDialog(QDialog):
         self.setMinimumWidth(560)
         self.job = None
         layout = QVBoxLayout(self)
+        logo = QLabel()
+        logo.setAlignment(Qt.AlignCenter)
+        if app_config.LOGO_FILE.exists():
+            logo.setPixmap(
+                QPixmap(str(app_config.LOGO_FILE)).scaledToHeight(
+                    64, Qt.SmoothTransformation
+                )
+            )
+        layout.addWidget(logo)
         intro = QLabel(
             "Connect to your Usenet provider to get started. These details are "
             "in your provider's welcome email or account page."
@@ -1414,7 +1915,7 @@ class FirstRunDialog(QDialog):
         self.use_ssl = QCheckBox("Use SSL/TLS")
         self.use_ssl.setChecked(bool(config_data.get("ssl", True)))
         self.connections = QSpinBox()
-        self.connections.setRange(1, 16)
+        self.connections.setRange(1, 64)
         self.connections.setValue(int(config_data.get("connections", 4)))
         self.username = QLineEdit(config_data.get("username", ""))
         self.password = QLineEdit(config_data.get("password", ""))
@@ -2046,6 +2547,7 @@ class PostComposer(QWidget):
     def __init__(self, config_data, default_group="", parent=None):
         super().__init__(parent)
         self.reply_references = ""
+        self.supersedes = ""
         identity = config_data.get("posting_identity") or {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -2095,11 +2597,20 @@ class PostComposer(QWidget):
         self.remember = QCheckBox("Remember my name and email")
         self.remember.setChecked(True)
         layout.addWidget(self.remember)
+        draft_row = QHBoxLayout()
+        self.save_draft_btn = QPushButton("Save draft")
+        self.drafts_btn = QPushButton("Drafts…")
+        draft_row.addWidget(self.save_draft_btn)
+        draft_row.addWidget(self.drafts_btn)
+        draft_row.addStretch(1)
+        layout.addLayout(draft_row)
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.kind.currentIndexChanged.connect(self._kind_changed)
         self.file_browse.clicked.connect(self._choose_file)
+        self.save_draft_btn.clicked.connect(self._save_draft)
+        self.drafts_btn.clicked.connect(self._open_drafts)
         self._kind_changed()
 
     def set_default_group(self, group):
@@ -2134,6 +2645,7 @@ class PostComposer(QWidget):
             "part_size": self.part_size.value() * 1024,
             "create_par2": self.create_par2.isChecked(),
             "references": self.reply_references,
+            "supersedes": self.supersedes,
         }
 
     def validate(self):
@@ -2153,7 +2665,258 @@ class PostComposer(QWidget):
         self.file_path.clear()
         self.kind.setCurrentIndex(0)
         self.reply_references = ""
+        self.supersedes = ""
         self.status.clear()
+
+    def _save_draft(self):
+        post = self.get_post()
+        draft_id = save_draft(
+            post["subject"] or "Untitled draft",
+            ", ".join(post["groups"]),
+            post["subject"],
+            post["kind"],
+            post["body"],
+            post["file"],
+            post["part_size"],
+            post["create_par2"],
+        )
+        self.status.setText(f"Draft saved (#{draft_id}).")
+
+    def _open_drafts(self):
+        dialog = DraftsDialog(self)
+        if dialog.exec() != QDialog.Accepted or dialog.selected is None:
+            return
+        draft = dialog.selected
+        self.groups.setText(draft[2] or "")
+        self.subject.setText(draft[3] or "")
+        index = self.kind.findData(draft[4] or "text")
+        self.kind.setCurrentIndex(max(0, index))
+        self.body.setPlainText(draft[5] or "")
+        self.file_path.setText(draft[6] or "")
+        if draft[7]:
+            self.part_size.setValue(max(100, int(draft[7]) // 1024))
+        self.create_par2.setChecked(bool(draft[8]))
+        self.status.setText(f"Loaded draft {draft[1]!r}.")
+
+
+class StartAfterDialog(QDialog):
+    """Pick the earliest time a queued item may start."""
+
+    def __init__(self, start_after=0, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Start after")
+        self.setMinimumWidth(360)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.when = QDateTimeEdit()
+        self.when.setCalendarPopup(True)
+        self.when.setDisplayFormat("yyyy-MM-dd HH:mm")
+        base = start_after or int(datetime.now().timestamp()) + 3600
+        self.when.setDateTime(QDateTime.fromSecsSinceEpoch(int(base)))
+        form.addRow("Start no earlier than", self.when)
+        layout.addLayout(form)
+        self.clear_btn = QPushButton("Start immediately")
+        layout.addWidget(self.clear_btn)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.clear_btn.clicked.connect(self._clear)
+
+    def _clear(self):
+        self.when.setDateTime(QDateTime.fromSecsSinceEpoch(int(datetime.now().timestamp())))
+        self.accept()
+
+    def timestamp(self):
+        return int(self.when.dateTime().toSecsSinceEpoch())
+
+
+class DraftsDialog(QDialog):
+    """Pick a saved draft to restore into the composer."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Drafts")
+        self.resize(640, 380)
+        self.selected = None
+        self.rows = []
+        layout = QVBoxLayout(self)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Subject", "Groups", "Type", "Saved"])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for column in (1, 2, 3):
+            self.table.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeToContents
+            )
+        layout.addWidget(self.table, 1)
+        actions = QHBoxLayout()
+        self.open_btn = QPushButton("Open")
+        self.delete_btn = QPushButton("Delete")
+        actions.addWidget(self.open_btn)
+        actions.addWidget(self.delete_btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.open_btn.clicked.connect(self._open)
+        self.delete_btn.clicked.connect(self._delete)
+        self.table.doubleClicked.connect(self._open)
+        self._reload()
+
+    def _reload(self):
+        self.rows = load_drafts()
+        self.table.setRowCount(len(self.rows))
+        for row, draft in enumerate(self.rows):
+            _id, name, groups, subject, kind, _body, _file, _part, _par2, created = draft
+            values = (subject or name, groups, "File" if kind == "file" else "Text", created)
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(str(value or "")))
+
+    def _open(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(self.rows):
+            self.selected = self.rows[row]
+            self.accept()
+
+    def _delete(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(self.rows):
+            delete_draft(self.rows[row][0])
+            self._reload()
+
+
+class PostedArticlesDialog(QDialog):
+    """Your posted articles, with cancel and supersede actions."""
+
+    supersede_requested = Signal(str, str, str)  # message-ID, subject, groups
+
+    def __init__(self, config_data, server, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Posted articles")
+        self.resize(720, 420)
+        self.config = config_data
+        self.server = server
+        self.identity = config_data.get("posting_identity") or {}
+        self.rows = []
+        self.job = None
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Cancelling posts a cancel control message. Many servers ignore it, and "
+            "articles that already propagated usually stay available."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Date", "Subject", "Groups", "Status"])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        for column in (0, 2, 3):
+            self.table.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeToContents
+            )
+        layout.addWidget(self.table, 1)
+        actions = QHBoxLayout()
+        self.cancel_btn = QPushButton("Cancel selected")
+        self.supersede_btn = QPushButton("Supersede selected")
+        actions.addWidget(self.cancel_btn)
+        actions.addWidget(self.supersede_btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        self.status = QLabel("")
+        self.status.setObjectName("mutedHint")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.cancel_btn.clicked.connect(self._cancel_selected)
+        self.supersede_btn.clicked.connect(self._supersede_selected)
+        self._reload()
+
+    def _reload(self):
+        self.rows = posted_articles(self.server)
+        self.table.setRowCount(len(self.rows))
+        for row, entry in enumerate(self.rows):
+            _id, message_id, subject, groups, created, status = entry
+            values = (created, subject or message_id, groups, status)
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(str(value or "")))
+
+    def _cancel_selected(self):
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self.rows):
+            return
+        entry = self.rows[row]
+        message_id, subject, groups, status = entry[1], entry[2], entry[3], entry[5]
+        if status != "posted":
+            QMessageBox.information(self, "Cancel", "That article is already cancelled.")
+            return
+        if not self.identity.get("email"):
+            QMessageBox.warning(
+                self, "Cancel",
+                "Set your posting identity first (post an article with your name "
+                "and email, or configure it in Settings).",
+            )
+            return
+        answer = QMessageBox.question(
+            self, "Cancel article",
+            f"Cancel {subject or message_id!r}?\n\n"
+            "This posts a cancel control message; servers may ignore it.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        group_list = [group.strip() for group in (groups or "").split(",") if group.strip()]
+        msgid, article = build_cancel_article(self.identity, message_id, group_list)
+        self.job = PostJob(dict(self.config), [(msgid, article)], self)
+        self.job.succeeded.connect(
+            lambda message: self._cancel_done(message_id, message)
+        )
+        self.job.failed.connect(self._cancel_failed)
+        self.job.finished.connect(self._job_finished)
+        self.cancel_btn.setEnabled(False)
+        self.status.setText("Sending the cancel message…")
+        self.job.start()
+
+    def _cancel_done(self, message_id, message):
+        set_posted_status(self.server, message_id, "cancelled")
+        self._reload()
+        self.status.setText(message + " Servers may still keep the article.")
+
+    def _supersede_selected(self):
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self.rows):
+            return
+        entry = self.rows[row]
+        message_id, subject, groups, status = entry[1], entry[2], entry[3], entry[5]
+        if status != "posted":
+            QMessageBox.information(self, "Supersede", "That article is already cancelled.")
+            return
+        self.accept()
+        self.supersede_requested.emit(message_id, subject or "", groups or "")
+
+    def _cancel_failed(self, message):
+        self.status.setText(f"Cancel failed: {message}")
+        QMessageBox.warning(self, "Cancel failed", message)
+
+    def _job_finished(self):
+        self.job = None
+        self.cancel_btn.setEnabled(True)
+
+    def reject(self):
+        if self.job is not None and self.job.isRunning():
+            QMessageBox.information(
+                self, "Request in progress", "Wait for the cancel message to finish."
+            )
+            return
+        super().reject()
 
 
 class PostDialog(QDialog):

@@ -3,7 +3,8 @@ import sys
 import urllib.error
 import urllib.request
 
-from PySide6.QtCore import QLocale, QTranslator
+from PySide6.QtCore import QLibraryInfo, QLocale, QTranslator
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from . import config, nzb
@@ -63,6 +64,9 @@ def main(argv=None):
     app.setStyle("Fusion")
     app.setApplicationName(config.APP_TITLE)
     app.setApplicationDisplayName(config.APP_TITLE)
+    if config.LOGO_FILE.exists():
+        # Application-wide: the main window, dialogs and message boxes all use it.
+        app.setWindowIcon(QIcon(str(config.LOGO_FILE)))
     translator = QTranslator(app)
     language = config.load_config().get("language", "")
     locale = QLocale(language) if language else QLocale.system()
@@ -73,6 +77,16 @@ def main(argv=None):
         for candidate in candidates:
             if translator.load(f"trawler_{candidate}", str(config.TRANSLATIONS_DIR)):
                 app.installTranslator(translator)
+                break
+        # Qt's own strings (standard buttons, file dialog, ...) come from
+        # qtbase_<locale>.qm, shipped by the distribution's Qt translations.
+        qt_translator = QTranslator(app)
+        for candidate in candidates:
+            if qt_translator.load(
+                f"qtbase_{candidate}",
+                QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath),
+            ):
+                app.installTranslator(qt_translator)
                 break
     window = MainWindow()
     window.show()

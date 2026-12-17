@@ -4,7 +4,7 @@ import time
 import unittest
 from pathlib import Path
 
-from trawler import bandwidth, config, db
+from trawler import bandwidth, config, db, secrets
 
 _APP = None
 
@@ -42,10 +42,14 @@ class DatabaseTestCase(unittest.TestCase):
         config.CONFIG_DIR = root / "config"
         config.CONFIG_FILE = config.CONFIG_DIR / "config.json"
         self.key = db.server_key("news.example.com", 563)
+        # Never touch the developer's real keyring from a test.
+        self._saved_secrets_backend = secrets._backend
+        secrets._backend = lambda: None
 
     def tearDown(self):
         bandwidth.limiter.set_rate(0)
         bandwidth.meter.take()
+        secrets._backend = self._saved_secrets_backend
         config.DATA_DIR, config.CONFIG_DIR, config.CONFIG_FILE = self._saved_paths
         self._tmp.cleanup()
 

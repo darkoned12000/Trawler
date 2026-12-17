@@ -18,6 +18,138 @@ from . import db
 # NZB uploads are small; refuse anything bigger than this.
 MAX_BODY = 50 * 1024 * 1024
 
+# A small, mobile-friendly dashboard served at "/" (no data of its own; the
+# JSON endpoints behind it still require the API token).
+WEB_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trawler</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f5f6f8; --card: #ffffff; --text: #1c222b;
+          --muted: #6b7280; --accent: #2f6fb3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #171a20; --card: #20242b; --text: #e7eaf0; --muted: #8a8f98;
+            --accent: #6aa9e9; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: var(--bg);
+         color: var(--text); }
+  header { display: flex; align-items: baseline; gap: 10px; padding: 14px 16px; }
+  header h1 { font-size: 20px; margin: 0; }
+  #server { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  main { padding: 0 16px 24px; display: grid; gap: 14px; max-width: 760px;
+         margin: 0 auto; }
+  .card { background: var(--card); border-radius: 10px; padding: 14px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+           gap: 10px; }
+  .stat b { display: block; font-size: 22px; }
+  .stat span { color: var(--muted); font-size: 13px; }
+  .buttons { display: flex; gap: 10px; flex-wrap: wrap; }
+  button { flex: 1 1 140px; min-height: 46px; border: 0; border-radius: 8px;
+           background: var(--accent); color: #fff; font-size: 16px;
+           font-weight: 600; }
+  button.secondary { background: transparent; color: var(--accent);
+                     border: 1px solid var(--accent); }
+  h2 { font-size: 15px; margin: 0 0 8px; color: var(--muted);
+       text-transform: uppercase; letter-spacing: .04em; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { padding: 10px 0; border-top: 1px solid rgba(127,127,127,.2); }
+  li:first-child { border-top: 0; }
+  .row { display: flex; justify-content: space-between; gap: 10px; }
+  .name { overflow-wrap: anywhere; }
+  .meta { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .bar { height: 6px; border-radius: 3px; background: rgba(127,127,127,.25);
+         margin-top: 6px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--accent); }
+  #message { color: var(--muted); min-height: 1.5em; margin: 0; }
+</style>
+</head>
+<body>
+<header><h1>Trawler</h1><span id="server"></span></header>
+<main>
+  <section class="card"><div class="stats" id="stats"></div></section>
+  <section class="buttons">
+    <button id="pause">Pause</button>
+    <button id="resume" class="secondary">Resume</button>
+  </section>
+  <p id="message"></p>
+  <section class="card">
+    <h2>Queue</h2>
+    <ul id="queue"><li>Loading&hellip;</li></ul>
+  </section>
+</main>
+<script>
+const token = localStorage.getItem("trawler-token") || "";
+function headers() { return token ? { "X-Api-Token": token } : {}; }
+function askToken() {
+  const value = prompt("API token (from Trawler's config):", token);
+  if (value !== null) { localStorage.setItem("trawler-token", value.trim());
+                       location.reload(); }
+}
+async function get(path) {
+  const response = await fetch(path, { headers: headers() });
+  if (response.status === 403) { askToken(); throw new Error("token"); }
+  return response.json();
+}
+async function post(path) {
+  const response = await fetch(path, { method: "POST", headers: headers() });
+  if (response.status === 403) { askToken(); return; }
+  refresh();
+}
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+async function refresh() {
+  try {
+    const status = await get("/status");
+    document.getElementById("server").textContent = status.server;
+    const stats = document.getElementById("stats");
+    stats.replaceChildren();
+    for (const [label, value] of [["Items", status.items], ["Queued", status.queued],
+                                  ["Paused", status.paused]]) {
+      const box = element("div", "stat");
+      box.append(element("b", "", String(value)), element("span", "", label));
+      stats.append(box);
+    }
+    const queue = await get("/queue");
+    const list = document.getElementById("queue");
+    list.replaceChildren();
+    const slots = queue.queue.slots;
+    if (!slots.length) list.append(element("li", "", "Nothing in the queue."));
+    for (const slot of slots) {
+      const item = element("li");
+      const row = element("div", "row");
+      row.append(element("span", "name", slot.filename),
+                 element("span", "meta", slot.status + " \\u00b7 " + slot.percentage + "%"));
+      item.append(row);
+      const bar = element("div", "bar");
+      const fill = element("div");
+      fill.style.width = slot.percentage + "%";
+      bar.append(fill);
+      item.append(bar);
+      list.append(item);
+    }
+    document.getElementById("message").textContent =
+      status.active ? "Downloading: " + status.active : "";
+  } catch (error) {
+    if (error.message !== "token")
+      document.getElementById("message").textContent = "Trawler is not reachable.";
+  }
+}
+document.getElementById("pause").addEventListener("click", () => post("/pause"));
+document.getElementById("resume").addEventListener("click", () => post("/resume"));
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
+"""
+
 
 class ApiServer(QObject):
     """A tiny JSON API over 127.0.0.1.
@@ -146,11 +278,15 @@ class ApiServer(QObject):
 
         class Handler(BaseHTTPRequestHandler):
             def _local_request(self):
-                """Reject browser cross-origin requests and non-local hosts."""
-                if self.headers.get("Origin"):
-                    return False
+                """Reject non-local hosts and foreign browser origins."""
                 host = (self.headers.get("Host") or "").split(":")[0].strip("[]")
-                return host in ("127.0.0.1", "localhost", "::1", "")
+                if host not in ("127.0.0.1", "localhost", "::1", ""):
+                    return False
+                origin = self.headers.get("Origin")
+                if origin:
+                    origin_host = urllib.parse.urlparse(origin).hostname
+                    return origin_host in ("127.0.0.1", "localhost", "::1")
+                return True
 
             def _authorised(self):
                 if not self._local_request():
@@ -165,6 +301,9 @@ class ApiServer(QObject):
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path.rstrip("/") in ("/api", "/sabnzbd/api"):
                     self._sab(parsed, b"")
+                    return
+                if parsed.path in ("/", "/web", "/index.html"):
+                    self._html(WEB_PAGE)
                     return
                 if not self._authorised():
                     self._json({"error": "forbidden"}, 403)
@@ -282,6 +421,14 @@ class ApiServer(QObject):
                 data = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _html(self, page, status=200):
+                data = page.encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)

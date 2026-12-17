@@ -2,6 +2,7 @@
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 
 
 class RateLimiter:
@@ -84,6 +85,17 @@ def is_night(now, night_start, night_end):
 def parse_clock(value):
     hour, minute = str(value).split(":")[:2]
     return datetime(2000, 1, 1, int(hour), int(minute)).time()
+
+
+def on_battery(power_supply="/sys/class/power_supply"):
+    """True when the machine is running from a battery (Linux sysfs)."""
+    try:
+        for status in Path(power_supply).glob("BAT*/status"):
+            if status.read_text().strip().lower() == "discharging":
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def effective_limit_kb(config, now=None):

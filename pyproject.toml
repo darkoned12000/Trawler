@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 fast = ["sabctools"]
+security = ["keyring", "cryptography"]
 
 [project.scripts]
 trawler = "trawler.main:main"

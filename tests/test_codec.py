@@ -7,6 +7,34 @@ from trawler import codec
 from tests.nntp_server import uu_encode, yenc_encode
 
 
+class HtmlSanitizerTests(unittest.TestCase):
+    def test_keeps_simple_formatting(self):
+        cleaned = codec.sanitize_html("<p>Hello <b>world</b></p><ul><li>x</li></ul>")
+        self.assertIn("<p>", cleaned)
+        self.assertIn("<b>world</b>", cleaned)
+        self.assertIn("<li>", cleaned)
+
+    def test_self_closing_link_is_closed(self):
+        cleaned = codec.sanitize_html('<a href="https://x.example"/> after <b>bold</b>')
+        self.assertIn('href="https://x.example"></a>', cleaned)
+        self.assertIn("<b>bold</b>", cleaned)
+
+    def test_drops_active_content_and_attributes(self):
+        cleaned = codec.sanitize_html(
+            "<script>alert(1)</script><style>p{}</style>"
+            '<img src="http://x/y.png" onerror="alert(1)">'
+            '<a href="javascript:alert(1)">bad</a>'
+            '<a href="https://ok.example">ok</a>'
+        )
+        self.assertNotIn("script", cleaned)
+        self.assertNotIn("alert", cleaned)
+        self.assertNotIn("img", cleaned)
+        self.assertNotIn("javascript", cleaned)
+        self.assertIn('href="https://ok.example"', cleaned)
+        self.assertIn("bad", cleaned)
+        self.assertIn("ok", cleaned)
+
+
 class YencTests(unittest.TestCase):
     def test_single_part_roundtrip_covers_escapes(self):
         data = bytes(range(256)) * 4
@@ -78,6 +106,14 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(decoded["encoding"], "uu")
         self.assertEqual(decoded["name"], "hello.txt")
         self.assertEqual(decoded["data"], data)
+
+    def test_uu_decode_after_a_banner(self):
+        data = b"\xff\xd8\xff" + b"JPEG" * 40
+        body = b"BEGIN --- CUT HERE ---\n" + uu_encode(data, "pic.jpg")
+        self.assertEqual(codec.decode_body(body)["encoding"], "uu")
+        preview = codec.preview_article(message_from_bytes(b"\r\n"), body)
+        self.assertEqual(preview["detected"], "JPEG image")
+        self.assertEqual(preview["image_bytes"], data)
 
     def test_mime_base64_decode(self):
         data = bytes(range(100))

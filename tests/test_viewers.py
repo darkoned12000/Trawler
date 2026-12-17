@@ -96,6 +96,18 @@ class InfoViewerTests(QtTestCase):
             dialog.load(folder)
             self.assertIs(dialog.viewer.stack.currentWidget(), dialog.viewer.table)
 
+    def test_dialog_clears_stale_content_when_a_folder_has_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "readme.nfo"
+            path.write_text("hello")
+            dialog = viewers.InfoViewerDialog(path)
+            empty = folder / "empty"
+            empty.mkdir()
+            dialog.load(empty)
+            self.assertEqual(dialog.viewer.text.toPlainText(), "")
+            self.assertIn("no NFO or checksum file found", dialog.viewer.title.text())
+
 
 if __name__ == "__main__":
     unittest.main()

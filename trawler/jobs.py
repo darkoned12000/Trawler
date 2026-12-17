@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import socket
+import ssl
 import sqlite3
 import threading
 import time
@@ -126,7 +127,7 @@ class HeaderFetchJob(QThread):
         if client and client.sock:
             try:
                 client.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
+            except (OSError, ValueError, ssl.SSLError):
                 pass
 
     def run(self):
@@ -267,6 +268,7 @@ class ArticleFetchJob(QThread):
     progress = Signal(str)
     succeeded = Signal(str, str)   # message_id, text
     raw_ready = Signal(str, bytes)  # message_id, raw body (for NFO/checksum viewers)
+    html_ready = Signal(str, str)   # message_id, sanitized HTML body
     image_ready = Signal(str, QImage)
     failed = Signal(str, str)      # message_id, message
 
@@ -284,7 +286,7 @@ class ArticleFetchJob(QThread):
         if client and client.sock:
             try:
                 client.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
+            except (OSError, ValueError, ssl.SSLError):
                 pass
 
     @staticmethod
@@ -319,6 +321,8 @@ class ArticleFetchJob(QThread):
             self.raw_ready.emit(self.message_id, body)
             preview = codec.preview_article(headers, body)
             self.succeeded.emit(self.message_id, codec.format_preview(preview))
+            if preview.get("html"):
+                self.html_ready.emit(self.message_id, codec.sanitize_html(preview["html"]))
             image_bytes = preview.get("image_bytes")
             if image_bytes:
                 image = QImage.fromData(image_bytes)
@@ -363,7 +367,7 @@ class AvailabilityJob(QThread):
         if client and client.sock:
             try:
                 client.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
+            except (OSError, ValueError, ssl.SSLError):
                 pass
 
     def run(self):
@@ -1019,6 +1023,24 @@ class IndexerFetchJob(QThread):
             self.failed.emit(f"Unexpected error: {exc}")
 
 
+class IndexerTestJob(QThread):
+    """Checks that an indexer answers and accepts the API key."""
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, client, parent=None):
+        super().__init__(parent)
+        self.client = client
+
+    def run(self):
+        try:
+            self.succeeded.emit(self.client.check())
+        except IndexerError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:
+            self.failed.emit(f"Unexpected error: {exc}")
+
+
 class PortScanJob(QThread):
     """Tries the usual NNTP ports on a host to help when one is blocked."""
     result = Signal(int, bool, str)   # port, reachable, message
@@ -1141,6 +1163,7 @@ class WebhookJob(QThread):
 class PostJob(QThread):
     """Posts a list of composed articles over one connection."""
     progress = Signal(int, int, str)
+    posted = Signal(list)     # message-IDs that made it to the server
     succeeded = Signal(str)
     failed = Signal(str)
     cancelled = Signal(str)
@@ -1158,7 +1181,7 @@ class PostJob(QThread):
         if client and client.sock:
             try:
                 client.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
+            except (OSError, ValueError, ssl.SSLError):
                 pass
 
     def run(self):
@@ -1196,4 +1219,7 @@ class PostJob(QThread):
         except Exception as exc:  # keep the UI alive no matter what
             self.failed.emit(f"Unexpected error: {exc}")
         finally:
+            # Report what made it to the server even when the job failed later.
+            if posted:
+                self.posted.emit([msgid for msgid, _article in self.articles[:posted]])
             client.quit()

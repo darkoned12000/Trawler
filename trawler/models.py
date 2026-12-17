@@ -1,5 +1,7 @@
 """Qt item models and the grouped/threaded post tree."""
 import re
+import time
+from datetime import datetime
 
 from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QMimeData, QModelIndex, Qt, Signal
 from PySide6.QtGui import QColor, QFont
@@ -279,7 +281,7 @@ class PostNode:
     __slots__ = (
         "kind", "parent", "children", "parts", "name", "author", "group",
         "declared_total", "collection_key", "collection_total", "row", "payload",
-        "health_value",
+        "health_value", "watched",
     )
 
     def __init__(self, kind, name="", author="", group=""):
@@ -296,6 +298,7 @@ class PostNode:
         self.row = 0
         self.payload = None
         self.health_value = -1  # sampled availability %, -1 = not checked
+        self.watched = False
 
     @property
     def cached_parts(self):
@@ -611,7 +614,7 @@ class PostTreeModel(QAbstractItemModel):
         return None
 
     def _text(self, node, column):
-        star = "★ " if node.bookmarked else ""
+        star = ("★ " if node.bookmarked else "") + ("⚑ " if node.watched else "")
         if node.kind == "indexer":
             if column == 0:
                 return star + node.name
@@ -788,6 +791,9 @@ class QueueModel(QAbstractTableModel):
                 return format_duration(item.get("eta", 0))
             if column == 5:
                 status = item["status"].capitalize()
+                start_after = int(item.get("start_after") or 0)
+                if item["status"] == "queued" and start_after > time.time():
+                    status = "Scheduled " + datetime.fromtimestamp(start_after).strftime("%H:%M")
                 if item["missing_parts"]:
                     status += f" · {item['missing_parts']:,} missing"
                 return status
@@ -808,7 +814,14 @@ class QueueModel(QAbstractTableModel):
                 "user": "Paused by you",
                 "schedule": "Waiting for the download window",
             }.get(item.get("pause_kind") or "")
-            return reason or item.get("error") or item.get("temp_path") or item["name"]
+            start_after = int(item.get("start_after") or 0)
+            if reason:
+                return reason
+            if item["status"] == "queued" and start_after > time.time():
+                return "Starts no earlier than " + datetime.fromtimestamp(
+                    start_after
+                ).strftime("%Y-%m-%d %H:%M")
+            return item.get("error") or item.get("temp_path") or item["name"]
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):

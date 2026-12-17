@@ -134,6 +134,8 @@ def _proxy_tunnel(sock, proxy, host, port):
     if method == 0x02:
         user = username.encode()
         secret = password.encode()
+        if len(user) > 255 or len(secret) > 255:
+            raise NNTPError("The SOCKS5 proxy username or password is too long (255 bytes).")
         sock.sendall(b"\x01" + bytes([len(user)]) + user + bytes([len(secret)]) + secret)
         _version, status = _recv_exact(sock, 2)
         if status != 0:
@@ -148,6 +150,8 @@ def _proxy_tunnel(sock, proxy, host, port):
             address = b"\x04" + socket.inet_pton(socket.AF_INET6, host)
         except OSError:
             encoded = host.encode()
+            if len(encoded) > 255:
+                raise NNTPError("The server address is too long for the SOCKS5 proxy.")
             address = b"\x03" + bytes([len(encoded)]) + encoded
     sock.sendall(b"\x05\x01\x00" + address + int(port).to_bytes(2, "big"))
     _version, status, _reserved, address_type = _recv_exact(sock, 4)
@@ -446,7 +450,15 @@ class NNTPClient:
 
     def _read_more_raw(self):
         """More bytes from the server, exactly as sent."""
-        return self.rfile.read1(65536)
+        data = self.rfile.read1(65536)
+        if data:
+            # Account for actual wire bytes (compressed when compression is
+            # on), once per socket chunk instead of once per decoded line.
+            bandwidth.limiter.consume(len(data))
+            bandwidth.meter.add(len(data))
+            if self.on_bytes is not None:
+                self.on_bytes(len(data))
+        return data
 
     def _read_more(self):
         """More bytes from the server, decompressed when compression is on."""
@@ -506,12 +518,6 @@ class NNTPClient:
             and ((head[0] << 8) + head[1]) % 31 == 0
         )
 
-    def _account_line(self, line):
-        bandwidth.limiter.consume(len(line))
-        bandwidth.meter.add(len(line))
-        if self.on_bytes is not None:
-            self.on_bytes(len(line))
-
     def _raw_lines(self):
         """Yield raw byte lines of a multi-line response until the lone '.'.
 
@@ -545,7 +551,6 @@ class NNTPClient:
                     return
                 if line.startswith(b".."):
                     line = line[1:]
-                self._account_line(line)
                 yield line
             if offset:
                 self._pending = pending[offset:]
@@ -605,7 +610,6 @@ class NNTPClient:
                     return
                 if line.startswith(b".."):
                     line = line[1:]
-                self._account_line(line)
                 yield line
             if inflate.eof:
                 # The plain terminator follows the compressed block.

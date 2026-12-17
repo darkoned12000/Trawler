@@ -16,9 +16,15 @@ not care which encoding a post used:
 import base64
 import binascii
 import quopri
+import re
 import zlib
 from email import policy
 from email.parser import BytesParser
+from html import escape
+from html.parser import HTMLParser
+
+# A uuencoded section can start after a banner ("CUT HERE", signatures, ...).
+UU_BEGIN_RE = re.compile(rb"(?m)^begin [0-7]{3} ")
 
 # yEnc adds 42 to every byte; a translate table does that at C speed.
 _YENC_TABLE = bytes((value - 42) & 0xFF for value in range(256))
@@ -258,7 +264,7 @@ def decode_body(body):
     """Pick a decoder from the body alone (used by BODY fetches)."""
     if b"=ybegin" in body[:2048]:
         return decode_yenc(body)
-    if body.lstrip().startswith(b"begin "):
+    if UU_BEGIN_RE.search(body):
         return decode_uu(body)
     if looks_base64(body):
         return decode_base64(body)
@@ -272,7 +278,7 @@ def decode_article(headers, body):
     transfer = (headers.get("Content-Transfer-Encoding") or "").strip().lower()
     if transfer == "base64":
         return decode_base64(body)
-    if body.lstrip().startswith(b"begin "):
+    if UU_BEGIN_RE.search(body):
         return decode_uu(body)
     return _raw_result(body)
 
@@ -371,7 +377,7 @@ def _mime_preview(headers, body):
         )
     except Exception:
         return None
-    texts, images, attachments = [], [], []
+    texts, htmls, images, attachments = [], [], [], []
     for part in message.walk():
         if part.is_multipart():
             continue
@@ -389,6 +395,8 @@ def _mime_preview(headers, body):
                 )
             if isinstance(text, str) and text.strip():
                 texts.append(text)
+                if kind == "text/html":
+                    htmls.append(text)
         elif kind.startswith("image/"):
             images.append((part.get_filename() or kind, payload))
         elif payload:
@@ -399,6 +407,8 @@ def _mime_preview(headers, body):
         "kind": "text",
         "text": "\n\n".join(texts) or "(This post contains no text.)",
     }
+    if htmls:
+        preview["html"] = "\n<hr>\n".join(htmls)
     notes = []
     for name, data in images:
         if len(data) <= MAX_PREVIEW_MEDIA:
@@ -438,7 +448,7 @@ def preview_article(headers, body):
             "part": 0, "total": 0, "size": decoded["size"],
             "data_size": len(decoded["data"]), "detected": sniff_type(decoded["data"]),
         }, decoded["data"])
-    if body.lstrip().startswith(b"begin "):
+    if UU_BEGIN_RE.search(body):
         decoded = decode_uu(body)
         return _with_media({
             "kind": "binary", "encoding": "uuencode", "name": decoded["name"],
@@ -462,7 +472,74 @@ def preview_article(headers, body):
             text = body.decode("cp437")
         except UnicodeDecodeError:
             text = body.decode("utf-8", "replace")
-    return {"kind": "text", "text": text.replace("\r\n", "\n")}
+    return {"kind": "text", "text": text.replace("\r\n", "\n"),
+            **({"html": text} if (headers.get_content_type() or "").lower() == "text/html" else {})}
+
+
+_ALLOWED_TAGS = frozenset({
+    "p", "br", "hr", "b", "strong", "i", "em", "u", "s", "strike", "del",
+    "ins", "ul", "ol", "li", "blockquote", "pre", "code", "tt", "h1", "h2",
+    "h3", "h4", "h5", "h6", "a", "div", "span", "sup", "sub", "dl", "dt",
+    "dd", "table", "thead", "tbody", "tr", "td", "th",
+})
+
+_SKIPPED_TAGS = frozenset({"script", "style", "head", "title", "iframe", "object", "embed"})
+
+
+class _HtmlSanitizer(HTMLParser):
+    """Keep a readable subset of the markup and drop everything active."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self._skip = 0
+        self._open_links = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _SKIPPED_TAGS:
+            self._skip += 1
+            return
+        if tag not in _ALLOWED_TAGS:
+            return
+        if tag == "a":
+            href = (dict(attrs).get("href") or "").strip()
+            if href.lower().startswith(("http://", "https://", "mailto:")):
+                self.parts.append(f'<a href="{escape(href)}">')
+                self._open_links += 1
+            return
+        self.parts.append(f"<{tag}>")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag == "a":
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag in _SKIPPED_TAGS:
+            self._skip = max(0, self._skip - 1)
+            return
+        if tag == "a":
+            if self._open_links:
+                self._open_links -= 1
+                self.parts.append("</a>")
+            return
+        if tag in _ALLOWED_TAGS:
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(escape(data, quote=False))
+
+
+def sanitize_html(text):
+    """A conservative HTML subset for previews: no scripts, styles or media."""
+    parser = _HtmlSanitizer()
+    try:
+        parser.feed(text or "")
+        parser.close()
+    except Exception:
+        return escape(text or "")
+    return "".join(parser.parts)
 
 
 def format_preview(preview):

@@ -72,15 +72,20 @@ def _crlf(text):
     return str(text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
 
 
-def build_text_article(identity, subject, body, groups, msgid=None, references=""):
+def build_text_article(identity, subject, body, groups, msgid=None, references="",
+                       supersedes=""):
     """Return (message-ID, article bytes) for a plain-text post."""
     msgid = msgid or new_message_id(identity_domain(identity))
+    extra = {
+        "Content-Type": 'text/plain; charset="utf-8"',
+        "Content-Transfer-Encoding": "8bit",
+    }
+    if supersedes:
+        # The replacement is a normal article; Supersedes tells the server
+        # (and readers) that it replaces the old one.
+        extra["Supersedes"] = _clean_header(supersedes)
     headers = article_headers(
-        identity, subject, groups, msgid, references=references,
-        extra={
-            "Content-Type": 'text/plain; charset="utf-8"',
-            "Content-Transfer-Encoding": "8bit",
-        },
+        identity, subject, groups, msgid, references=references, extra=extra
     )
     return msgid, ("\r\n".join(headers) + "\r\n\r\n" + _crlf(body)).encode("utf-8")
 
@@ -134,3 +139,26 @@ def nzb_entries(identity, subject, groups, articles, filename):
             for number, (msgid, article) in enumerate(articles, 1)
         ],
     }
+
+
+def build_cancel_article(identity, target_msgid, groups, reason=""):
+    """Return (message-ID, article bytes) for a cancel control message.
+
+    Servers are free to ignore cancels (especially on commercial providers),
+    but a correctly formed one is honoured by many servers and local ones.
+    """
+    target = _clean_header(target_msgid)
+    if not target.startswith("<"):
+        target = f"<{target}>"
+    if not target.endswith(">"):
+        target = f"{target}>"
+    msgid = new_message_id(identity_domain(identity))
+    headers = article_headers(
+        identity,
+        f"cmsg cancel {target}",
+        groups or ["control.cancel"],
+        msgid,
+        extra={"Control": f"cancel {target}"},
+    )
+    body = reason or "This article was cancelled from within Trawler."
+    return msgid, ("\r\n".join(headers) + "\r\n\r\n" + _crlf(body)).encode("utf-8")

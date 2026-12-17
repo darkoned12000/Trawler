@@ -7,9 +7,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from trawler import bandwidth, config, db, dialogs, learning, nntp, nzb, ui
-from PySide6.QtCore import QItemSelectionModel, Qt, QUrl
+from PySide6.QtCore import QDateTime, QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QDialog, QHeaderView, QMessageBox, QTableView
+from PySide6.QtWidgets import QDialog, QHeaderView, QLabel, QLineEdit, QMessageBox, QTableView
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles, yenc_multipart
 
@@ -72,6 +72,24 @@ class MainWindowTests(QtTestCase):
         self.assertTrue(lone.bookmarked)
         rows, _ = db.load_group_headers(self.key, "alt.ui", 100)
         self.assertEqual([row[9] for row in rows if row[0] == 4], [1])
+
+    def test_junk_rules_hide_posts(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        self.assertTrue(self.win.post_model.rowCount())
+        self.win._junk_rule("author", "alice@example.com")
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertEqual(self.win.post_model.roots()[0].name, "A lone post")
+        self.assertTrue(self.win.config["junk_rules"])
+        self.assertTrue(self.win.hide_junk.isChecked())
+        self.win.hide_junk.setChecked(False)
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 2)
+
+    def test_junk_rules_are_deduplicated(self):
+        self.win._junk_rule("author", "alice@example.com")
+        self.win._junk_rule("author", "ALICE@example.com")
+        self.assertEqual(len(self.win.config["junk_rules"]), 1)
 
     def test_hide_seen_and_text_search(self):
         self.seed_sample()
@@ -315,7 +333,6 @@ class MainWindowTests(QtTestCase):
         node = self.win._indexer_node(result)
         self.win._show_node_details(node)
         self.assertTrue(self.win.download_btn.isEnabled())
-        self.assertFalse(self.win.read_article_btn.isEnabled())
         self.assertIn("Indexer result", self.win.detail_body.text())
 
     def test_wishlist_save_rebuild_and_download(self):
@@ -566,6 +583,15 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.global_search.accessibleName(), "Search Usenet")
         self.assertEqual(self.win.log_box.accessibleName(), "Activity log")
 
+    def test_learning_center_header_has_the_logo(self):
+        labels = self.win.learning_page.findChildren(QLabel)
+        pixmaps = [
+            label.pixmap() for label in labels
+            if label.pixmap() is not None and not label.pixmap().isNull()
+        ]
+        self.assertTrue(pixmaps)
+        self.assertFalse(self.win._app_icon().isNull())
+
     def test_maybe_show_first_run_only_once(self):
         self.win.config.pop("first_run_done", None)
         self.win.config["servers"] = []
@@ -577,6 +603,27 @@ class MainWindowTests(QtTestCase):
         self.assertTrue(self.win.config["first_run_done"])
         self.win.maybe_show_first_run()
         self.assertEqual(calls, [1])
+
+    def test_setup_wizard_keeps_the_existing_primary(self):
+        self.win.config.update({
+            "servers": [{
+                "name": "Main", "host": "one.example", "port": 563,
+                "priority": 0, "enabled": True,
+            }],
+            "host": "one.example",
+            "port": 563,
+        })
+        with patch.object(dialogs.FirstRunDialog, "exec", return_value=QDialog.Accepted), \
+             patch.object(dialogs.FirstRunDialog, "get_server", return_value={
+                 "name": "Backup", "host": "two.example", "port": 119, "ssl": False,
+                 "username": "u", "password": "p", "connections": 2,
+                 "priority": 0, "enabled": True, "proxy": {},
+             }):
+            self.win.open_setup_wizard()
+        hosts = [entry["host"] for entry in self.win.config["servers"]]
+        self.assertEqual(hosts, ["one.example", "two.example"])
+        self.assertEqual(self.win.config["host"], "one.example")
+        self.assertEqual(self.win.config["servers"][1]["priority"], 1)
 
     def test_binary_guide_shows_once(self):
         self.seed_sample()
@@ -1054,15 +1101,27 @@ class MainWindowTests(QtTestCase):
         self.win._article_loaded("<y>", "raw text")
         self.assertIs(self.win.article_stack.currentWidget(), self.win.info_viewer)
 
-    def test_read_article_button_only_for_single_part_posts(self):
+    def test_single_part_posts_auto_load_the_preview(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
-        collection = next(node for node in self.win.post_model.roots() if node.kind == "collection")
-        self.win._show_node_details(collection)
-        self.assertFalse(self.win.read_article_btn.isEnabled())
-        lone = next(node for node in self.win.post_model.roots() if node.kind == "file")
-        self.win._show_node_details(lone)
-        self.assertTrue(self.win.read_article_btn.isEnabled())
+        lone_index = next(
+            self.win.post_model.index(row, 0)
+            for row, node in enumerate(self.win.post_model.roots())
+            if node.kind == "file"
+        )
+        with patch.object(self.win, "_load_article_for") as load:
+            self.win.post_tree.setCurrentIndex(lone_index)
+            self.app.processEvents()
+            load.assert_called_once()
+        collection_index = next(
+            self.win.post_model.index(row, 0)
+            for row, node in enumerate(self.win.post_model.roots())
+            if node.kind == "collection"
+        )
+        with patch.object(self.win, "_load_article_for") as load:
+            self.win.post_tree.setCurrentIndex(collection_index)
+            self.app.processEvents()
+            load.assert_not_called()
 
     def test_password_is_not_written_when_not_remembered(self):
         self.win.config.update({"password": "secret", "remember_password": False})
@@ -1174,6 +1233,163 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.config["column_widths"]["posts"][0], 11)
         self.assertEqual(self.win.config["host"], "news.example.com")
 
+    def test_settings_saved_signal_applies_values(self):
+        self.win._apply_settings_values({"download_dir": "/tmp/from-save", "theme": "dark"})
+        self.assertEqual(self.win.config["download_dir"], "/tmp/from-save")
+        self.assertEqual(self.win.theme_name, "dark")
+        self.win._apply_theme("system")
+
+    def test_crossposted_articles_appear_once(self):
+        def row(group, seen):
+            return (1, "subject", "author", "date", 100, 10, "<same>", 1, seen, 0, "", group)
+
+        deduped = ui.dedupe_crossposts([row("x.y", 1), row("a.b", 0), row("a.b", 0)])
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0][11], "a.b")  # the unread copy wins
+
+    def test_duplicate_download_warning(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        db.add_history(self.key, "Show.part01.rar", "alt.ui", 100, "completed")
+        node = next(
+            node for node in self.win.post_model.roots() if node.kind == "collection"
+        )
+        with patch.object(self.win.queue_manager, "enqueue", return_value=1) as enqueue, \
+             patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.No):
+            self.win._start_download(node)
+        enqueue.assert_not_called()
+        with patch.object(self.win.queue_manager, "enqueue", return_value=1) as enqueue, \
+             patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.Yes):
+            self.win._start_download(node)
+        enqueue.assert_called_once()
+
+    def test_pause_on_battery(self):
+        self.win.config["pause_on_battery"] = True
+        with patch.object(bandwidth, "on_battery", return_value=True):
+            self.win._check_power()
+        self.assertTrue(self.win.queue_manager.is_paused())
+        with patch.object(bandwidth, "on_battery", return_value=False):
+            self.win._check_power()
+        self.assertFalse(self.win.queue_manager.is_paused())
+
+    def test_database_maintenance_purges_headers(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        dialog = dialogs.DatabaseMaintenanceDialog(self.key)
+        self.assertGreater(dialog.table.rowCount(), 0)
+        dialog.table.selectRow(0)
+        with patch.object(
+            dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.Yes
+        ):
+            dialog._purge_selected()
+        self.assertEqual(db.cached_header_counts(self.key), [])
+
+    def test_posts_are_queued_while_one_runs(self):
+        fake_job = MagicMock()
+        fake_job.isRunning.return_value = True
+        self.win.post_job = fake_job
+        request = {
+            "identity": {}, "remember": False, "groups": ["alt.test"], "subject": "S",
+            "kind": "text", "body": "B", "file": "", "part_size": 1024,
+            "create_par2": False, "references": "",
+        }
+        self.win._submit_post(dict(request))
+        self.assertEqual(len(self.win._post_queue), 1)
+        self.win.post_job = None
+        with patch.object(self.win, "_start_post") as start:
+            self.win._post_finished()
+        start.assert_called_once()
+        self.assertEqual(self.win._post_queue, [])
+
+    def test_posted_articles_are_recorded(self):
+        self.win._record_posted(["<a>"], {"subject": "S", "groups": ["alt.test"]})
+        rows = db.posted_articles(self.key)
+        self.assertEqual(rows[0][1], "<a>")
+        self.assertEqual(rows[0][2], "S")
+        self.assertEqual(rows[0][3], "alt.test")
+
+    def test_superseding_marks_the_old_post(self):
+        db.record_posted_articles(self.key, ["<old>"], "S", "alt.test")
+        self.win._record_posted(
+            ["<new>"], {"subject": "S", "groups": ["alt.test"], "supersedes": "<old>"}
+        )
+        rows = {row[1]: row[5] for row in db.posted_articles(self.key)}
+        self.assertEqual(rows["<old>"], "superseded")
+        self.assertEqual(rows["<new>"], "posted")
+
+    def test_watch_filter_and_next_unread(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        root = self.win.post_model.roots()[0]
+        self.win._toggle_watch(root)
+        self.assertEqual(len(db.watched_ids(self.key, "alt.ui")), 1)
+        self.win.watched_check.setChecked(True)
+        self.win._reload_posts()
+        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertTrue(self.win.post_model.roots()[0].watched)
+
+    def test_dbus_interface_controls_the_queue(self):
+        if not self.win.dbus.registered:
+            self.skipTest("D-Bus service not available")
+        from PySide6.QtDBus import QDBusInterface, QDBusMessage
+
+        intro = QDBusInterface(
+            "org.trawler.Trawler", "/Trawler", "org.freedesktop.DBus.Introspectable"
+        )
+        xml = intro.call("Introspect").arguments()[0]
+        interface_name = next(
+            line.strip().split('"')[1]
+            for line in xml.splitlines()
+            if line.strip().startswith('<interface name="local')
+        )
+        interface = QDBusInterface("org.trawler.Trawler", "/Trawler", interface_name)
+        reply = interface.call("Status")
+        self.assertEqual(reply.type(), QDBusMessage.ReplyMessage, reply.errorMessage())
+        self.assertIn("item(s)", reply.arguments()[0])
+        interface.call("Pause")
+        self.assertTrue(self.win.queue_manager.is_paused())
+        interface.call("Resume")
+        self.assertFalse(self.win.queue_manager.is_paused())
+
+    def test_scheduled_queue_items_wait(self):
+        manager = self.win.queue_manager
+        item = {"id": 999, "status": "queued", "start_after": int(time.time()) + 3600}
+        manager.items = [item]
+        manager._maybe_start()
+        self.assertEqual(item["status"], "queued")
+        self.assertTrue(manager._schedule_timer.isActive())
+
+    def test_start_after_dialog_roundtrip(self):
+        dialog = dialogs.StartAfterDialog(0)
+        self.assertGreater(dialog.timestamp(), int(time.time()))
+        dialog.when.setDateTime(QDateTime.fromSecsSinceEpoch(1_700_000_000))
+        self.assertEqual(dialog.timestamp(), 1_700_000_000)
+
+    def test_jump_to_next_unread(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        self.win._jump_to_next_unread()
+        first = self.win.post_tree.currentIndex().internalPointer()
+        self.assertIsNotNone(first)
+        self.assertFalse(first.seen)
+        self.win._jump_to_next_unread()
+        self.assertIsNot(self.win.post_tree.currentIndex().internalPointer(), first)
+
+    def test_settings_export_and_import_roundtrip(self):
+        path = Path(self._tmp.name) / "settings.trawler"
+        with patch.object(
+            ui.QFileDialog, "getSaveFileName", return_value=(str(path), "")
+        ), patch.object(ui.QInputDialog, "getText", return_value=("pw", True)):
+            self.win.export_settings()
+        self.assertTrue(path.exists())
+        self.win.config["download_dir"] = "/tmp/changed"
+        with patch.object(
+            ui.QFileDialog, "getOpenFileName", return_value=(str(path), "")
+        ), patch.object(ui.QInputDialog, "getText", return_value=("pw", True)), \
+             patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.Yes):
+            self.win.import_settings_backup()
+        self.assertEqual(self.win.config["download_dir"], "")
+
     def test_marking_headers_is_logged(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
@@ -1223,6 +1439,60 @@ class SettingsActivityTests(QtTestCase):
         text = " ".join(received)
         self.assertIn("Connecting to 127.0.0.1", text)
         self.assertIn("Connected", text)
+
+
+class PostedArticlesDialogTests(QtTestCase):
+    def test_supersede_emits_the_request(self):
+        db.record_posted_articles(self.key, ["<old>"], "Subject", "alt.test")
+        dialog = dialogs.PostedArticlesDialog(
+            {"posting_identity": {"email": "a@b"}}, self.key
+        )
+        received = []
+        dialog.supersede_requested.connect(lambda *args: received.append(args))
+        dialog.table.selectRow(0)
+        dialog._supersede_selected()
+        self.assertEqual(received, [("<old>", "Subject", "alt.test")])
+
+
+class DraftsDialogTests(QtTestCase):
+    def test_composer_saves_a_draft(self):
+        composer = dialogs.PostComposer({})
+        composer.subject.setText("Subj")
+        composer.body.setPlainText("Body")
+        composer._save_draft()
+        rows = db.load_drafts()
+        self.assertEqual(rows[0][3], "Subj")
+        self.assertEqual(rows[0][5], "Body")
+
+    def test_open_selected_draft(self):
+        db.save_draft("n", "alt.test", "Subj", "text", "Body")
+        dialog = dialogs.DraftsDialog()
+        self.assertEqual(dialog.table.rowCount(), 1)
+        dialog.table.selectRow(0)
+        dialog._open()
+        self.assertIsNotNone(dialog.selected)
+        self.assertEqual(dialog.selected[3], "Subj")
+
+
+class JunkRulesDialogTests(QtTestCase):
+    def test_rule_editing_roundtrip(self):
+        dialog = dialogs.JunkRulesDialog([
+            {"kind": "author", "pattern": "spam", "score": -100, "enabled": True},
+        ])
+        self.assertEqual(dialog.rules()[0]["pattern"], "spam")
+        dialog.rule_list.setCurrentRow(0)
+        self.assertEqual(dialog.pattern.text(), "spam")
+        dialog.pattern.setText("spammer")
+        dialog.score.setValue(-50)
+        dialog._apply_rule()
+        self.assertEqual(dialog.rules()[0]["pattern"], "spammer")
+        self.assertEqual(dialog.rules()[0]["score"], -50)
+        dialog.pattern.setText("other")
+        dialog._add_rule()
+        self.assertEqual(len(dialog.rules()), 2)
+        dialog.rule_list.setCurrentRow(1)
+        dialog._remove_rule()
+        self.assertEqual(len(dialog.rules()), 1)
 
 
 class ServerSettingsDialogTests(QtTestCase):
@@ -1296,6 +1566,41 @@ class ServerSettingsDialogTests(QtTestCase):
         self.assertEqual(len(entries), 2)
         self.assertEqual(entries[1]["name"], "B")
 
+    def test_indexer_selection_populates_and_apply_updates(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "indexers": [{"name": "A", "url": "https://a.example", "api_key": "k1"}],
+        }, "system")
+        dialog.indexer_list.setCurrentRow(0)
+        self.assertEqual(dialog.indexer_name.text(), "A")
+        self.assertEqual(dialog.indexer_url.text(), "https://a.example")
+        self.assertEqual(dialog.indexer_key.text(), "k1")
+        dialog.indexer_url.setText("https://b.example")
+        dialog.indexer_key.setText("k2")
+        dialog._apply_indexer()
+        entries = dialog.get_config()["indexers"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["url"], "https://b.example")
+        self.assertEqual(entries[0]["api_key"], "k2")
+
+    def test_indexer_test_result_is_shown_inline(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        with patch.object(dialogs.QMessageBox, "information") as popup:
+            dialog._indexer_test_done("Connected successfully to X.")
+        popup.assert_not_called()
+        self.assertIn("Connected successfully to X.", dialog.indexer_status.text())
+        with patch.object(dialogs.QMessageBox, "warning") as popup:
+            dialog._indexer_test_failed("boom")
+        popup.assert_not_called()
+        self.assertIn("boom", dialog.indexer_status.text())
+
+    def test_indexer_key_reveal_toggle(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        self.assertFalse(dialog.indexer_key_reveal.icon().isNull())
+        dialog.indexer_key_reveal.setChecked(True)
+        self.assertEqual(dialog.indexer_key.echoMode(), QLineEdit.Normal)
+        dialog.indexer_key_reveal.setChecked(False)
+        self.assertEqual(dialog.indexer_key.echoMode(), QLineEdit.Password)
+
     def test_server_list_editing(self):
         dialog = dialogs.ServerSettingsDialog({"host": "one.example", "port": 563}, "system")
         self.assertEqual(len(dialog.get_config()["servers"]), 1)
@@ -1315,6 +1620,92 @@ class ServerSettingsDialogTests(QtTestCase):
         self.assertEqual(dialog.get_config()["host"], "two.example")
         dialog._remove_server()
         self.assertEqual(len(dialog.get_config()["servers"]), 1)
+
+    def test_server_move_buttons_make_the_first_row_primary(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "servers": [
+                {"name": "Main", "host": "one.example", "port": 563, "priority": 0},
+                {"name": "Backup", "host": "two.example", "port": 119, "priority": 1},
+            ],
+        }, "system")
+        dialog.server_list.setCurrentRow(1)
+        dialog._move_server(-1)
+        saved = dialog.get_config()
+        self.assertEqual(
+            [entry["host"] for entry in saved["servers"]],
+            ["two.example", "one.example"],
+        )
+        self.assertEqual([entry["priority"] for entry in saved["servers"]], [0, 1])
+        self.assertEqual(saved["host"], "two.example")
+        dialog._move_server(1)  # moving it back restores the original primary
+        self.assertEqual(dialog.get_config()["host"], "one.example")
+
+    def test_password_reveal_toggle(self):
+        dialog = dialogs.ServerSettingsDialog({"host": "h"}, "system")
+        self.assertFalse(dialog.password_reveal.icon().isNull())
+        self.assertEqual(dialog.password.echoMode(), QLineEdit.Password)
+        dialog.password_reveal.setChecked(True)
+        self.assertEqual(dialog.password.echoMode(), QLineEdit.Normal)
+        dialog.password_reveal.setChecked(False)
+        self.assertEqual(dialog.password.echoMode(), QLineEdit.Password)
+
+    def test_language_warning_only_after_a_change(self):
+        dialog = dialogs.ServerSettingsDialog({"language": ""}, "system")
+        self.assertTrue(dialog.language_note.isHidden())
+        dialog.language.setCurrentIndex(1)
+        self.assertFalse(dialog.language_note.isHidden())
+        dialog.language.setCurrentIndex(0)  # back to the saved value
+        self.assertTrue(dialog.language_note.isHidden())
+
+    def test_save_keeps_the_dialog_open_and_marks_clean(self):
+        dialog = dialogs.ServerSettingsDialog(
+            {"host": "h", "download_dir": "/tmp/a"}, "system"
+        )
+        saved = []
+        dialog.saved.connect(saved.append)
+        self.assertFalse(dialog._dirty)
+        self.assertFalse(dialog.save_btn.isEnabled())
+        self.assertEqual(dialog.cancel_btn.text(), "Close")
+        dialog.download_dir.setText("/tmp/b")
+        self.assertTrue(dialog._dirty)
+        self.assertTrue(dialog.save_btn.isEnabled())
+        self.assertEqual(dialog.cancel_btn.text(), "Cancel")
+        dialog.download_dir.setText("/tmp/a")  # changed back: no pending edit
+        self.assertFalse(dialog._dirty)
+        self.assertFalse(dialog.save_btn.isEnabled())
+        self.assertEqual(dialog.cancel_btn.text(), "Close")
+        dialog.download_dir.setText("/tmp/b")
+        dialog._save()
+        self.assertEqual(saved[-1]["download_dir"], "/tmp/b")
+        self.assertFalse(dialog._dirty)
+        self.assertFalse(dialog.save_btn.isEnabled())
+        self.assertEqual(dialog.cancel_btn.text(), "Close")
+        self.assertEqual(dialog.result(), QDialog.Rejected)  # not accepted/closed
+
+    def test_close_with_unsaved_changes_prompts(self):
+        dialog = dialogs.ServerSettingsDialog({"host": "h"}, "system")
+        dialog.show()
+        dialog.host.setText("changed")
+        with patch.object(
+            dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.Cancel
+        ):
+            dialog.reject()
+        self.assertTrue(dialog.isVisible())
+        with patch.object(
+            dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.Discard
+        ):
+            dialog.reject()
+        self.assertFalse(dialog.isVisible())
+
+    def test_rss_feed_can_be_removed_down_to_empty(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "rss_feeds": [{"name": "Feed", "url": "https://x/rss", "enabled": True}],
+        }, "system")
+        dialog.rss_list.setCurrentRow(0)
+        dialog._remove_rss_entry()
+        self.assertEqual(dialog.get_config()["rss_feeds"], [])
+        self.assertEqual(dialog.rss_list.count(), 0)
+        self.assertEqual(dialog.rss_name.text(), "")
 
     def test_automation_settings(self):
         dialog = dialogs.ServerSettingsDialog({

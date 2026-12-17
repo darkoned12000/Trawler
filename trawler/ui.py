@@ -12,10 +12,13 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QLocale, QPointF, QRect, Qt, QTimer, QUrl
+from PySide6.QtCore import (
+    QByteArray, QEvent, QLocale, QModelIndex, QPointF, QRect, Qt, QTimer, QUrl,
+)
 from PySide6.QtGui import (
-    QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen,
-    QPixmap, QPolygonF, QSyntaxHighlighter, QTextCharFormat,
+    QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QKeySequence,
+    QPainter, QPalette, QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter,
+    QTextCharFormat,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -60,8 +63,9 @@ from PySide6.QtWidgets import (
 )
 
 from .api import ApiServer
-from . import bandwidth, config, nzb
+from . import backup, bandwidth, config, junk, nzb
 from .automation import finish_action, scan_auto_downloads, split_words
+from .dbus_service import DBusService
 from .db import (
     add_bandwidth_usage,
     add_wishlist_item,
@@ -69,6 +73,7 @@ from .db import (
     cache_article,
     get_cached_article,
     group_activity,
+    history_names,
     clear_history,
     count_group_headers,
     delete_search,
@@ -91,6 +96,7 @@ from .db import (
     purge_group_headers,
     queue_items,
     queue_message_ids,
+    record_posted_articles,
     save_search,
     search_headers,
     search_headers_regex,
@@ -98,11 +104,14 @@ from .db import (
     search_max_rowid,
     server_key,
     set_headers_mark,
+    set_posted_status,
+    set_watched,
     suggest_groups,
     set_subscription,
     set_subscription_favorite,
     set_subscription_folder,
     update_search_seen,
+    watched_ids,
 )
 from .dialogs import (
     FirstRunDialog,
@@ -112,10 +121,13 @@ from .dialogs import (
     PostDialog,
     GroupDirectoryDialog,
     HeaderFetchDialog,
+    JunkRulesDialog,
     LogViewerDialog,
+    PostedArticlesDialog,
     ServerDiagnosticsDialog,
     ServerSettingsDialog,
     ShortcutDialog,
+    StartAfterDialog,
     StatisticsDialog,
     WishlistDialog,
     WishlistItemDialog,
@@ -208,6 +220,26 @@ BASE_STYLE = (
     "QMessageBox { min-width: 400px; }"
     "QInputDialog { min-width: 420px; }"
 )
+
+
+def dedupe_crossposts(rows):
+    """One row per message-ID: a crossposted article appears once per group."""
+    best = {}
+    for row in rows:
+        message_id = row[6]
+        current = best.get(message_id)
+        if current is None or (current[8] and not row[8]):
+            best[message_id] = row  # prefer an unread copy
+    return list(best.values())
+
+
+def _app_version():
+    """The installed package version (empty when running from a source tree)."""
+    try:
+        from importlib.metadata import version
+        return version("trawler")
+    except Exception:
+        return ""
 
 class HealthDelegate(QStyledItemDelegate):
     """Paints the Health column as a small coloured bar."""
@@ -374,6 +406,7 @@ class MainWindow(QMainWindow):
         self.article_job = None
         self.postprocess_job = None
         self.post_job = None
+        self._post_queue = []
         self.search_index_job = None
         self.indexer_job = None
         self.indexer_fetch_job = None
@@ -403,6 +436,7 @@ class MainWindow(QMainWindow):
         self.tray = None
         self._log_lines = []
         self.article_cache = {}
+        self.article_html_cache = {}
         self.pending_article = None
         self.preview_message_id = None
         self.preview_name = ""
@@ -416,11 +450,18 @@ class MainWindow(QMainWindow):
         self.config = self._load_config()
         self.theme_name = self.config.get("theme", "system")
         self.queue_manager = QueueManager(self.config, self)
+        self.dbus = DBusService(self)
+        self.dbus.register()
         self._quota_warned = set()
         self._quota_paused_month = ""
         self._bandwidth_timer = QTimer(self)
         self._bandwidth_timer.setInterval(30_000)
         self._bandwidth_timer.timeout.connect(self._bandwidth_tick)
+        self._battery_paused = False
+        self._power_timer = QTimer(self)
+        self._power_timer.setInterval(60_000)
+        self._power_timer.timeout.connect(self._check_power)
+        self._power_timer.start()
         self._watch_timer = QTimer(self)
         self._watch_timer.setInterval(15_000)
         self._watch_timer.timeout.connect(self._scan_watch_folder)
@@ -616,7 +657,14 @@ class MainWindow(QMainWindow):
         for value, label in FILE_TYPE_FILTERS:
             self.file_type_filter.addItem(self.tr(label), value)
         self.hide_seen = QCheckBox(self.tr("Hide seen"))
+        self.hide_seen.setAccessibleName("Hide seen posts")
+        self.hide_junk = QCheckBox(self.tr("Hide junk"))
+        self.hide_junk.setChecked(bool(self.config.get("hide_junk", True)))
+        self.hide_junk.setAccessibleName("Hide junk posts")
+        self.watched_check = QCheckBox(self.tr("Watched"))
+        self.watched_check.setAccessibleName("Show watched threads only")
         self.threads_check = QCheckBox(self.tr("Threads"))
+        self.threads_check.setAccessibleName("Group posts into threads")
         self.threads_check.setToolTip(self.tr("Group text posts into reply threads"))
         self.filters_btn = QToolButton()
         self.filters_btn.setText(self.tr("Filters ▾"))
@@ -624,6 +672,8 @@ class MainWindow(QMainWindow):
         search_row.addWidget(self.post_search, 1)
         search_row.addWidget(self.file_type_filter)
         search_row.addWidget(self.hide_seen)
+        search_row.addWidget(self.hide_junk)
+        search_row.addWidget(self.watched_check)
         search_row.addWidget(self.threads_check)
         search_row.addWidget(self.filters_btn)
         middle.addLayout(search_row)
@@ -671,6 +721,9 @@ class MainWindow(QMainWindow):
         self.post_tree.setAlternatingRowColors(True)
         self.post_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.post_tree.setItemDelegateForColumn(1, HealthDelegate(self.post_tree))
+        next_unread = QShortcut(QKeySequence("N"), self.post_tree)
+        next_unread.setContext(Qt.WidgetWithChildrenShortcut)
+        next_unread.activated.connect(self._jump_to_next_unread)
         self._setup_columns(
             self.post_tree, "posts", [380, 70, 90, 70, 80, 130, 160, 140]
         )
@@ -849,12 +902,12 @@ class MainWindow(QMainWindow):
         self._preview_save_timer.setInterval(600)
         self._preview_save_timer.timeout.connect(self._save_config)
         self._apply_preview_style()
-        self.read_article_btn = QPushButton(self.tr("Read article"))
-        self.read_article_btn.setEnabled(False)
-        self.read_article_btn.setToolTip(self.tr("Load the text of the selected single-part post into the preview"))
-        preview_layout.addWidget(self.read_article_btn)
         self.info_viewer = InfoViewer()
+        self.article_html = QTextBrowser()
+        self.article_html.setOpenLinks(False)
+        self.article_html.setOpenExternalLinks(False)
         self.article_stack.addWidget(self.preview_page)
+        self.article_stack.addWidget(self.article_html)
         self.article_stack.addWidget(self.info_viewer)
         article_layout.addWidget(self.article_stack, 1)
         self.detail_tabs.addTab(self.article_page, self.tr("Article preview"))
@@ -869,8 +922,10 @@ class MainWindow(QMainWindow):
         self.post_send_btn = QPushButton(self.tr("Post"))
         self.post_send_btn.setObjectName("primaryBtn")
         self.post_clear_btn = QPushButton(self.tr("Clear"))
+        self.post_history_btn = QPushButton(self.tr("Posted articles…"))
         post_actions.addWidget(self.post_send_btn)
         post_actions.addWidget(self.post_clear_btn)
+        post_actions.addWidget(self.post_history_btn)
         post_actions.addStretch(1)
         post_layout.addLayout(post_actions)
         self.detail_tabs.addTab(self.post_page, self.tr("Post Article"))
@@ -983,6 +1038,9 @@ class MainWindow(QMainWindow):
         self.post_search.textChanged.connect(self._schedule_post_reload)
         self.file_type_filter.currentIndexChanged.connect(self._schedule_post_reload)
         self.hide_seen.toggled.connect(self._schedule_post_reload)
+        self.hide_junk.toggled.connect(self._schedule_post_reload)
+        self.hide_junk.toggled.connect(self._remember_hide_junk)
+        self.watched_check.toggled.connect(self._schedule_post_reload)
         self.threads_check.toggled.connect(self._threads_toggled)
         self.min_size.valueChanged.connect(self._schedule_post_reload)
         self.max_size.valueChanged.connect(self._schedule_post_reload)
@@ -998,7 +1056,6 @@ class MainWindow(QMainWindow):
         self.log_box.setAccessibleName("Activity log")
         self.post_tree.customContextMenuRequested.connect(self._show_post_context_menu)
         self.post_tree.selectionModel().selectionChanged.connect(self._post_selected)
-        self.read_article_btn.clicked.connect(self._read_selected_article)
         self.download_btn.clicked.connect(self._download_selected)
         self.file_manifest.itemSelectionChanged.connect(self._manifest_selection_changed)
         self.file_manifest.doubleClicked.connect(
@@ -1011,6 +1068,7 @@ class MainWindow(QMainWindow):
         self.check_availability_btn.clicked.connect(self._check_selected_availability)
         self.post_send_btn.clicked.connect(self._send_post_from_tab)
         self.post_clear_btn.clicked.connect(self.post_composer.clear)
+        self.post_history_btn.clicked.connect(self._open_posted_articles)
         for label in (self.detail_body, self.availability_body, self.manifest_insights):
             label.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
             label.linkActivated.connect(self._help_link_activated)
@@ -1023,6 +1081,10 @@ class MainWindow(QMainWindow):
         self.min_completion.setToolTip(learning.help_text("min_completion"))
         self.file_type_filter.setToolTip(learning.help_text("file_type"))
         self.hide_seen.setToolTip(learning.help_text("hide_seen"))
+        self.hide_junk.setToolTip(learning.help_text("junk"))
+        self.watched_check.setToolTip(
+            self.tr("Only show watched threads; the number is how many have unread posts")
+        )
         self.threads_check.setToolTip(learning.help_text("threads"))
         self.indexer_category.setToolTip(learning.help_text("indexer_category"))
         self.load_more_btn.setToolTip(learning.help_text("show_older"))
@@ -1276,7 +1338,6 @@ class MainWindow(QMainWindow):
         self.availability_body.clear()
         self.check_availability_btn.setEnabled(False)
         self.detail_node = None
-        self.read_article_btn.setEnabled(False)
         self.download_btn.setEnabled(False)
         self._set_detail_tabs()
         self.detail_tabs.setCurrentWidget(self.overview_page)
@@ -1563,6 +1624,7 @@ class MainWindow(QMainWindow):
             "file_type": self.file_type_filter.currentData() or "",
             "min_completion": self.min_completion.value(),
             "hide_seen": self.hide_seen.isChecked(),
+            "hide_junk": self.hide_junk.isChecked(),
         }
 
     def _reload_posts(self):
@@ -1612,6 +1674,9 @@ class MainWindow(QMainWindow):
                 header["tag"] = row[11] if len(row) > 11 else ""
                 header["note"] = row[12] if len(row) > 12 else ""
             headers.append(header)
+        rules = self.config.get("junk_rules") or []
+        if filters["hide_junk"] and rules:
+            headers = [header for header in headers if not junk.is_junk(header, rules)]
         roots = None
         threaded = self.threads_check.isChecked()
         self.post_model.set_threaded(threaded)
@@ -1627,6 +1692,16 @@ class MainWindow(QMainWindow):
                 filters["min_completion"],
                 filters["hide_seen"],
             )
+        watched = watched_ids(self._server_key(), self.current_group or "")
+        unread = self._mark_watched(roots, watched)
+        if self.watched_check.isChecked():
+            roots = [root for root in roots if root.watched]
+        self.watched_check.blockSignals(True)
+        self.watched_check.setText(
+            self.tr("Watched ({count})").format(count=unread)
+            if unread else self.tr("Watched")
+        )
+        self.watched_check.blockSignals(False)
         show_indexer = scope in ("all", "indexers") and bool(self.indexer_results) and (
             (query and self.indexer_results_query == query)
             or (category_mode and self.indexer_results_query == "")
@@ -1696,7 +1771,6 @@ class MainWindow(QMainWindow):
         )
         self._clear_preview()
         self.detail_node = None
-        self.read_article_btn.setEnabled(False)
         self.download_btn.setEnabled(False)
 
     def _load_more_posts(self):
@@ -1930,7 +2004,7 @@ class MainWindow(QMainWindow):
                 "headers": " · cached headers",
             }.get(scope, "")
             self.posts_title.setText(f"<b>Search</b> · {html.escape(query)}{html.escape(scope_label)}")
-            return rows, total
+            return dedupe_crossposts(rows), total
         rows, total = load_group_headers(
             self._server_key(), self.current_group, self.post_load_limit,
             filters["search_text"], min_size, max_size, max_age,
@@ -1983,18 +2057,10 @@ class MainWindow(QMainWindow):
             if self.detail_tabs.currentWidget() is self.article_page:
                 self.detail_tabs.setCurrentWidget(self.files_page)
         elif len(node.parts) == 1:
-            message_id = normalize_message_id(node.parts[0].get("message_id", ""))
-            if message_id and self._cached_article_text(message_id) is not None:
-                # Already fetched once: show it again without another request.
-                self._load_article_for(node)
-            else:
-                self._clear_preview("Use the 'Read article' button to preview this post.")
+            # Load automatically: text shows as text, images as images.
+            self._load_article_for(node)
         else:
             self._clear_preview("Multipart posts cannot be previewed as text.")
-
-    def _read_selected_article(self):
-        if self.detail_node is not None:
-            self._load_article_for(self.detail_node)
 
     def _clear_preview(self, hint="Select a text post to read it here."):
         self.preview_message_id = None
@@ -2045,6 +2111,11 @@ class MainWindow(QMainWindow):
             self.info_viewer.show_text(self.preview_name, text)
             self.article_stack.setCurrentWidget(self.info_viewer)
         else:
+            html = self.article_html_cache.get(self.preview_message_id or "")
+            if html:
+                self.article_html.setHtml(html)
+                self.article_stack.setCurrentWidget(self.article_html)
+                return
             self.article_stack.setCurrentWidget(self.preview_page)
             self.article_preview.setPlainText(text)
 
@@ -2109,6 +2180,7 @@ class MainWindow(QMainWindow):
         self.article_job.progress.connect(self._article_progress)
         self.article_job.succeeded.connect(self._article_loaded)
         self.article_job.raw_ready.connect(self._article_raw_ready)
+        self.article_job.html_ready.connect(self._article_html_ready)
         self.article_job.failed.connect(self._article_failed)
         self.article_job.image_ready.connect(self._article_image_ready)
         self.article_job.finished.connect(self._article_job_finished)
@@ -2137,6 +2209,17 @@ class MainWindow(QMainWindow):
             pixmap.scaled(width, 320, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         )
         self.article_image.show()
+
+    def _article_html_ready(self, message_id, html):
+        self.article_html_cache[message_id] = html
+        while len(self.article_html_cache) > 100:
+            self.article_html_cache.pop(next(iter(self.article_html_cache)))
+        if message_id != self.preview_message_id:
+            return
+        if is_info_file(self.preview_name) and self.preview_raw_shown:
+            return  # the raw-byte viewer already rendered it
+        self.article_html.setHtml(html)
+        self.article_stack.setCurrentWidget(self.article_html)
 
     def _article_loaded(self, message_id, text):
         self.article_cache[message_id] = text
@@ -2176,7 +2259,6 @@ class MainWindow(QMainWindow):
         self.detail_node = node
         self.detail_title.setText(node.name)
         if node.kind == "indexer":
-            self.read_article_btn.setEnabled(False)
             self.download_btn.setEnabled(True)
             self.download_btn.setText(self.tr("Download NZB"))
             self._set_detail_tabs(files=False, availability=False, article=False)
@@ -2199,7 +2281,6 @@ class MainWindow(QMainWindow):
             )
             return
         self._set_detail_tabs()
-        self.read_article_btn.setEnabled(len(node.parts) == 1)
         self.download_btn.setEnabled(bool(node.articles))
         self.download_btn.setText(
             self.tr("Download collection") if node.kind == "collection"
@@ -2424,9 +2505,6 @@ class MainWindow(QMainWindow):
 
     # -- posting -----------------------------------------------------------
     def _open_post_dialog(self, reply_to=None):
-        if self.post_job is not None and self.post_job.isRunning():
-            QMessageBox.information(self, "Posting", "Wait for the current post to finish.")
-            return
         dialog = PostDialog(self.config, self.current_group or "", self)
         if reply_to is not None:
             subject = reply_to.get("subject") or ""
@@ -2443,12 +2521,9 @@ class MainWindow(QMainWindow):
         if request["remember"]:
             self.config["posting_identity"] = request["identity"]
             self._save_config()
-        self._start_post(request)
+        self._submit_post(request)
 
     def _send_post_from_tab(self):
-        if self.post_job is not None and self.post_job.isRunning():
-            self.post_composer.status.setText("Wait for the current post to finish.")
-            return
         error, request = self.post_composer.validate()
         if error:
             self.post_composer.status.setText(error)
@@ -2456,9 +2531,52 @@ class MainWindow(QMainWindow):
         if request["remember"]:
             self.config["posting_identity"] = request["identity"]
             self._save_config()
-        self.post_send_btn.setEnabled(False)
-        self.post_composer.status.setText("Posting…")
+        if self._submit_post(request):
+            self.post_send_btn.setEnabled(False)
+            self.post_composer.status.setText("Posting…")
+        else:
+            # The composer is free again for the next post while the queue runs.
+            self.post_composer.subject.clear()
+            self.post_composer.body.clear()
+            self.post_composer.file_path.clear()
+
+    def _submit_post(self, request):
+        """Start the post, or queue it when one is already running."""
+        if self.post_job is not None and self.post_job.isRunning():
+            self._post_queue.append(request)
+            self._log(f"Post queued ({len(self._post_queue)} waiting).")
+            self.post_composer.status.setText(
+                f"Queued - {len(self._post_queue)} post(s) waiting."
+            )
+            return False
         self._start_post(request)
+        return True
+
+    def _open_posted_articles(self):
+        dialog = PostedArticlesDialog(self.config, self._server_key(), self)
+        dialog.supersede_requested.connect(
+            lambda message_id, subject, groups: QTimer.singleShot(
+                0, lambda: self._supersede_post(message_id, subject, groups)
+            )
+        )
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _supersede_post(self, message_id, subject, groups):
+        """Compose a replacement article that supersedes an earlier post."""
+        dialog = PostDialog(self.config, self.current_group or "", self)
+        composer = dialog.composer
+        composer.groups.setText(groups)
+        composer.subject.setText(subject)
+        composer.supersedes = message_id
+        composer.status.setText(f"Replaces {message_id} when posted.")
+        if dialog.exec() != QDialog.Accepted:
+            return
+        request = dialog.get_post()
+        if request["remember"]:
+            self.config["posting_identity"] = request["identity"]
+            self._save_config()
+        self._submit_post(request)
 
     def _create_par2_files(self, path):
         """Create a PAR2 set next to a file; returns the .par2 paths."""
@@ -2485,6 +2603,7 @@ class MainWindow(QMainWindow):
                 build_text_article(
                     identity, request["subject"], request["body"], groups,
                     references=request.get("references", ""),
+                    supersedes=request.get("supersedes", ""),
                 )
             )
         else:
@@ -2510,6 +2629,9 @@ class MainWindow(QMainWindow):
             return
         self.post_job = PostJob(dict(self.config), articles, self)
         self.post_job.progress.connect(lambda done, total, message: self._log(message))
+        self.post_job.posted.connect(
+            lambda message_ids, req=request: self._record_posted(message_ids, req)
+        )
         self.post_job.succeeded.connect(
             lambda message: self._post_done(message, nzb_path)
         )
@@ -2524,6 +2646,21 @@ class MainWindow(QMainWindow):
         self.status_label.setText(message)
         self.post_composer.status.setText("Posted.")
 
+    def _record_posted(self, message_ids, request):
+        try:
+            record_posted_articles(
+                self._server_key(),
+                message_ids,
+                request.get("subject", ""),
+                ", ".join(request.get("groups") or []),
+            )
+            if request.get("supersedes"):
+                set_posted_status(
+                    self._server_key(), request["supersedes"], "superseded"
+                )
+        except Exception as exc:  # bookkeeping must never break posting
+            self._log(f"Could not record the posted articles: {exc}")
+
     def _post_failed(self, message):
         self._log(f"Posting failed: {message}")
         self.post_composer.status.setText(f"Posting failed: {message}")
@@ -2532,6 +2669,8 @@ class MainWindow(QMainWindow):
     def _post_finished(self):
         self.post_job = None
         self.post_send_btn.setEnabled(True)
+        while self._post_queue and self.post_job is None:
+            self._start_post(self._post_queue.pop(0))
 
     def _show_poster_profile(self, node):
         parts = node.all_parts
@@ -2598,6 +2737,11 @@ class MainWindow(QMainWindow):
         else:
             action = menu.addAction(self.tr("Bookmark"))
             action.triggered.connect(lambda: self._mark_node(node, "bookmarked", True))
+        if node.parent is None and node.all_parts:
+            action = menu.addAction(
+                self.tr("Unwatch") if node.watched else self.tr("Watch")
+            )
+            action.triggered.connect(lambda: self._toggle_watch(node))
         wish = menu.addAction(self.tr("Save to wish list…"))
         wish.triggered.connect(lambda: self._save_to_wishlist(node))
         if len(node.parts) == 1:
@@ -2613,6 +2757,24 @@ class MainWindow(QMainWindow):
         tag.triggered.connect(lambda: self._tag_node(node))
         note = menu.addAction(self.tr("Add note…"))
         note.triggered.connect(lambda: self._note_node(node))
+        junk_menu = menu.addMenu(self.tr("Junk"))
+        author = node.author_label
+        if author and author != "multiple posters":
+            action = junk_menu.addAction(self.tr("Hide this poster"))
+            action.triggered.connect(lambda: self._junk_rule("author", author))
+        subject = next(
+            (part.get("subject") for part in node.all_parts if part.get("subject")), ""
+        )
+        if subject:
+            action = junk_menu.addAction(self.tr("Hide this subject"))
+            action.triggered.connect(lambda: self._junk_rule("subject", subject))
+            action = junk_menu.addAction(self.tr("Hide similar subjects"))
+            action.triggered.connect(
+                lambda: self._junk_rule("subject_key", junk.subject_key(subject))
+            )
+        junk_menu.addSeparator()
+        manage = junk_menu.addAction(self.tr("Junk rules…"))
+        manage.triggered.connect(self._edit_junk_rules)
         poster = menu.addAction(self.tr("Poster profile…"))
         poster.triggered.connect(lambda: self._show_poster_profile(node))
         copy_summary = menu.addAction(self.tr("Copy post summary"))
@@ -2628,6 +2790,106 @@ class MainWindow(QMainWindow):
         collapse = menu.addAction(self.tr("Collapse all"))
         collapse.triggered.connect(self.post_tree.collapseAll)
         menu.exec(self.post_tree.viewport().mapToGlobal(pos))
+
+    def _node_message_id(self, node):
+        part = next((part for part in node.all_parts if part.get("message_id")), None)
+        return normalize_message_id(part["message_id"]) if part else ""
+
+    def _mark_watched(self, roots, watched):
+        """Flag watched nodes; returns how many watched roots have unread posts."""
+        def mark(node):
+            if node.parts:
+                message_id = normalize_message_id(node.parts[0].get("message_id", ""))
+                node.watched = message_id in watched
+            for child in node.children:
+                mark(child)
+
+        for root in roots:
+            mark(root)
+        return sum(1 for root in roots if root.watched and not root.seen)
+
+    def _toggle_watch(self, node):
+        message_id = self._node_message_id(node)
+        if not message_id:
+            return
+        group = self.current_group or ""
+        watching = message_id in watched_ids(self._server_key(), group)
+        set_watched(self._server_key(), group, message_id, not watching)
+        self._log(("Stopped watching " if watching else "Watching ") + node.name)
+        self._reload_posts()
+
+    def _jump_to_next_unread(self):
+        nodes = []
+
+        def walk(node):
+            nodes.append(node)
+            for child in node.children:
+                walk(child)
+
+        for root in self.post_model.roots():
+            walk(root)
+        if not nodes:
+            return
+        current = (
+            self.post_tree.currentIndex().internalPointer()
+            if self.post_tree.currentIndex().isValid() else None
+        )
+        start = nodes.index(current) + 1 if current in nodes else 0
+        for offset in range(len(nodes)):
+            node = nodes[(start + offset) % len(nodes)]
+            if not node.seen:
+                self._select_node(node)
+                return
+        self.status_label.setText(self.tr("No unread posts left"))
+
+    def _select_node(self, node):
+        chain = []
+        current = node
+        while current is not None:
+            chain.append(current)
+            current = current.parent
+        index = QModelIndex()
+        for item in reversed(chain):
+            index = self.post_model.index(item.row, 0, index)
+            self.post_tree.expand(index)
+        self.post_tree.setCurrentIndex(index)
+        self.post_tree.scrollTo(index)
+        self.post_tree.setFocus()
+
+    def _junk_rule(self, kind, pattern):
+        pattern = (pattern or "").strip()
+        if not pattern:
+            return
+        rules = [dict(rule) for rule in self.config.get("junk_rules") or []]
+        for rule in rules:
+            if (
+                rule.get("kind") == kind
+                and (rule.get("pattern") or "").casefold() == pattern.casefold()
+            ):
+                rule["enabled"] = True
+                break
+        else:
+            rules.append({
+                "kind": kind, "pattern": pattern, "score": -100, "enabled": True,
+            })
+        self.config["junk_rules"] = rules
+        self.config["hide_junk"] = True
+        self.hide_junk.setChecked(True)
+        self._save_config()
+        self._reload_posts()
+        self._log(f"Junk rule added: {kind} contains {pattern!r}.")
+
+    def _edit_junk_rules(self):
+        dialog = JunkRulesDialog(self.config.get("junk_rules") or [], self)
+        if dialog.exec() == QDialog.Accepted:
+            self.config["junk_rules"] = dialog.rules()
+            self._save_config()
+            self._reload_posts()
+        dialog.deleteLater()
+
+    def _remember_hide_junk(self, checked):
+        self.config["hide_junk"] = checked
+        self._save_config()
 
     def _mark_node(self, node, field, value):
         set_headers_mark(self._server_key(), self.current_group, node.articles, field, value)
@@ -2796,6 +3058,9 @@ class MainWindow(QMainWindow):
                 "The selected posts have no message-IDs to fetch.",
             )
             return
+        label = nodes[0].name if len(nodes) == 1 else f"{len(nodes)} posts"
+        if not self._confirm_redownload(label, [file["name"] for file in unique]):
+            return
         group = self.current_group or nodes[0].group or ""
         directory = self._download_dir(group)
         batch = uuid.uuid4().hex[:12]
@@ -2804,6 +3069,23 @@ class MainWindow(QMainWindow):
             self.queue_panel.show()
             self.toggle_queue_btn.setText(self.tr("Hide queue"))
             self._set_status(f"Queued {added} file(s) to {directory}", timeout=8000)
+
+    def _confirm_redownload(self, label, names):
+        """True when nothing was downloaded before, or the user wants it again."""
+        done = history_names(self._server_key())
+        repeats = sorted({name for name in names if name and name in done})
+        if not repeats:
+            return True
+        shown = "\n".join(f"• {name}" for name in repeats[:5])
+        more = f"\n… and {len(repeats) - 5} more" if len(repeats) > 5 else ""
+        answer = QMessageBox.question(
+            self,
+            "Already downloaded",
+            f"{shown}{more}\n\nQueue {label!r} again?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return answer == QMessageBox.Yes
 
     def _start_download(self, node, group_name=None):
         if node.kind == "indexer":
@@ -2823,6 +3105,8 @@ class MainWindow(QMainWindow):
                 self, "Nothing to download",
                 "The selected post has no message-IDs to fetch.",
             )
+            return
+        if not self._confirm_redownload(node.name, [file["name"] for file in files]):
             return
         group = self.current_group if group_name is None else group_name
         directory = self._download_dir(group)
@@ -2909,11 +3193,22 @@ class MainWindow(QMainWindow):
 
     def _set_status(self, message, timeout=0):
         self.status_label.setText(message)
-        if timeout:
-            QTimer.singleShot(timeout, lambda: self._clear_status(message))
+        if not timeout:
+            return
+        # A timer owned by the window: it dies with the window instead of
+        # firing later against deleted widgets.
+        timer = getattr(self, "_status_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._clear_status)
+            self._status_timer = timer
+        timer.stop()
+        self._status_message = message
+        timer.start(timeout)
 
-    def _clear_status(self, message):
-        if self.status_label.text() == message:
+    def _clear_status(self):
+        if self.status_label.text() == getattr(self, "_status_message", ""):
             self.status_label.setText(self.tr("Ready"))
 
     # -- queue view --------------------------------------------------------
@@ -3513,11 +3808,12 @@ class MainWindow(QMainWindow):
         self.queue_up_btn.setText(self.tr("Up"))
         self.queue_down_btn = QToolButton()
         self.queue_down_btn.setText(self.tr("Down"))
+        self.queue_schedule_btn = QPushButton(self.tr("Start after…"))
         self.queue_clear_btn = QPushButton(self.tr("Clear finished"))
         for widget in (
             self.queue_pause_btn, self.queue_resume_btn, self.queue_retry_btn,
             self.queue_remove_btn, self.queue_priority, self.queue_up_btn,
-            self.queue_down_btn, self.queue_clear_btn,
+            self.queue_down_btn, self.queue_schedule_btn, self.queue_clear_btn,
         ):
             actions.addWidget(widget)
         actions.addStretch(1)
@@ -3620,6 +3916,7 @@ class MainWindow(QMainWindow):
         self.queue_priority.currentIndexChanged.connect(self._priority_changed)
         self.queue_up_btn.clicked.connect(lambda: self._move_selected_queue_item(-1))
         self.queue_down_btn.clicked.connect(lambda: self._move_selected_queue_item(1))
+        self.queue_schedule_btn.clicked.connect(self._schedule_selected_queue_item)
         self.queue_clear_btn.clicked.connect(self.queue_manager.clear_finished)
         self.queue_table.doubleClicked.connect(self._toggle_selected_queue_item)
         self.queue_model.rows_reordered.connect(self.queue_manager.move_item_to)
@@ -3684,6 +3981,24 @@ class MainWindow(QMainWindow):
         item = self._selected_queue_item()
         if item is not None:
             self.queue_manager.retry_item(item["id"])
+
+    def _schedule_selected_queue_item(self):
+        item = self._selected_queue_item()
+        if item is None:
+            self.status_label.setText(self.tr("Select a queue item first."))
+            return
+        dialog = StartAfterDialog(int(item.get("start_after") or 0), self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        when = dialog.timestamp()
+        self.queue_manager.schedule_item(item["id"], when)
+        if when:
+            self._log(
+                f"Scheduled {item['name']} for "
+                f"{datetime.fromtimestamp(when).strftime('%Y-%m-%d %H:%M')}."
+            )
+        else:
+            self._log(f"Cleared the schedule for {item['name']}.")
 
     def _remove_selected_queue_item(self):
         item = self._selected_queue_item()
@@ -3787,6 +4102,20 @@ class MainWindow(QMainWindow):
     def _bandwidth_tick(self):
         self._flush_usage()
         self._apply_bandwidth_policy()
+
+    def _check_power(self):
+        """Pause while on battery (and resume on AC) when the option is on."""
+        if not self.config.get("pause_on_battery", False):
+            return
+        battery = bandwidth.on_battery()
+        if battery and not self.queue_manager.is_paused():
+            self._battery_paused = True
+            self.queue_manager.pause_all()
+            self._log("Paused downloads: running on battery power.")
+        elif not battery and self._battery_paused:
+            self._battery_paused = False
+            self.queue_manager.resume_all()
+            self._log("Resumed downloads: on AC power again.")
 
     def _apply_bandwidth_policy(self):
         limit_kb = bandwidth.effective_limit_kb(self.config)
@@ -4184,9 +4513,15 @@ class MainWindow(QMainWindow):
     def _build_learning_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
+        heading_row = QHBoxLayout()
+        heading_logo = QLabel()
+        heading_logo.setPixmap(self._app_icon().pixmap(28, 28))
+        heading_row.addWidget(heading_logo)
         heading = QLabel(self.tr("Learning Center"))
         heading.setStyleSheet("font-size: 18px; font-weight: 600;")
-        layout.addWidget(heading)
+        heading_row.addWidget(heading)
+        heading_row.addStretch(1)
+        layout.addLayout(heading_row)
         split = QSplitter(Qt.Horizontal)
         left = QWidget()
         left_layout = QVBoxLayout(left)
@@ -4194,11 +4529,15 @@ class MainWindow(QMainWindow):
         self.learning_search = QLineEdit()
         self.learning_search.setPlaceholderText(self.tr("Search topics…"))
         self.learning_search.setClearButtonEnabled(True)
+        self.learning_search.setAccessibleName("Search help topics")
         self.learning_topics = QListWidget()
+        self.learning_topics.setWordWrap(True)
+        self.learning_topics.setAccessibleName("Help topics")
         self.learning_topics.setStyleSheet("QListWidget::item { padding: 8px 6px; }")
         left_layout.addWidget(self.learning_search)
         left_layout.addWidget(self.learning_topics, 1)
         self.learning_view = QTextBrowser()
+        self.learning_view.setAccessibleName("Help content")
         # Custom schemes (topic:, action:) must reach _learning_link_clicked.
         # With openExternalLinks on, QTextBrowser hands every link to the OS
         # instead of emitting anchorClicked (which is why topic: links popped
@@ -4215,6 +4554,7 @@ class MainWindow(QMainWindow):
         for topic in learning.topics(self._learning_language()):
             item = QListWidgetItem(topic["title"])
             item.setData(Qt.UserRole, topic["id"])
+            item.setToolTip(topic["title"])
             self.learning_topics.addItem(item)
         self.learning_topics.currentRowChanged.connect(self._show_learning_topic)
         self.learning_search.textChanged.connect(self._filter_learning_topics)
@@ -4235,8 +4575,12 @@ class MainWindow(QMainWindow):
         )
         if topic is None:
             return
+        dark = (
+            self.learning_view.palette().color(QPalette.Window).lightness() < 128
+        )
         self.learning_view.setHtml(
-            f"<h1>{html.escape(topic['title'])}</h1>" + topic["html"]
+            f"<h1>{html.escape(topic['title'])}</h1>"
+            + learning.themed_html(topic["html"], dark)
         )
 
     def _filter_learning_topics(self, text):
@@ -4393,6 +4737,9 @@ class MainWindow(QMainWindow):
         glossary_action = QAction(self.tr("Glossary"), self)
         glossary_action.triggered.connect(lambda: self._open_learning_topic("glossary"))
         help_menu.addAction(glossary_action)
+        about_action = QAction(self.tr("About Trawler"), self)
+        about_action.triggered.connect(self._show_about)
+        help_menu.addAction(about_action)
 
         # Keep the menu bar clear on the left and place app controls at the far right.
         corner = QWidget(self.menuBar())
@@ -4420,6 +4767,12 @@ class MainWindow(QMainWindow):
         pan_action = QAction("Import settings from Pan…", self)
         pan_action.triggered.connect(self.import_pan_settings)
         settings_menu.addAction(pan_action)
+        export_action = QAction("Export settings…", self)
+        export_action.triggered.connect(self.export_settings)
+        settings_menu.addAction(export_action)
+        import_backup_action = QAction("Import settings…", self)
+        import_backup_action.triggered.connect(self.import_settings_backup)
+        settings_menu.addAction(import_backup_action)
         settings_button.setMenu(settings_menu)
 
         self.speed_pill = QToolButton(corner)
@@ -4471,6 +4824,9 @@ class MainWindow(QMainWindow):
                 self.tr("Switch to the light theme") if dark
                 else self.tr("Switch to the dark theme")
             )
+        # The Learning Center HTML carries its own colours, so re-render it.
+        if hasattr(self, "learning_view") and hasattr(self, "learning_topics"):
+            self._show_learning_topic(self.learning_topics.currentRow())
 
     @staticmethod
     def _build_stylesheet(palette):
@@ -4488,6 +4844,10 @@ class MainWindow(QMainWindow):
         header_bg = palette.color(QPalette.AlternateBase).name()
         button_bg = palette.color(QPalette.Button).name()
         hover_bg = palette.color(QPalette.Midlight).name()
+        disabled_bg = (
+            palette.color(QPalette.Midlight).lighter(110) if dark
+            else palette.color(QPalette.Dark)
+        ).name()
         return BASE_STYLE + f"""
         QSplitter::handle {{ background: transparent; width: 6px; height: 6px; }}
         QSplitter::handle:hover {{ background: {accent}; border-radius: 3px; }}
@@ -4535,7 +4895,7 @@ class MainWindow(QMainWindow):
             padding: 3px 14px;
         }}
         QPushButton#primaryBtn:hover {{ background: {accent_hover}; }}
-        QPushButton#primaryBtn:disabled {{ background: {border}; color: {muted}; }}
+        QPushButton#primaryBtn:disabled {{ background: {disabled_bg}; color: {muted}; }}
         QPushButton#quickAction {{
             min-height: 30px;
             min-width: 260px;
@@ -4637,6 +4997,7 @@ class MainWindow(QMainWindow):
         dialog = ServerSettingsDialog(self.config, self.theme_name, self)
         dialog.activity.connect(self._log)
         dialog.groups_downloaded.connect(self._load_group_cache)
+        dialog.saved.connect(self._apply_settings_values)
         if section is not None:
             try:
                 dialog.select_section(int(section))
@@ -4648,20 +5009,24 @@ class MainWindow(QMainWindow):
         ):
             dialog.deleteLater()
         if result == QDialog.Accepted:
-            self.config.update(dialog.get_config())
-            self.theme_name = dialog.theme.currentData()
-            self.config["theme"] = self.theme_name
-            self._save_config()
-            self._apply_theme(self.theme_name)
-            self._log(
-                f"Settings saved for {self.config.get('host') or '(no server)'}:"
-                f"{self.config.get('port', 563)}."
-            )
-            self.queue_manager.set_config(self.config)
-            self._apply_browse_layout(self.config.get("browse_layout", "stacked"))
-            self._bandwidth_tick()
-            self._restart_automation()
-            self._load_group_cache()
+            self._apply_settings_values(dialog.get_config())
+
+    def _apply_settings_values(self, settings):
+        """Apply saved settings (from the dialog's Save button or its OK path)."""
+        self.config.update(settings)
+        self.theme_name = settings.get("theme") or self.theme_name
+        self.config["theme"] = self.theme_name
+        self._save_config()
+        self._apply_theme(self.theme_name)
+        self._log(
+            f"Settings saved for {self.config.get('host') or '(no server)'}:"
+            f"{self.config.get('port', 563)}."
+        )
+        self.queue_manager.set_config(self.config)
+        self._apply_browse_layout(self.config.get("browse_layout", "stacked"))
+        self._bandwidth_tick()
+        self._restart_automation()
+        self._load_group_cache()
 
     def _load_group_cache(self):
         primary = config.primary_server(self.config)
@@ -4740,18 +5105,88 @@ class MainWindow(QMainWindow):
         if not server["host"]:
             return
         servers = config.server_entries(self.config)
-        entry = next((item for item in servers if int(item.get("priority", 0)) == 0), None)
-        if entry is None:
-            servers.insert(0, server)
+        match = next(
+            (
+                item for item in servers
+                if item.get("host") == server["host"]
+                and int(item.get("port", 0)) == int(server["port"])
+            ),
+            None,
+        )
+        if match is not None:
+            # Same server: update its details but keep its place in the order.
+            priority = int(match.get("priority", 0))
+            match.update(server)
+            match["priority"] = priority
+        elif any(entry.get("host") for entry in servers):
+            # Never replace a working primary: the new server becomes a backup.
+            server["priority"] = max(int(e.get("priority", 0)) for e in servers) + 1
+            servers.append(server)
         else:
-            servers[servers.index(entry)] = server
+            servers = [server]
         self.config["servers"] = servers
+        primary = config.primary_server({"servers": servers})
         for key in ("host", "port", "ssl", "username", "password", "connections"):
-            self.config[key] = server[key]
+            self.config[key] = primary.get(key, "")
         self._save_config()
         self._log(f"Configured the Usenet server {server['host']}:{server['port']}.")
         self.queue_manager.set_config(self.config)
         self._load_group_cache()
+
+    def export_settings(self):
+        if not backup.available():
+            QMessageBox.information(
+                self, "Export settings",
+                "Encrypted export needs the 'cryptography' package "
+                "(pip install 'trawler[security]').",
+            )
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export settings", str(Path.home() / "trawler-settings.trawler"),
+            "Trawler settings (*.trawler);;All files (*)",
+        )
+        if not path:
+            return
+        password, ok = QInputDialog.getText(
+            self, "Export settings", "Password for the export:",
+            QLineEdit.Password,
+        )
+        if not ok or not password:
+            return
+        try:
+            backup.export_settings(path, self.config, password)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        self._log(f"Exported the settings to {path}.")
+
+    def import_settings_backup(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import settings", str(Path.home()),
+            "Trawler settings (*.trawler);;All files (*)",
+        )
+        if not path:
+            return
+        password, ok = QInputDialog.getText(
+            self, "Import settings", "Password of the export:", QLineEdit.Password,
+        )
+        if not ok:
+            return
+        try:
+            imported = backup.import_settings(path, password)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Import failed", str(exc))
+            return
+        answer = QMessageBox.question(
+            self, "Import settings",
+            "Apply the imported settings over your current ones?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._apply_settings_values(imported)
+        self._log(f"Imported the settings from {path}.")
 
     def import_external_settings(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -4882,7 +5317,7 @@ class MainWindow(QMainWindow):
         self.tray.show()
 
     def _app_icon(self):
-        path = Path(__file__).resolve().parent.parent / "assets" / "Trawler_Logo.jpeg"
+        path = config.LOGO_FILE
         if path.exists():
             return QIcon(str(path))
         return self.style().standardIcon(QStyle.SP_ComputerIcon)
@@ -4891,6 +5326,21 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def _show_about(self):
+        box = QMessageBox(self)
+        box.setWindowTitle(self.tr("About Trawler"))
+        box.setTextFormat(Qt.RichText)
+        version = _app_version()
+        name = f"{config.APP_TITLE} {version}" if version else config.APP_TITLE
+        box.setText(
+            f"<h3>{name}</h3>"
+            "<p>A GUI-first Usenet client for Linux: browse, search, read, post "
+            "and download, with everything cached locally.</p>"
+            "<p>Built with Python and PySide6 (Qt 6).</p>"
+        )
+        box.setIconPixmap(self._app_icon().pixmap(96, 96))
+        box.exec()
 
     def _tray_activated(self, reason):
         if reason == QSystemTrayIcon.Trigger:
@@ -5004,6 +5454,7 @@ class MainWindow(QMainWindow):
             return
         self._save_layout()
         self._save_config()
+        self.dbus.unregister()
         super().closeEvent(event)
 
     def _stop_all_jobs(self, timeout_ms=10000):

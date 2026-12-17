@@ -171,6 +171,11 @@ class NewznabClient:
             params["cat"] = category
         return self._parse(self._fetch(self._api_url(params)))
 
+    def check(self):
+        """Raise IndexerError unless the server answers and accepts the key."""
+        self.search("test", limit=1)
+        return f"Connected successfully to {self.name}."
+
     def _parse(self, data):
         return parse_feed(data, self.name)
 

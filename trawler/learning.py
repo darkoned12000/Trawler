@@ -3,14 +3,41 @@
 Each topic is a dict with an id, a title and a block of rich-text HTML.
 Diagrams are HTML tables so they work in both themes without image assets.
 """
+import re
+
+
+# Fills used by diagrams and callouts. The HTML is authored for the light
+# theme; themed_html() swaps the fills for dark equivalents at render time so
+# the same content stays readable in both themes (translated HTML included).
+LIGHT_FILLS = {
+    "blue": "#dbe7f3",
+    "green": "#dcefe1",
+    "amber": "#f7ecd6",
+    "red": "#f6dcd9",
+    "gray": "#eceef1",
+}
+
+DARK_FILLS = {
+    "#dbe7f3": "#233247",  # blue
+    "#dcefe1": "#1f3628",  # green
+    "#f7ecd6": "#3a3120",  # amber
+    "#f6dcd9": "#3c2624",  # red
+    "#eceef1": "#2b2f36",  # gray
+}
+
+_FILL_RE = re.compile("|".join(re.escape(colour) for colour in DARK_FILLS), re.IGNORECASE)
+
+
+def themed_html(html, dark=False):
+    """Recolour the diagram and callout fills for the active theme."""
+    if not dark:
+        return html or ""
+    return _FILL_RE.sub(lambda match: DARK_FILLS[match.group(0).lower()], html or "")
 
 
 def _flow(*steps):
     """A left-to-right diagram of labelled steps."""
-    fills = {
-        "blue": "#dbe7f3", "green": "#dcefe1", "amber": "#f7ecd6",
-        "red": "#f6dcd9", "gray": "#eceef1",
-    }
+    fills = LIGHT_FILLS
     cells = []
     for index, (label, colour) in enumerate(steps):
         if index:
@@ -28,10 +55,10 @@ def _pre(text):
 def _callout(kind, text):
     """Simple coloured tip / warning box."""
     colours = {
-        "tip": "#dcefe1",
-        "warn": "#f7ecd6",
-        "important": "#dbe7f3",
-        "danger": "#f6dcd9",
+        "tip": LIGHT_FILLS["green"],
+        "warn": LIGHT_FILLS["amber"],
+        "important": LIGHT_FILLS["blue"],
+        "danger": LIGHT_FILLS["red"],
     }
     bg = colours.get(kind, colours["tip"])
     labels = {
@@ -470,6 +497,10 @@ CONTEXT_HELP = {
     "min_completion": "Only show posts with at least this percentage of their declared parts cached.",
     "file_type": "Filter by the kind of file in the post.",
     "hide_seen": "Hide posts you have already marked as read.",
+    "junk": (
+        "Junk rules hide posts by poster or subject. Right-click a post and "
+        "choose Junk to hide it, or edit the rules from the same menu."
+    ),
     "threads": "Group text posts into reply threads.",
     "indexer_category": "Category used for indexer searches (press Enter in the search box to run them).",
     "post_search": "All words must match; prefix a word with - to exclude it.",

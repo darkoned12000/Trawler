@@ -21,6 +21,26 @@ class ArticleBuilderTests(unittest.TestCase):
         self.assertEqual(headers["Message-ID"], msgid)
         self.assertIn(b"Body text", article)
 
+    def test_cancel_article_is_a_control_message(self):
+        msgid, article = posting.build_cancel_article(
+            {"name": "Alice", "email": "alice@example.com"}, "<old@example.com>", ["alt.test"],
+        )
+        headers = message_from_bytes(article)
+        self.assertEqual(headers["Control"], "cancel <old@example.com>")
+        self.assertEqual(headers["Subject"], "cmsg cancel <old@example.com>")
+        self.assertEqual(headers["Newsgroups"], "alt.test")
+        self.assertEqual(headers["Message-ID"], msgid)
+
+    def test_supersede_article_carries_the_header(self):
+        _msgid, article = posting.build_text_article(
+            {"name": "Alice", "email": "alice@example.com"},
+            "Fixed subject", "Corrected body", ["alt.test"],
+            supersedes="<old@example.com>",
+        )
+        headers = message_from_bytes(article)
+        self.assertEqual(headers["Supersedes"], "<old@example.com>")
+        self.assertNotIn("Control", headers)
+
     def test_binary_articles_split_and_roundtrip(self):
         data = bytes(range(256)) * 20
         articles = posting.build_binary_articles(

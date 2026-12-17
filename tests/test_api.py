@@ -65,6 +65,28 @@ class ApiTests(QtTestCase):
             self.post("/pause", token="")
         self.assertEqual(raised.exception.code, 403)
 
+    def test_web_page_is_served_without_a_token(self):
+        request = urllib.request.Request(self.base + "/")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = response.read().decode()
+            self.assertIn("text/html", response.headers.get("Content-Type", ""))
+        self.assertIn("viewport", body)
+        self.assertIn("Trawler", body)
+
+    def test_browser_origins_must_be_local(self):
+        def fetch(origin):
+            request = urllib.request.Request(
+                self.base + "/status",
+                headers={"X-Api-Token": "secret", "Origin": origin},
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status
+
+        self.assertEqual(fetch(self.base), 200)
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            fetch("http://evil.example")
+        self.assertEqual(raised.exception.code, 403)
+
 
     def sab(self, query, body=b"", content_type=None):
         headers = {"Content-Type": content_type} if content_type else {}
