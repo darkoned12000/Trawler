@@ -93,6 +93,13 @@ def _as_int(value, default, low, high):
         return default
 
 
+def _valid_clock(value):
+    match = re.match(r"^(\d{1,2}):(\d{2})$", str(value or ""))
+    return (
+        bool(match) and int(match.group(1)) <= 23 and int(match.group(2)) <= 59
+    )
+
+
 def _normalise(loaded):
     """Merge a loaded config with the defaults and validate the types."""
     merged = copy.deepcopy(DEFAULT_CONFIG)
@@ -113,7 +120,7 @@ def _normalise(loaded):
     if merged.get("theme") not in ("system", "light", "dark"):
         merged["theme"] = "system"
     for key in ("download_start", "download_end", "night_start", "night_end"):
-        if not re.match(r"^\d{1,2}:\d{2}$", str(merged.get(key) or "")):
+        if not _valid_clock(merged.get(key)):
             merged[key] = DEFAULT_CONFIG[key]
     return merged
 
@@ -187,7 +194,9 @@ def _restore_passwords(payload):
 
 def _forget_passwords(payload):
     for entry in _credential_dicts(payload):
-        if entry.get("password"):
+        # Forget even when the field is blank: the secret may live only in the
+        # keyring after an earlier save.
+        if entry.get("host"):
             secrets.forget_password(
                 entry.get("host", ""), entry.get("port", 563), entry.get("username", "")
             )
@@ -219,6 +228,7 @@ def save_config(config):
                 try:
                     backup = CONFIG_FILE.with_name(CONFIG_FILE.name + ".bak")
                     backup.write_bytes(CONFIG_FILE.read_bytes())
+                    os.chmod(backup, 0o600)
                 except OSError:
                     pass
             os.replace(temp_name, CONFIG_FILE)

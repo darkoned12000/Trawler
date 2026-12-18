@@ -1,11 +1,11 @@
 """Background worker threads for server requests and downloads."""
 import os
 import shutil
+import socket
+import sqlite3
+import ssl
 import subprocess
 import tempfile
-import socket
-import ssl
-import sqlite3
 import threading
 import time
 from collections import deque
@@ -15,24 +15,28 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
-from . import codec
-from . import nzb
+from . import codec, nzb
+from .automation import item_matches_rules
+from .config import primary_server, server_label
 from .db import (
     add_server_stats,
     db_connect,
+    is_rss_seen,
     load_days_resume,
     rebuild_search_index,
     save_groups,
-    is_rss_seen,
     save_header_chunk,
     server_key,
     set_days_resume,
     update_group_range,
 )
-from .automation import item_matches_rules
-from .config import primary_server, server_label
 from .indexers import (
-    IndexerError, NewznabClient, fetch_url, fetch_url_with_headers, merge_results, parse_feed,
+    IndexerError,
+    NewznabClient,
+    fetch_url,
+    fetch_url_with_headers,
+    merge_results,
+    parse_feed,
 )
 from .nntp import (
     ArticleNotFound,
@@ -50,6 +54,7 @@ from .posting import (
 )
 from .postproc import is_encrypted_rar_header
 from .utils import human_size, safe_filename, unique_path
+
 
 class ServerJob(QThread):
     progress = Signal(str)

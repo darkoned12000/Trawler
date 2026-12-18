@@ -4,9 +4,9 @@ import unittest
 from email import message_from_bytes
 from pathlib import Path
 
-from trawler import codec, jobs, nntp, posting
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles
+from trawler import codec, jobs, nntp, posting
 
 
 class ArticleBuilderTests(unittest.TestCase):

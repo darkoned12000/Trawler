@@ -4,11 +4,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from trawler import codec, db, jobs, nntp
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import (
-    FakeNNTPServer, handler_for, sample_articles, uu_encode, yenc_encode, yenc_multipart,
+    FakeNNTPServer,
+    handler_for,
+    sample_articles,
+    uu_encode,
+    yenc_encode,
+    yenc_multipart,
 )
+from trawler import db, jobs, nntp
 
 
 def article(message_id, body_bytes, subject="post", encoding="8bit"):

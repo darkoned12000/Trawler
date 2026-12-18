@@ -2,8 +2,8 @@
 
 **Name:** Trawler (decided 2026-12-07; logo in `assets/Trawler_Logo.jpeg`)
 **Goal:** A simple, GUI-first Usenet binary downloader for Linux in the spirit of GrabIt: add a server, browse or search groups, click a post, download the files. No web UI, no separate indexer setup required for basic use.
-**Stack (current):** Python 3.9+, PySide6 (Qt 6), SQLite, custom NNTP client (`nntplib` was removed in Python 3.13).
-**Last updated:** 2026-12-10
+**Stack (current):** Python 3.13+, PySide6 (Qt 6), SQLite, custom NNTP client (`nntplib` was removed in Python 3.13).
+**Last updated:** 2026-12-18
 
 Legend: ✅ done · 🚧 in progress · ⬜ planned · 💡 idea / maybe
 
@@ -77,7 +77,7 @@ Known small items from Phase 0:
 
 - ✅ Hide the Description column when the server only repeats the group name
 - 🚧 Show estimated article counts more clearly (counts are `high - low + 1`, not exact) – the fetch dialog explains ranges and estimates; the group table still shows the raw count
-- ⬜ Move password storage to the system keyring (Secret Service / KWallet) with plain-file fallback
+- ✅ Move password storage to the system keyring (Secret Service / KWallet) with plain-file fallback
 
 ---
 
@@ -240,9 +240,9 @@ Known small items from Phase 0:
 - ✅ Auto-download from subscribed groups by filter rule (e.g. file type + minimum completion)
 - ✅ Command-line interface: `python -m trawler add file.nzb`, `status`, `pause`, `resume`
 - 💡 Scriptable CLI search flags: `usenet search "linux iso" --min-size 1G --add`
-- 🚧 Local API / D-Bus interface for scripting and integration with other apps (local HTTP API done; D-Bus not implemented)
+- ✅ Local API / D-Bus interface for scripting and integration with other apps (JSON API + SABnzbd subset, and org.trawler.Trawler with Pause/Resume/Status)
 - ✅ Shut down, suspend, or quit when the queue finishes (optional)
-- 💡 Optional headless/daemon mode with a minimal web UI for remote machines
+- 🚧 Optional headless/daemon mode with a minimal web UI for remote machines (a mobile-friendly web dashboard is served by the local API; headless mode is still open)
 - ✅ Sonarr/Radarr-style integration hooks (SABnzbd-compatible API subset + completion webhook)
 
 ---
@@ -267,7 +267,7 @@ remaining UI/UX work.
 - ✅ First-run wizard: pick a provider preset, enter credentials, test the connection
 - ✅ Provider presets (hostnames, SSL ports, connection limits) for popular providers
 - ✅ Settings dialog with sections: Servers, Downloads, Post-processing, Bandwidth, Indexers, Interface
-- 🚧 Localization/i18n support (language setting; de/fr/es catalogs; Learning Center content translated) – ui.py is mostly wrapped, dialogs.py is not
+- 🚧 Localization/i18n support (language setting; de/fr/es human catalogs plus nl/pt_BR/it/sv/nb/da/pl/ru/ja machine drafts; Learning Center content translated for de/fr/es) – dialogs.py is not fully wrapped
 - 🚧 Accessibility pass (screen reader labels, keyboard-only navigation, high contrast) – accessible names and shortcuts added, full pass pending
 - ✅ Log viewer with filtering and "copy diagnostics" for bug reports (credentials redacted)
 - 💡 Protocol inspector: raw NNTP conversation window with passwords redacted, for troubleshooting a new provider
@@ -277,7 +277,7 @@ remaining UI/UX work.
 ## Phase 8 — Advanced / optional features 💡
 
 - ✅ Posting binaries: yEnc encoding, splitting, PAR2 creation, NZB creation, upload job (the queue is in-memory)
-- ✅ Posting and replying to text articles with identity management
+- ✅ Posting and replying to text articles with identity management, drafts, a posting queue, and cancel/supersede of your own posts
 - ✅ Article caching so re-browsing a group is instant (SQLite, newest 500 articles)
 - ✅ Header compression (`XFEATURE COMPRESS GZIP` / `COMPRESS DEFLATE`) to speed up large header downloads
 - ✅ Kill-file / filters to hide spam posters or junk subjects, with a learning filter (right-click "Junk" hides a poster, a subject or similar subjects; scored rules with a manager dialog and a "Hide junk" toggle)
@@ -296,8 +296,8 @@ remaining UI/UX work.
 - ✅ Import settings and subscriptions from Pan and SABnzbd (GrabIt import dropped 2026-12-10: unmaintained and Windows-only)
 - 💡 Import download history from Pan (its article cache) – probably not worth it
 - ✅ Plugin system (Python plugins for post-processing and search providers)
-- 💡 Multi-user / remote control via a mobile-friendly web interface
-- 💡 Sync settings between machines (encrypted export/import file)
+- 🚧 Multi-user / remote control via a mobile-friendly web interface (local web dashboard done; multi-user and remote binding open)
+- ✅ Sync settings between machines (password-protected export/import file)
 
 ---
 
@@ -406,7 +406,7 @@ subset). The remaining gaps worth closing:
 
 - ⬜ Full SABnzbd API compatibility beyond the current subset (helps *arr
   apps and existing tools, and partly substitutes for a web UI)
-- ⬜ Optional web UI and headless/daemon mode for NAS and remote access
+- 🚧 Optional web UI and headless/daemon mode for NAS and remote access (local web dashboard done)
 - ⬜ Notification targets beyond desktop/webhook (email, Apprise-style) with
   per-event toggles
 - ⬜ Post-processing depth: direct unpack while downloading, cleanup lists
@@ -587,6 +587,42 @@ Still open from that review:
 
 ---
 
+### Code review follow-ups (2026-12-17/18, UI and backend reviews)
+
+Implemented from the UI review and the backend review of config, db, nntp,
+codec, bandwidth and cli:
+
+- ✅ ui.py split into a thin MainWindow plus ui_browse_tab, ui_downloads_tab,
+  ui_history_tab, ui_learning_tab, ui_automation, ui_theme and ui_widgets
+- ✅ Snapshot-based dirty tracking in Preferences: Save applies without
+  closing and Save/Close reflect pending edits
+- ✅ Queue progress-bar delegate, table padding, object-name typography,
+  server status colours, a resizable activity drawer and a live speed-pill
+  percentage
+- ✅ Schema initialisation under a lock (double-checked)
+- ✅ Guaranteed connection close in db.py (`_connection()`), queue_items via
+  one aggregate join, suggest_groups prefix dedupe
+- ✅ Wire-byte accounting once per socket chunk; adaptive read size when
+  rate-limited
+- ✅ ReDoS containment: regex search aborts after 15 s and always runs off
+  the UI thread
+- ✅ HTML preview styling (theme-aware default stylesheet)
+- ✅ MIME preview decode cap, PE offset bounds check, WebP/AVIF detection
+- ✅ config.json.bak is 0600; invalid clock strings are rejected; battery
+  detection by device type; keyring forget when "remember password" is off
+- ✅ SOCKS5 length validation, TLS-teardown-safe cancel, Windows-safe
+  post-processing kill
+
+Still open from those reviews:
+
+- ⬜ Keyring coverage for proxy passwords, indexer API keys and the API token
+- ⬜ CLI polish: progress bars and a `--json` flag
+- ⬜ Exact-block PAR2 volume fetching, propagation delay for fresh posts,
+  header-cache retention, sleep inhibition while downloading, archive peek,
+  backbone overlap advisor
+
+---
+
 ## Packaging and distribution ⬜
 
 - ⬜ `pyproject.toml` with pinned dependencies and an entry point
@@ -665,7 +701,7 @@ right-side post-details panel.
 - Whether to rewrite in another language/toolkit later (Rust + Qt/Tauri) if performance demands it
 - Default connection count and speed limits
 - Which external tools to require vs. make optional (`par2`, `unrar`, `7z`)
-- Credential storage: system keyring vs. plain-file fallback vs. never remembering the password
+- ✅ Credential storage: system keyring when available, plain-file fallback (0600)
 - License for the project (MIT, GPL-3.0, etc.)
 
 ---

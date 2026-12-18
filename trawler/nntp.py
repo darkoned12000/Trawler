@@ -10,6 +10,7 @@ from email import message_from_bytes
 from . import bandwidth
 from .utils import normalize_message_id, parse_header_date
 
+
 class NNTPError(Exception):
     """An error with a message that is safe to show to the user."""
 
@@ -450,7 +451,13 @@ class NNTPClient:
 
     def _read_more_raw(self):
         """More bytes from the server, exactly as sent."""
-        data = self.rfile.read1(65536)
+        size = 65536
+        rate = bandwidth.limiter.rate
+        if rate:
+            # Small reads when throttled: with a shared token bucket, big
+            # chunks make one connection sleep past the server's idle timeout.
+            size = min(size, max(4096, rate // 4))
+        data = self.rfile.read1(size)
         if data:
             # Account for actual wire bytes (compressed when compression is
             # on), once per socket chunk instead of once per decoded line.

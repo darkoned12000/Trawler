@@ -1,10 +1,9 @@
 """The background header-download job: caching, retention, cancel and days mode."""
-import time
 import unittest
 
-from trawler import db, jobs
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles
+from trawler import db, jobs
 
 
 class HeaderFetchJobTests(QtTestCase):

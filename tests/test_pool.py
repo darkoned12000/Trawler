@@ -3,9 +3,9 @@ import threading
 import time
 import unittest
 
+from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles
 from trawler import nntp
 from trawler.pool import ConnectionPool, is_too_many_connections
-from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles
 
 
 class ConnectionPoolTests(unittest.TestCase):

@@ -4,10 +4,10 @@ import unittest
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from tests.base import QtTestCase, process_until
 from trawler import automation, db, nntp
 from trawler.jobs import RssCheckJob
 from trawler.utils import in_time_window
-from tests.base import QtTestCase, process_until
 
 RSS_XML = b"""<?xml version="1.0"?>
 <rss version="2.0"><channel><title>Feed</title>

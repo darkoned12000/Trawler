@@ -1,8 +1,9 @@
 """Full-text header search, index building and saved searches."""
 import unittest
+from unittest.mock import patch
 
-from trawler import db, nntp
 from tests.base import DatabaseTestCase
+from trawler import db, nntp
 
 
 class SearchTests(DatabaseTestCase):
@@ -90,6 +91,9 @@ class SearchTests(DatabaseTestCase):
         self.assertEqual(total, 5)
         with self.assertRaises(ValueError):
             db.search_headers_regex(self.key, "(", 100)
+        with patch.object(db, "REGEX_TIME_LIMIT", -1):
+            with self.assertRaises(ValueError):
+                db.search_headers_regex(self.key, r"Linux", 100)
 
 
 if __name__ == "__main__":

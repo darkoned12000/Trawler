@@ -23,6 +23,8 @@ from email.parser import BytesParser
 from html import escape
 from html.parser import HTMLParser
 
+from .utils import human_size
+
 # A uuencoded section can start after a banner ("CUT HERE", signatures, ...).
 UU_BEGIN_RE = re.compile(rb"(?m)^begin [0-7]{3} ")
 
@@ -315,11 +317,16 @@ def sniff_type(data):
         if head.startswith(signature):
             return label
     if len(data) >= 12 and data[4:8] == b"ftyp":
+        if data[8:12] in (b"avif", b"avis"):
+            return "AVIF image"
         return "MP4 video"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "WebP image"
     if head.startswith(b"MZ"):
         # Many formats start with the letters MZ; require a DOS stub or PE header.
         offset = int.from_bytes(data[0x3C:0x40], "little") if len(data) >= 0x40 else 0
-        if data[offset:offset + 4] == b"PE\x00\x00" or b"This program cannot be run in DOS mode" in data[:0x400]:
+        pe_header = 0 <= offset <= len(data) - 4 and data[offset:offset + 4] == b"PE\x00\x00"
+        if pe_header or b"This program cannot be run in DOS mode" in data[:0x400]:
             return "Windows executable"
     if head.startswith(b"PAR2"):
         return "PAR2 recovery data"
@@ -328,13 +335,14 @@ def sniff_type(data):
     return "unknown binary data"
 
 
-IMAGE_LABELS = ("PNG image", "JPEG image", "GIF image")
+IMAGE_LABELS = ("PNG image", "JPEG image", "GIF image", "WebP image", "AVIF image")
 VIDEO_LABELS = ("Matroska/WebM video", "MP4 video")
 
 TYPE_EXTENSIONS = {
     "RAR archive": ".rar", "ZIP archive": ".zip", "7z archive": ".7z",
     "gzip archive": ".gz", "xz archive": ".xz", "bzip2 archive": ".bz2",
     "PNG image": ".png", "JPEG image": ".jpg", "GIF image": ".gif",
+    "WebP image": ".webp", "AVIF image": ".avif",
     "PDF document": ".pdf", "MP3 audio": ".mp3", "FLAC audio": ".flac",
     "Ogg media": ".ogg", "Matroska/WebM video": ".mkv", "MP4 video": ".mp4",
     "PAR2 recovery data": ".par2", "Windows executable": ".exe",
@@ -378,6 +386,8 @@ def _mime_preview(headers, body):
     except Exception:
         return None
     texts, htmls, images, attachments = [], [], [], []
+    decoded_total = 0
+    truncated = False
     for part in message.walk():
         if part.is_multipart():
             continue
@@ -386,6 +396,11 @@ def _mime_preview(headers, body):
             payload = part.get_payload(decode=True) or b""
         except Exception:
             continue
+        decoded_total += len(payload)
+        if decoded_total > MAX_PREVIEW_MEDIA:
+            # A crafted multipart post must not balloon memory during preview.
+            truncated = True
+            break
         if kind.startswith("text/"):
             try:
                 text = part.get_content()
@@ -417,6 +432,8 @@ def _mime_preview(headers, body):
             notes.append(f"Embedded image: {name} ({len(data):,} bytes) - too large to preview.")
     for name, size in attachments:
         notes.append(f"Attachment: {name} ({size:,} bytes).")
+    if truncated:
+        notes.append("More parts were skipped: the post is too large to preview fully.")
     if notes:
         preview["text"] += "\n\n" + "\n".join(notes)
     if images and len(images[0][1]) <= MAX_PREVIEW_MEDIA:
@@ -552,7 +569,11 @@ def format_preview(preview):
     if preview["part"]:
         lines.append(f"Part: {preview['part']} of {preview['total'] or '?'}")
     if preview["size"]:
-        lines.append(f"File size: {preview['size']:,} bytes")
-    lines.append(f"This part: {preview['data_size']:,} bytes")
+        lines.append(
+            f"File size: {human_size(preview['size'])} ({preview['size']:,} bytes)"
+        )
+    lines.append(
+        f"This part: {human_size(preview['data_size'])} ({preview['data_size']:,} bytes)"
+    )
     lines.append(f"Detected content: {preview['detected']}")
     return "\n".join(lines)

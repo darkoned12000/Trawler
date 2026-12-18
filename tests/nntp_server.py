@@ -4,7 +4,6 @@ Only binds to 127.0.0.1; no real provider or internet access is needed.
 """
 import socket
 import threading
-import zlib
 import time
 import zlib
 

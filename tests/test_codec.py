@@ -3,8 +3,8 @@ import base64
 import unittest
 from email import message_from_bytes
 
-from trawler import codec
 from tests.nntp_server import uu_encode, yenc_encode
+from trawler import codec
 
 
 class HtmlSanitizerTests(unittest.TestCase):
@@ -158,6 +158,15 @@ class PreviewTests(unittest.TestCase):
         summary = codec.format_preview(preview)
         self.assertIn("Binary post (yEnc)", summary)
         self.assertIn("RAR archive", summary)
+
+    def test_sniff_type_webkit_images_and_bad_pe_offset(self):
+        self.assertEqual(codec.sniff_type(b"RIFF\x24\x00\x00\x00WEBPVP8 "), "WebP image")
+        self.assertEqual(codec.sniff_type(b"\x00\x00\x00\x20ftypavif...."), "AVIF image")
+        # A bogus PE offset must not be trusted (it points past the data).
+        self.assertEqual(
+            codec.sniff_type(b"MZ" + b"\x00" * 0x3A + b"\xff\xff\xff\x7f"),
+            "unknown binary data",
+        )
 
     def test_preview_text_article(self):
         preview = codec.preview_article(

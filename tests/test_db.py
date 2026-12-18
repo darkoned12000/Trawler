@@ -5,8 +5,8 @@ import unittest
 from datetime import datetime, timezone
 from email.utils import format_datetime
 
-from trawler import config, db, nntp
 from tests.base import DatabaseTestCase
+from trawler import config, db, nntp
 
 
 def record(article, subject=None, date=None, size=None):

@@ -5,7 +5,6 @@ Diagrams are HTML tables so they work in both themes without image assets.
 """
 import re
 
-
 # Fills used by diagrams and callouts. The HTML is authored for the light
 # theme; themed_html() swaps the fills for dark equivalents at render time so
 # the same content stays readable in both themes (translated HTML included).
@@ -911,12 +910,62 @@ GLOSSARY_TOPIC = {
     ),
 }
 
+# A colour NFO-style card about the app itself.
+_ABOUT_NFO = (
+    '<pre style="margin: 4px 0; line-height: 1.3;">'
+    '<span style="color: #6aa9e9;">▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄</span>\n'
+    '<span style="color: #6aa9e9;">█</span>  <b>T R A W L E R</b>\n'
+    '<span style="color: #6aa9e9;">█</span>  <span style="color: #8a8f98;">a Usenet client for Linux</span>\n'
+    '<span style="color: #6aa9e9;">█</span>  <span style="color: #8a8f98;">reader · downloader · poster</span>\n'
+    '<span style="color: #6aa9e9;">▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀</span>\n'
+    "\n"
+    '  <span style="color: #3f9b55;">Release</span>  .. Trawler\n'
+    '  <span style="color: #3f9b55;">Platform</span> . Linux · Qt 6 (PySide6) · Python\n'
+    '  <span style="color: #3f9b55;">Storage</span>  .. local SQLite cache\n'
+    '  <span style="color: #3f9b55;">Network</span>  .. NNTP over SSL/TLS · multi-server\n'
+    '  <span style="color: #3f9b55;">Extras</span>   .. NZB · PAR2 · extraction · posting\n'
+    "</pre>"
+)
+
+ABOUT_TOPIC = {
+    "id": "about",
+    "title": "About Trawler",
+    "html": (
+        _ABOUT_NFO
+        + "<p><b>What is Trawler?</b></p>"
+        "<p>Trawler is a GUI-first Usenet client for Linux: browse and search "
+        "newsgroups, read and post text discussions, and download binaries with "
+        "NZB import, PAR2 repair and archive extraction - all backed by a local "
+        "SQLite cache.</p>"
+        "<p><b>What it offers over many other clients</b></p>"
+        "<ul>"
+        "<li><b>Reader and downloader in one window</b> - threaded reading, "
+        "article preview and posting live next to the binary download queue, "
+        "instead of being split across separate tools.</li>"
+        "<li><b>Local-first</b> - headers, groups and the queue are cached on "
+        "your machine, so browsing, searching and the queue work offline and stay "
+        "fast.</li>"
+        "<li><b>Linux native, GUI first</b> - a Qt 6 desktop app rather than a "
+        "web interface or a Windows-only tool.</li>"
+        "<li><b>Multi-server friendly</b> - a primary plus backup/fill accounts "
+        "on other backbones, with per-server statistics, instead of being tied to "
+        "one provider.</li>"
+        "<li><b>Private by default</b> - no telemetry or cloud accounts, and TLS "
+        "certificates are always verified.</li>"
+        "<li><b>Learn as you go</b> - this Learning Center is built in, because "
+        "Usenet rarely explains itself.</li>"
+        "<li><b>Scriptable</b> - a local JSON API, a SABnzbd-compatible endpoint, "
+        "a CLI and D-Bus.</li>"
+        "</ul>"
+    ),
+}
+
 TOPICS = (
     TOPICS                          # welcome … modern-workflow
     + PRACTICAL_TOPICS              # two-worlds, usenet-vs-p2p, backbones, …
     + DISCOVERY_TOPICS
     + USING_TOPICS
-    + [GLOSSARY_TOPIC]              # always last
+    + [ABOUT_TOPIC, GLOSSARY_TOPIC]  # about, then the glossary
 )
 
 

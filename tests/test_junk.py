@@ -3,7 +3,6 @@ import unittest
 
 from trawler import junk
 
-
 HEADER = {
     "author": "Spam Bot <spam@example.com>",
     "subject": 'Re: [01/20] - "Some.Release.2024.1080p.rar" yEnc (12/50)',

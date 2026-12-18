@@ -8,8 +8,10 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from . import config, nzb
-from .cli import COMMANDS, base_url, run, settings as cli_settings
-from .ui import MainWindow, install_qt_message_filter
+from .cli import COMMANDS, base_url, run
+from .cli import settings as cli_settings
+from .ui import MainWindow
+from .ui_theme import install_qt_message_filter
 
 
 def _open_targets(arguments):

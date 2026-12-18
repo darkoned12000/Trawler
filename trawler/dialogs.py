@@ -1,11 +1,10 @@
 """Settings, group directory and header fetch dialogs."""
 import html
 import json
-import re
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QLocale, QPointF, QTime, Qt, Signal
+from PySide6.QtCore import QDateTime, QLocale, QPointF, Qt, QTime, Signal
 from PySide6.QtGui import (
     QAction,
     QFont,
@@ -63,7 +62,8 @@ from .db import (
     update_wishlist_health,
     vacuum,
 )
-from .indexers import CATEGORIES as INDEXER_CATEGORIES, NewznabClient
+from .indexers import CATEGORIES as INDEXER_CATEGORIES
+from .indexers import NewznabClient
 from .jobs import AvailabilityJob, IndexerTestJob, PortScanJob, PostJob, ServerJob
 from .models import FILE_TYPE_FILTERS, PosterModel
 from .parsing import group_category, group_type
@@ -2162,6 +2162,7 @@ class LogViewerDialog(QDialog):
 
     def diagnostics_text(self):
         import platform
+
         from PySide6 import __version__ as pyside_version
         header = [
             "Trawler diagnostics",

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
+
 def parse_header_date(value):
     """Best-effort RFC 2822 date -> epoch seconds (0 when unknown)."""
     try:

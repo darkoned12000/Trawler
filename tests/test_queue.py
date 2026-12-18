@@ -4,10 +4,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from trawler import db
-from trawler.queue import QueueManager
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import FakeNNTPServer, handler_for, yenc_multipart
+from trawler import db
+from trawler.queue import QueueManager
 
 
 class QueueManagerTests(QtTestCase):

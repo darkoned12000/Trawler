@@ -1,10 +1,15 @@
 """NNTP protocol handling for header retrieval."""
 import unittest
 
-from trawler import nntp
 from tests.nntp_server import (
-    FakeNNTPServer, FakeProxy, handler_for, over_line, parse_range, sample_articles,
+    FakeNNTPServer,
+    FakeProxy,
+    handler_for,
+    over_line,
+    parse_range,
+    sample_articles,
 )
+from trawler import nntp
 
 
 class HeaderProtocolTests(unittest.TestCase):

@@ -35,16 +35,19 @@ paths and API keys before committing them.
 - **Browse and read** - group discovery, subscriptions with folders and
   favorites, incremental header fetching (`OVER` → `XOVER` → `HDR`, cancel and
   resume), multipart merging into collections, a threaded text view, article
-  preview, filters and sorting, bookmarks, tags, notes, poster profiles and
-  image thumbnails.
+  preview (plain text, NFO/checksum and safe HTML), filters and sorting,
+  bookmarks, tags, notes, poster profiles, image thumbnails, a scored
+  kill-file with a learning filter, and watched threads with unread counts
+  and next-unread navigation.
 - **Search** - instant full-text search over cached headers (SQLite FTS5),
   regex and "smart" queries, saved searches with new-result badges, plus
-  Newznab indexer search and NZB retrieval.
+  Newznab indexer search and NZB retrieval. Crossposted articles appear once.
 - **Download** - a persistent queue (pause/resume, priorities, drag-to-reorder,
-  retry of missing parts), parallel connection pools per server, yEnc/uuencode/
-  base64 decoding with CRC32 checks, disk-space guards, a live speed graph,
-  sequential download, and a speed limit with a day/night schedule and monthly
-  quota tracking.
+  multi-select, per-item "start after" scheduling, retry of missing parts),
+  parallel connection pools per server, yEnc/uuencode/base64 decoding with
+  CRC32 checks, disk-space guards, a live speed graph and per-item progress
+  bars, sequential download, a speed limit with a day/night schedule and
+  monthly quota tracking, and pausing while on battery.
 - **Post-processing** - NZB import/export (menu, drag & drop, CLI, watch
   folder), PAR2 verify/repair, deobfuscation from PAR2 metadata, RAR/ZIP/7z
   extraction with a password list, cleanup, category folders and an optional
@@ -54,14 +57,17 @@ paths and API keys before committing them.
   IPv6 and verified SSL/TLS.
 - **Automation** - RSS feeds with include/exclude/size/category rules, a
   download time window, auto-subscribe and auto-download patterns, a completion
-  webhook, a local JSON API (with a SABnzbd-compatible subset), a CLI, and
+  webhook, a local JSON API (with a SABnzbd-compatible subset) and a
+  mobile-friendly web dashboard, a CLI, D-Bus (Pause/Resume/Status), and
   optional quit/suspend/shutdown when the queue finishes.
 - **Posting** - threaded text replies and binary uploads (split, yEnc-encoded,
   optional PAR2, with a generated NZB).
 - **Desktop and help** - dark/light/system themes, a remembered layout, tray
   icon with quick pause, desktop notifications, History and statistics, a
-  plugin system, settings import from SABnzbd and Pan, a filterable activity
-  console with diagnostics export, and the Learning Center.
+  plugin system, settings import from SABnzbd and Pan, password storage in the
+  system keyring when available, password-protected settings export/import, UI
+  translations, a filterable activity console with diagnostics export, and the
+  Learning Center (including an About Trawler topic).
 
 ## Requirements
 
@@ -70,6 +76,9 @@ paths and API keys before committing them.
 - [PySide6](https://pypi.org/project/PySide6/) 6.6 or newer (developed against
   6.12.1) and `defusedxml` - both installed by `pip` below.
 - A Usenet provider account (host, port, optional username/password).
+- Optional: the `keyring` and `cryptography` packages
+  (`pip install '.[security]'`) for system-keyring password storage and
+  encrypted settings export.
 
 ## Installation
 
@@ -178,6 +187,8 @@ The Learning Center tab covers all of this in more depth, with diagrams.
 - Connections are pooled per server (**Parallel connections** in Settings →
   Servers, default 4). The pool reuses authenticated connections, reconnects
   with backoff and backs off if the provider reports a connection limit.
+- Queue rows can be multi-selected (Ctrl/Shift) for removal, retry or a
+  priority change, and **Start after…** holds an item until a chosen time.
 - Speed limits live in the Downloads tab (quick toggle) or **Settings →
   Bandwidth**, together with day/night limits and the monthly quota (quota
   warnings only, it does not stop downloads). **Sequential download** grows
@@ -210,6 +221,10 @@ Everything lives in **Settings → Automation**:
 - **Local API** - optional JSON API on `127.0.0.1` with a SABnzbd-compatible
   subset at `/api`, so Sonarr/Radarr can use Trawler as a download client
   (use `api_token` from the config as the API key).
+- **Web dashboard** - with the API enabled, `http://127.0.0.1:<api port>/`
+  serves a mobile-friendly page with the queue and Pause/Resume buttons.
+- **D-Bus** - `org.trawler.Trawler` at `/Trawler` exposes `Pause`, `Resume`
+  and `Status` on the session bus.
 
 ### Posting
 
@@ -341,6 +356,10 @@ NewsReader/
 │   ├── indexers.py, automation.py     # Newznab client, RSS/auto rules
 │   ├── plugins.py, importers.py       # plugins, settings import
 │   ├── ui.py, dialogs.py, learning.py # main window, dialogs, help content
+│   ├── ui_browse_tab.py, ui_downloads_tab.py # per-tab parts of the window
+│   ├── ui_history_tab.py, ui_learning_tab.py, ui_automation.py
+│   ├── ui_theme.py, ui_widgets.py     # palettes/stylesheets and custom widgets
+│   ├── junk.py, backup.py, secrets.py, dbus_service.py
 │   └── ...
 ├── assets/                  # logo, desktop-entry and MIME templates, screenshots/
 ├── examples/                # sample NZB, PAR2 demo set, fake indexer
@@ -363,13 +382,18 @@ NewsReader/
 | NZB / post-processing | `nzb.py` – `parse_nzb`, `build_nzb`; `postproc.py` – `PostProcessJob` |
 | Indexers / automation | `indexers.py` – `NewznabClient`; `automation.py` – `download_window`, `item_matches_rules` |
 | Background work | `jobs.py` – `ServerJob`, `HeaderFetchJob`, `DownloadJob`, `IndexerTestJob` |
-| UI | `ui.py` – `MainWindow`; `dialogs.py` – the dialogs; `learning.py` – help content |
+| UI | `ui.py` – `MainWindow`; `ui_*_tab.py` – the tab mixins; `ui_theme.py` / `ui_widgets.py` – styling and widgets; `dialogs.py` – the dialogs; `learning.py` – help content |
+| Filters | `junk.py` – kill-file rules and scoring |
+| Security / integration | `secrets.py` – keyring; `backup.py` – encrypted export; `dbus_service.py` – D-Bus |
 | Scripting | `api.py` – `ApiServer`; `cli.py` – `run` |
 
 ## Development notes
 
 - UI work never blocks on the network: server requests and downloads run in
   `QThread` subclasses and report through signals.
+- The UI is split by area: `ui.py` keeps `MainWindow` (menus, lifecycle,
+  settings), and each tab is a mixin in its own `ui_*_tab.py` file; they share
+  the window's state.
 - The database schema is created/migrated lazily and idempotently in
   `db_connect()` - additive `ALTER TABLE` checks, no migration framework.
 - Header rows are cached per (server, group, article); re-fetching keeps their
@@ -392,9 +416,12 @@ NewsReader/
   for older ones.
 - Packaging (AppImage, Flatpak, deb/rpm) is not set up yet - desktop-entry and
   MIME templates exist in `assets/`.
-- Scripting is HTTP-based; there is no D-Bus interface.
-- UI translations exist for German, Spanish and French, but coverage is
-  partial, and the accessibility pass is not a full audit.
+- Scripting is HTTP-based plus a minimal D-Bus interface (Pause/Resume/Status);
+  the web dashboard listens on `127.0.0.1` only.
+- UI translations exist for German, Spanish and French (human) plus Dutch,
+  Brazilian Portuguese, Italian, Swedish, Norwegian, Danish, Polish, Russian
+  and Japanese (machine-drafted, pending native review); the accessibility
+  pass is not a full audit.
 
 ## Security and privacy
 

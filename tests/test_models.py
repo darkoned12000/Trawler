@@ -4,8 +4,8 @@ import unittest
 from PySide6.QtCore import QModelIndex, Qt
 from PySide6.QtGui import QColor, QFont
 
-from trawler import models
 from tests.base import QtTestCase
+from trawler import models
 
 
 def header(article, subject, author="alice", ts=1_800_000_000, size=100, seen=0, bookmarked=0):

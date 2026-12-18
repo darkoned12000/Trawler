@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from trawler import config, secrets
 from tests.base import DatabaseTestCase
+from trawler import config, secrets
 
 
 class _FakeKeyring:
@@ -82,6 +82,12 @@ class LegacyMigrationTests(DatabaseTestCase):
         self.assertEqual(saved["servers"][0]["password"], "")
         self.assertEqual(saved["proxy"]["password"], "")
         self.assertEqual(saved["api_token"], "keep")
+
+    def test_invalid_clock_values_fall_back_to_defaults(self):
+        config.save_config({"download_start": "99:99", "night_end": "12:75"})
+        loaded = config.load_config()
+        self.assertEqual(loaded["download_start"], "00:00")
+        self.assertEqual(loaded["night_end"], "07:00")
 
     def test_corrupt_config_is_moved_aside(self):
         config.CONFIG_DIR.mkdir(parents=True)

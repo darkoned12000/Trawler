@@ -3,14 +3,26 @@ import re
 import time
 from datetime import datetime
 
-from PySide6.QtCore import QAbstractItemModel, QAbstractTableModel, QMimeData, QModelIndex, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractItemModel,
+    QAbstractTableModel,
+    QMimeData,
+    QModelIndex,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QColor, QFont
 
 from .learning import help_text
 from .parsing import common_title, file_category, group_category, parse_subject
 from .utils import (
-    date_with_age, display_header_date, format_duration, format_speed, human_size,
-    normalize_message_id, parse_references,
+    date_with_age,
+    display_header_date,
+    format_duration,
+    format_speed,
+    human_size,
+    normalize_message_id,
+    parse_references,
 )
 
 GROUP_HEADER_HELP = {

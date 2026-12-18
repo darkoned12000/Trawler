@@ -6,12 +6,40 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from trawler import bandwidth, config, db, dialogs, learning, nntp, nzb, ui
 from PySide6.QtCore import QDateTime, QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QDialog, QHeaderView, QLabel, QLineEdit, QMessageBox, QTableView
+from PySide6.QtWidgets import (
+    QDialog,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QTableView,
+)
+
 from tests.base import QtTestCase, process_until
-from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles, yenc_multipart
+from tests.nntp_server import (
+    FakeNNTPServer,
+    handler_for,
+    sample_articles,
+    yenc_multipart,
+)
+from trawler import (
+    bandwidth,
+    config,
+    db,
+    dialogs,
+    learning,
+    nntp,
+    nzb,
+    ui,
+    ui_automation,
+    ui_browse_tab,
+    ui_downloads_tab,
+    ui_theme,
+    ui_widgets,
+)
 
 
 class MainWindowTests(QtTestCase):
@@ -39,11 +67,11 @@ class MainWindowTests(QtTestCase):
         ])
 
     def test_qt_message_filter_hides_only_noise(self):
-        self.assertFalse(ui.should_show_qt_message(
+        self.assertFalse(ui_theme.should_show_qt_message(
             "This plugin supports grabbing the mouse only for popup windows"
         ))
-        self.assertFalse(ui.should_show_qt_message("qt.text.font.db: something"))
-        self.assertTrue(ui.should_show_qt_message("QObject::connect: No such signal"))
+        self.assertFalse(ui_theme.should_show_qt_message("qt.text.font.db: something"))
+        self.assertTrue(ui_theme.should_show_qt_message("QObject::connect: No such signal"))
 
     def test_window_builds(self):
         self.assertIsNotNone(self.win.post_tree.model())
@@ -144,7 +172,7 @@ class MainWindowTests(QtTestCase):
             for n in range(1, 6)
         ]
         self.seed(headers, high=5)
-        with patch.object(ui, "POST_LOAD_LIMIT", 2), patch.object(ui, "POST_LOAD_STEP", 2):
+        with patch.object(ui_browse_tab, "POST_LOAD_LIMIT", 2), patch.object(ui_browse_tab, "POST_LOAD_STEP", 2):
             self.win._show_group("alt.ui")
             self.assertEqual(self.win.post_model.rowCount(), 2)
             self.assertFalse(self.win.load_more_btn.isHidden())
@@ -426,7 +454,7 @@ class MainWindowTests(QtTestCase):
         self.win.regex_check.setChecked(True)
         self.win.global_search.setText(r"Linux\.(ISO|Movie)")
         self.win._reload_posts()
-        self.assertEqual(self.win.post_model.rowCount(), 1)
+        self.assertTrue(process_until(self.app, lambda: self.win.post_model.rowCount() == 1))
 
     def test_smart_search_interprets_size_and_type(self):
         db.save_groups(self.key, [("alt.one", 2, "", "y", 2, 1)])
@@ -641,7 +669,7 @@ class MainWindowTests(QtTestCase):
         self.win._postprocess_queue = [(["x"], [], None)]
         self.win._details_visible = True
         self.win.config["auto_rules"] = [{"group": "alt.ui"}]
-        with patch.object(ui, "scan_auto_downloads", return_value=[]):
+        with patch.object(ui_automation, "scan_auto_downloads", return_value=[]):
             self.win._run_auto_rules()
             self.assertTrue(process_until(self.app, lambda: not self.win._auto_scanning))
         self.assertEqual(self.win._log_lines, ["kept"])
@@ -688,9 +716,9 @@ class MainWindowTests(QtTestCase):
         self.assertIn("Trawler post summary", QGuiApplication.clipboard().text())
 
     def test_health_and_sparkline_delegates_installed(self):
-        self.assertIsInstance(self.win.post_tree.itemDelegateForColumn(1), ui.HealthDelegate)
+        self.assertIsInstance(self.win.post_tree.itemDelegateForColumn(1), ui_widgets.HealthDelegate)
         self.assertIsInstance(
-            self.win.subscribed_groups_table.itemDelegateForColumn(4), ui.SparklineDelegate
+            self.win.subscribed_groups_table.itemDelegateForColumn(4), ui_widgets.SparklineDelegate
         )
 
     def test_discovery_and_poster_dialogs(self):
@@ -878,6 +906,11 @@ class MainWindowTests(QtTestCase):
                     self.assertEqual(QCoreApplication.translate("MainWindow", "Ready"), ready)
                 finally:
                     self.app.removeTranslator(translator)
+
+    def test_learning_center_has_an_about_topic(self):
+        ids = [topic["id"] for topic in learning.topics()]
+        self.assertIn("about", ids)
+        self.assertEqual(ids[-1], "glossary")
 
     def test_learning_center_navigates_and_filters(self):
         self.assertEqual(self.win.learning_topics.count(), len(learning.TOPICS))
@@ -1070,10 +1103,10 @@ class MainWindowTests(QtTestCase):
 
     def test_preview_wrap_toggle(self):
         self.win._set_preview_wrap(False)
-        self.assertEqual(self.win.article_preview.lineWrapMode(), ui.QPlainTextEdit.NoWrap)
+        self.assertEqual(self.win.article_preview.lineWrapMode(), QPlainTextEdit.NoWrap)
         self.assertFalse(self.win.config["preview_wrap"])
         self.win._set_preview_wrap(True)
-        self.assertEqual(self.win.article_preview.lineWrapMode(), ui.QPlainTextEdit.WidgetWidth)
+        self.assertEqual(self.win.article_preview.lineWrapMode(), QPlainTextEdit.WidgetWidth)
 
     def test_preview_highlights_quotes_urls_and_signatures(self):
         self.win.article_preview.setPlainText(
@@ -1100,6 +1133,15 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.info_viewer.table.rowCount(), 1)
         self.win._article_loaded("<y>", "raw text")
         self.assertIs(self.win.article_stack.currentWidget(), self.win.info_viewer)
+
+    def test_html_article_gets_theme_styles(self):
+        self.win.preview_message_id = "<m>"
+        self.win.preview_name = "post.txt"
+        self.win._article_html_ready("<m>", "<blockquote>quoted</blockquote>")
+        sheet = self.win.article_html.document().defaultStyleSheet()
+        self.assertIn("blockquote", sheet)
+        self.assertIn("border-left", sheet)
+        self.assertIs(self.win.article_stack.currentWidget(), self.win.article_html)
 
     def test_single_part_posts_auto_load_the_preview(self):
         self.seed_sample()
@@ -1216,7 +1258,7 @@ class MainWindowTests(QtTestCase):
             captured.update(settings)
             return MagicMock()
 
-        with patch.object(ui, "PostProcessJob", side_effect=fake_job):
+        with patch.object(ui_downloads_tab, "PostProcessJob", side_effect=fake_job):
             self.win._postprocess_queue.append((["/tmp/x"], ["secret"], None))
             self.win._run_next_postprocess()
         self.assertEqual(captured["passwords"], ["known", "secret"])
@@ -1243,7 +1285,7 @@ class MainWindowTests(QtTestCase):
         def row(group, seen):
             return (1, "subject", "author", "date", 100, 10, "<same>", 1, seen, 0, "", group)
 
-        deduped = ui.dedupe_crossposts([row("x.y", 1), row("a.b", 0), row("a.b", 0)])
+        deduped = ui_browse_tab.dedupe_crossposts([row("x.y", 1), row("a.b", 0), row("a.b", 0)])
         self.assertEqual(len(deduped), 1)
         self.assertEqual(deduped[0][11], "a.b")  # the unread copy wins
 
@@ -1409,6 +1451,24 @@ class MainWindowTests(QtTestCase):
              patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.Yes):
             self.win.import_settings_backup()
         self.assertEqual(self.win.config["download_dir"], "")
+
+    def test_queue_multi_select_remove(self):
+        key = self.win.queue_manager.server
+        db.queue_insert(key, "g", "one.bin", "", "/tmp", 1, 1, 1, 0, [(1, "<a>", 1, 1)])
+        db.queue_insert(key, "g", "two.bin", "", "/tmp", 1, 1, 1, 0, [(2, "<b>", 1, 1)])
+        self.win.queue_manager.reload()
+        self.win._refresh_queue_view()
+        self.assertEqual(self.win.queue_model.rowCount(), 2)
+        selection = self.win.queue_table.selectionModel()
+        for row in (0, 1):
+            selection.select(
+                self.win.queue_model.index(row, 0),
+                QItemSelectionModel.Select | QItemSelectionModel.Rows,
+            )
+        self.assertEqual(len(self.win._selected_queue_items()), 2)
+        self.win._remove_selected_queue_item()
+        self.assertEqual(self.win.queue_model.rowCount(), 0)
+        self.assertEqual(self.win.queue_manager.items, [])
 
     def test_marking_headers_is_logged(self):
         self.seed_sample()

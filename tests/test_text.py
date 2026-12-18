@@ -5,13 +5,13 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-
-from PySide6.QtCore import Qt
 from unittest.mock import patch
 
-from trawler import db, jobs, models, nntp, ui
+from PySide6.QtCore import Qt
+
 from tests.base import QtTestCase, process_until
 from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles, yenc_encode
+from trawler import db, jobs, models, nntp, ui
 
 
 class ArticleProtocolTests(unittest.TestCase):

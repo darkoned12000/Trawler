@@ -9,9 +9,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from tests.base import QtTestCase, process_until
 from trawler import api, cli, config, db
 from trawler.jobs import WebhookJob
-from tests.base import QtTestCase, process_until
 
 
 class ApiTests(QtTestCase):

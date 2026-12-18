@@ -5,8 +5,8 @@ import unittest
 import zlib
 from pathlib import Path
 
-from trawler import viewers
 from tests.base import QtTestCase
+from trawler import viewers
 
 
 class HelperTests(unittest.TestCase):
