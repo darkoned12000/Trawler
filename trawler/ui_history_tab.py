@@ -1,13 +1,8 @@
 """The History tab: completed, failed and deleted downloads."""
 from pathlib import Path
 
-from PySide6.QtCore import (
-    Qt,
-    QUrl,
-)
-from PySide6.QtGui import (
-    QGuiApplication,
-)
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -20,110 +15,100 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .db import (
-    clear_history,
-    load_history,
-)
-from .models import (
-    HistoryModel,
-)
-from .viewers import InfoViewerDialog
+from .db import clear_history, load_history
+from .models import HistoryModel
 
 
-class HistoryTabMixin:
-    def _build_history_tab(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
+class HistoryView(QWidget):
+    """Completed, failed and deleted downloads, filterable by any column."""
+
+    log_message = Signal(str)
+    status_message = Signal(str)
+    viewer_requested = Signal(str)   # open the NFO / checksum viewer for a path
+
+    def __init__(self, config_data, server_key, setup_columns, parent=None):
+        super().__init__(parent)
+        self.config = config_data
+        self._server_key = server_key
+        self._setup_columns = setup_columns
+        layout = QVBoxLayout(self)
         heading_row = QHBoxLayout()
         heading = QLabel(self.tr("History"))
         heading.setObjectName("pageHeading")
-        self.history_search = QLineEdit()
-        self.history_search.setPlaceholderText(self.tr("Filter history…"))
-        self.history_search.setClearButtonEnabled(True)
-        self.history_clear_btn = QPushButton(self.tr("Clear history"))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(self.tr("Filter history…"))
+        self.search.setClearButtonEnabled(True)
+        self.clear_btn = QPushButton(self.tr("Clear history"))
         heading_row.addWidget(heading)
         heading_row.addStretch(1)
-        heading_row.addWidget(self.history_search)
-        heading_row.addWidget(self.history_clear_btn)
+        heading_row.addWidget(self.search)
+        heading_row.addWidget(self.clear_btn)
         layout.addLayout(heading_row)
 
-        self.history_model = HistoryModel()
-        self.history_table = QTableView()
-        self.history_table.setModel(self.history_model)
-        self.history_table.setSelectionBehavior(QTableView.SelectRows)
-        self.history_table.setSelectionMode(QTableView.SingleSelection)
-        self.history_table.setEditTriggers(QTableView.NoEditTriggers)
-        self.history_table.setAlternatingRowColors(True)
-        self.history_table.verticalHeader().hide()
-        self._setup_columns(
-            self.history_table, "history", [300, 180, 90, 80, 140, 260]
-        )
-        layout.addWidget(self.history_table, 1)
-        self.history_note = QLabel("")
-        self.history_note.setObjectName("mutedHint")
-        layout.addWidget(self.history_note)
-        self.history_page = page
-        self.tabs.addTab(page, self.tr("History"))
+        self.model = HistoryModel()
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.setSelectionMode(QTableView.SingleSelection)
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().hide()
+        self._setup_columns(self.table, "history", [300, 180, 90, 80, 140, 260])
+        layout.addWidget(self.table, 1)
+        self.note = QLabel("")
+        self.note.setObjectName("mutedHint")
+        layout.addWidget(self.note)
+        self.search.textChanged.connect(self.reload)
+        self.clear_btn.clicked.connect(self._clear)
+        self.table.doubleClicked.connect(self._activated)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
+        self.reload()
 
-        self.history_search.textChanged.connect(self._reload_history)
-        self.history_clear_btn.clicked.connect(self._clear_history)
-        self.history_table.doubleClicked.connect(self._history_activated)
-        self.history_table.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.history_table.customContextMenuRequested.connect(
-            self._show_history_context_menu
-        )
-        self.tabs.currentChanged.connect(self._tab_changed)
-        self._reload_history()
-
-    def _reload_history(self, *_):
-        if not hasattr(self, "history_model"):
-            return
-        rows = load_history(self._server_key(), self.history_search.text())
-        self.history_model.set_rows(rows)
+    def reload(self, *_):
+        rows = load_history(self._server_key(), self.search.text())
+        self.model.set_rows(rows)
         count = len(rows)
-        self.history_note.setText(
+        self.note.setText(
             f"{count:,} entr{'y' if count == 1 else 'ies'} shown"
             + (" · double-click to copy the path" if count else "")
         )
 
-    def _clear_history(self):
-        if QMessageBox.question(self, "Clear history", "Delete every history entry for this server?") != QMessageBox.Yes:
+    def _clear(self):
+        answer = QMessageBox.question(
+            self, "Clear history", "Delete every history entry for this server?"
+        )
+        if answer != QMessageBox.Yes:
             return
         clear_history(self._server_key())
-        self._log("Cleared the download history.")
-        self._reload_history()
+        self.log_message.emit("Cleared the download history.")
+        self.reload()
 
-    def _history_activated(self, index):
-        entry = self.history_model.row_at(index.row())
+    def _activated(self, index):
+        entry = self.model.row_at(index.row())
         path = entry[5] or entry[6]
         if path:
             QGuiApplication.clipboard().setText(path)
-            self.status_label.setText(self.tr("Path copied to the clipboard"))
+            self.status_message.emit(self.tr("Path copied to the clipboard"))
 
-    def _show_history_context_menu(self, pos):
-        index = self.history_table.indexAt(pos)
+    def _context_menu(self, pos):
+        index = self.table.indexAt(pos)
         if not index.isValid():
             return
-        entry = self.history_model.row_at(index.row())
+        entry = self.model.row_at(index.row())
         path = entry[5] or entry[6] or ""
         menu = QMenu(self)
         viewer = menu.addAction(self.tr("Open NFO / checksum viewer…"))
         viewer.setEnabled(bool(path))
-        viewer.triggered.connect(lambda: self._open_info_viewer(path))
+        viewer.triggered.connect(lambda: self.viewer_requested.emit(path))
         folder = menu.addAction(self.tr("Open folder"))
         folder.setEnabled(bool(path))
-        folder.triggered.connect(lambda: self._open_history_folder(path))
-        menu.exec(self.history_table.viewport().mapToGlobal(pos))
+        folder.triggered.connect(lambda: self._open_folder(path))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
-    def _open_history_folder(self, path):
+    def _open_folder(self, path):
         target = Path(path)
         if target.is_file():
             target = target.parent
         if target.exists():
             QGuiApplication.openUrl(QUrl.fromLocalFile(str(target)))
-
-    def _open_info_viewer(self, path=None):
-        dialog = InfoViewerDialog(path, self)
-        dialog.exec()
-        dialog.deleteLater()
-

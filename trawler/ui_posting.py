@@ -1,0 +1,168 @@
+"""The Browse workspace: groups panel, posts tree, details panel, preview and posting."""
+
+from PySide6.QtCore import (
+    QTimer,
+)
+from PySide6.QtWidgets import (
+    QDialog,
+    QMessageBox,
+)
+
+from .db import (
+    record_posted_articles,
+    set_posted_status,
+)
+from .dialogs import (
+    PostDialog,
+    PostedArticlesDialog,
+)
+from .jobs import (
+    PostJob,
+)
+from .utils import (
+    normalize_message_id,
+)
+
+POST_LOAD_LIMIT = 20000
+POST_LOAD_STEP = 50000
+
+def dedupe_crossposts(rows):
+    """One row per message-ID: a crossposted article appears once per group."""
+    best = {}
+    for row in rows:
+        message_id = row[6]
+        current = best.get(message_id)
+        if current is None or (current[8] and not row[8]):
+            best[message_id] = row  # prefer an unread copy
+    return list(best.values())
+
+
+
+
+
+class PostingMixin:
+    """Composing and sending posts: the composer, the posting queue and posted articles."""
+
+    def _open_post_dialog(self, reply_to=None):
+        dialog = PostDialog(self.config, self.current_group or "", self)
+        if reply_to is not None:
+            subject = reply_to.get("subject") or ""
+            dialog.composer.subject.setText(
+                subject if subject.lower().startswith("re:") else f"Re: {subject}"
+            )
+            dialog.composer.reply_references = normalize_message_id(reply_to.get("message_id", ""))
+            dialog.composer.body.setPlainText(
+                f"On {reply_to.get('date', '')}, {reply_to.get('author', '')} wrote:\n"
+            )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        request = dialog.get_post()
+        if request["remember"]:
+            self.config["posting_identity"] = request["identity"]
+            self._save_config()
+        self._submit_post(request)
+
+    def _send_post_from_tab(self):
+        error, request = self.post_composer.validate()
+        if error:
+            self.post_composer.status.setText(error)
+            return
+        if request["remember"]:
+            self.config["posting_identity"] = request["identity"]
+            self._save_config()
+        if self._submit_post(request):
+            self.post_send_btn.setEnabled(False)
+            self.post_composer.status.setText("Posting…")
+        else:
+            # The composer is free again for the next post while the queue runs.
+            self.post_composer.subject.clear()
+            self.post_composer.body.clear()
+            self.post_composer.file_path.clear()
+
+    def _submit_post(self, request):
+        """Start the post, or queue it when one is already running."""
+        if self.post_job is not None and self.post_job.isRunning():
+            self._post_queue.append(request)
+            self._log(f"Post queued ({len(self._post_queue)} waiting).")
+            self.post_composer.status.setText(
+                f"Queued - {len(self._post_queue)} post(s) waiting."
+            )
+            return False
+        self._start_post(request)
+        return True
+
+    def _open_posted_articles(self):
+        dialog = PostedArticlesDialog(self.config, self._server_key(), self)
+        dialog.supersede_requested.connect(
+            lambda message_id, subject, groups: QTimer.singleShot(
+                0, lambda: self._supersede_post(message_id, subject, groups)
+            )
+        )
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _supersede_post(self, message_id, subject, groups):
+        """Compose a replacement article that supersedes an earlier post."""
+        dialog = PostDialog(self.config, self.current_group or "", self)
+        composer = dialog.composer
+        composer.groups.setText(groups)
+        composer.subject.setText(subject)
+        composer.supersedes = message_id
+        composer.status.setText(f"Replaces {message_id} when posted.")
+        if dialog.exec() != QDialog.Accepted:
+            return
+        request = dialog.get_post()
+        if request["remember"]:
+            self.config["posting_identity"] = request["identity"]
+            self._save_config()
+        self._submit_post(request)
+
+
+    def _start_post(self, request):
+        self.post_composer.status.setText("Posting…")
+        self.post_job = PostJob(dict(self.config), request=request, parent=self)
+        self.post_job.progress.connect(lambda done, total, message: self._log(message))
+        self.post_job.posted.connect(
+            lambda message_ids, req=request: self._record_posted(message_ids, req)
+        )
+        self.post_job.succeeded.connect(self._post_done)
+        self.post_job.failed.connect(self._post_failed)
+        self.post_job.cancelled.connect(self._log)
+        self.post_job.finished.connect(self._post_finished)
+        self._log(f"Posting to {', '.join(request['groups'])}…")
+        self.post_job.start()
+
+    def _post_done(self, message):
+        self._log(message)
+        self.status_label.setText(message)
+        self.post_composer.status.setText("Posted.")
+
+    def _record_posted(self, message_ids, request):
+        try:
+            record_posted_articles(
+                self._server_key(),
+                message_ids,
+                request.get("subject", ""),
+                ", ".join(request.get("groups") or []),
+            )
+            if request.get("supersedes"):
+                set_posted_status(
+                    self._server_key(), request["supersedes"], "superseded"
+                )
+        except Exception as exc:  # bookkeeping must never break posting
+            self._log(f"Could not record the posted articles: {exc}")
+
+    def _post_failed(self, message):
+        self._log(f"Posting failed: {message}")
+        self.post_composer.status.setText(f"Posting failed: {message}")
+        QMessageBox.critical(self, "Posting failed", message)
+
+    def _post_finished(self):
+        self.post_job = None
+        self.post_send_btn.setEnabled(True)
+        self._post_queue_next()
+
+    def _post_queue_next(self):
+        while self._post_queue and self.post_job is None:
+            self._start_post(self._post_queue.pop(0))
+

@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import backup, config, ui_theme
+from . import backup, config, nzb, ui_theme
 from .automation import split_words
 from .db import (
     auto_subscribe,
@@ -61,9 +61,16 @@ from .ui_browse_tab import (
     POST_LOAD_LIMIT,
     BrowseTabMixin,
 )
-from .ui_downloads_tab import DownloadsTabMixin
-from .ui_history_tab import HistoryTabMixin
-from .ui_learning_tab import LearningTabMixin
+from .ui_context import AppContext
+from .ui_details_panel import DetailsPanelMixin
+from .ui_downloads_tab import DownloadsView
+from .ui_groups_panel import GroupsPanelMixin
+from .ui_history_tab import HistoryView
+from .ui_learning_tab import LearningView
+from .ui_posting import PostingMixin
+from .ui_posts_panel import PostsPanelMixin
+from .utils import format_duration, format_speed
+from .viewers import InfoViewerDialog
 
 
 def _app_version():
@@ -76,8 +83,8 @@ def _app_version():
 
 
 class MainWindow(
-    BrowseTabMixin, DownloadsTabMixin, HistoryTabMixin, LearningTabMixin,
-    AutomationMixin, QMainWindow,
+    BrowseTabMixin, DetailsPanelMixin, GroupsPanelMixin, PostingMixin,
+    PostsPanelMixin, AutomationMixin, QMainWindow,
 ):
     def __init__(self):
         super().__init__()
@@ -87,7 +94,6 @@ class MainWindow(
         self.job = None
         self.header_job = None
         self.article_job = None
-        self.postprocess_job = None
         self.post_job = None
         self._post_queue = []
         self._post_generation = 0
@@ -106,9 +112,6 @@ class MainWindow(
         self._watch_job = None
         self._auto_job = None
         self._import_job = None
-        self._postprocess_queue = []
-        self._postprocessed_paths = set()
-        self._last_postprocess_paths = []
         self._last_postprocess_folder = None
         self._recovery_holds = {}
         self._postprocess_batch = None
@@ -160,19 +163,52 @@ class MainWindow(
         self.tabs.setDocumentMode(True)
         self.setCentralWidget(self.tabs)
         self._build_browse_tab()
-        self._build_downloads_tab()
-        self._build_history_tab()
-        self._build_learning_tab()
+        self.plugins = PluginManager(
+            config.PLUGIN_DIR, self._log, self.config.get("enabled_plugins")
+        )
+        self.plugins.load()
+        self.downloads_tab = DownloadsView(
+            self.queue_manager,
+            AppContext(
+                config=self.config,
+                log=self._log,
+                server_key=self._server_key,
+                download_dir=self._download_dir,
+                setup_columns=self._setup_columns,
+                run_background=self._run_background,
+                finished_job=self._finished_job,
+                notify=self._notify,
+                queue_idle=self._queue_idle,
+                run_indexer_search=self._run_indexer_search,
+                search_scope=self._search_scope,
+                plugins=self.plugins,
+                recovery_holds=self._recovery_holds,
+            ),
+            self,
+        )
+        self.tabs.addTab(self.downloads_tab, self.tr("Downloads"))
+        self.queue_manager.log.connect(self._log)
+        self.queue_manager.queue_idle.connect(self._queue_idle)
+        self.queue_manager.speeds_changed.connect(self._update_speed_display)
+        self.downloads_tab.queue_changed.connect(self._refresh_queue_strip)
+        self.downloads_tab.queue_activated.connect(self._show_queue_panel)
+        self.history_tab = HistoryView(
+            self.config, self._server_key, self._setup_columns, self
+        )
+        self.tabs.addTab(self.history_tab, self.tr("History"))
+        self.history_tab.log_message.connect(self._log)
+        self.history_tab.status_message.connect(self._set_status)
+        self.history_tab.viewer_requested.connect(self._open_info_viewer)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.learning_tab = LearningView(self.config, self._app_icon(), self)
+        self.tabs.addTab(self.learning_tab, self.tr("Learning Center"))
+        self.learning_tab.action_requested.connect(self._run_learning_action)
         self._build_status_bar()
         self._build_menu()
         self._apply_theme(self.theme_name)
         self._load_group_cache()
         self._restore_layout()
         self._setup_tray()
-        self.plugins = PluginManager(
-            config.PLUGIN_DIR, self._log, self.config.get("enabled_plugins")
-        )
-        self.plugins.load()
         self.queue_manager.start()
         self._bandwidth_tick()
         self._bandwidth_timer.start()
@@ -197,9 +233,191 @@ class MainWindow(
             job.deleteLater()
         return True
 
+    def _refresh_queue_strip(self):
+        items = self.queue_manager.items
+        active = self.queue_manager.active_item()
+        if not items:
+            self.queue_status.setText(self.tr("No downloads queued"))
+            self.queue_summary.setText(self.tr("Your active downloads will appear here."))
+            self.queue_progress.hide()
+            return
+        speed = active["speed"] if active else 0.0
+        speed_text = format_speed(speed) if speed > 0 else "Idle"
+        queued = sum(1 for item in items if item["status"] == "queued")
+        self.queue_status.setText(f"{len(items)} item(s) · {queued} queued · {speed_text}")
+        if active is not None:
+            total_bytes = max(1, active["total_bytes"])
+            progress = active.get("progress_bytes", active["done_bytes"])
+            percent = min(100, round(100 * progress / total_bytes))
+            self.queue_summary.setText(
+                f"{active['name']} · {percent}% · ETA {format_duration(active['eta'])}"
+            )
+            # QProgressBar ranges are 32-bit ints: use percent, not bytes
+            # (files larger than 2 GB would overflow).
+            self.queue_progress.setRange(0, 100)
+            self.queue_progress.setValue(percent)
+            self.queue_progress.show()
+        else:
+            self.queue_summary.setText(self.tr("Nothing is downloading right now."))
+            self.queue_progress.hide()
+
+    def _show_queue_panel(self):
+        self.queue_panel.show()
+        self.toggle_queue_btn.setText(self.tr("Hide queue"))
+
+    # -- forwarding to the Downloads view ---------------------------------
+    def _bandwidth_tick(self):
+        if hasattr(self, "downloads_tab"):
+            self.downloads_tab._bandwidth_tick()
+
+    def _check_power(self):
+        if hasattr(self, "downloads_tab"):
+            self.downloads_tab._check_power()
+
+    def _scan_watch_folder(self):
+        if hasattr(self, "downloads_tab"):
+            self.downloads_tab._scan_watch_folder()
+
+    def _take_nzblnk_password(self):
+        return self.downloads_tab._take_nzblnk_password()
+
+    def import_nzb(self, *args, **kwargs):
+        return self.downloads_tab.import_nzb(*args, **kwargs)
+
+    def _import_nzb_dialog(self):
+        self.downloads_tab._import_nzb_dialog()
+
+    def _split_nzb_dialog(self):
+        patterns = " ".join(f"*{extension}" for extension in nzb.NZB_EXTENSIONS)
+        path, _ = QFileDialog.getOpenFileName(
+            self, self.tr("Split NZB"), "",
+            f"NZB files ({patterns});;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            files = nzb.parse_nzb(path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self, self.tr("Split NZB"), self.tr("Could not read {path}:\n{error}").format(
+                    path=path, error=exc
+                )
+            )
+            return
+        if not files:
+            QMessageBox.information(
+                self, self.tr("Split NZB"), self.tr("That NZB contains no files.")
+            )
+            return
+        max_files, ok = QInputDialog.getInt(
+            self, self.tr("Split NZB"), self.tr("Files per part:"),
+            100, 1, max(1, len(files)),
+        )
+        if not ok:
+            return
+        base = Path(path)
+        chunks = nzb.split_files(files, max_files)
+        written = []
+        for index, chunk in enumerate(chunks, 1):
+            target = base.with_name(f"{base.stem}.part{index:02d}.nzb")
+            nzb.write_nzb(target, chunk, title=f"{base.stem} part {index}")
+            written.append(target)
+        self._log(
+            f"Split {len(files):,} file(s) into {len(written)} NZB part(s) next to {base.name}."
+        )
+
+
+    def _export_nzb(self, node=None):
+        node = node or self.detail_node
+        if node is None:
+            QMessageBox.information(self, "Export NZB", "Select a post or collection first.")
+            return
+        files = nzb.files_from_nodes([node], self.current_group or "")
+        if not files:
+            QMessageBox.information(self, "Export NZB", "The selection has no message-IDs to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export selected as NZB", f"{safe_filename(node.name)}.nzb", "NZB files (*.nzb)"
+        )
+        if not path:
+            return
+        nzb.write_nzb(path, files, title=node.name)
+        self._log(f"Exported {len(files)} file(s) to {path}.")
+
+
+    @property
+    def postprocess_job(self):
+        return self.downloads_tab.postprocess_job if hasattr(self, "downloads_tab") else None
+
+    @postprocess_job.setter
+    def postprocess_job(self, job):
+        self.downloads_tab.postprocess_job = job
+
+    @property
+    def _postprocess_queue(self):
+        return self.downloads_tab._postprocess_queue if hasattr(self, "downloads_tab") else []
+
+    @_postprocess_queue.setter
+    def _postprocess_queue(self, queue):
+        self.downloads_tab._postprocess_queue = queue
+
+    def _update_speed_display(self, item_speed, global_speed):
+        """The speed pill and tray tooltip (the view owns the graph)."""
+        if hasattr(self, "speed_pill"):
+            label = f"↓ {format_speed(global_speed)}" if global_speed > 0 else self.tr("Idle")
+            active = self.queue_manager.active_item()
+            if active and global_speed > 0:
+                expected = max(1, int(active.get("expected_parts") or 0))
+                percent = min(100, round(100 * int(active.get("done_parts") or 0) / expected))
+                label += f" · {percent}%"
+            self.speed_pill.setText(label)
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.setToolTip(
+                f"Trawler - {format_speed(global_speed)}" if global_speed > 0
+                else "Trawler - idle"
+            )
+
+    def _set_status(self, message, timeout=0):
+        self.status_label.setText(message)
+        if not timeout:
+            return
+        # A timer owned by the window: it dies with the window instead of
+        # firing later against deleted widgets.
+        timer = getattr(self, "_status_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._clear_status)
+            self._status_timer = timer
+        timer.stop()
+        self._status_message = message
+        timer.start(timeout)
+
+    def _clear_status(self):
+        if self.status_label.text() == getattr(self, "_status_message", ""):
+            self.status_label.setText(self.tr("Ready"))
+
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        if any(nzb.is_nzb_filename(url.toLocalFile()) for url in urls):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if nzb.is_nzb_filename(path):
+                self.import_nzb(path)
+        event.acceptProposedAction()
+
     def _tab_changed(self, index):
-        if self.tabs.widget(index) is getattr(self, "history_page", None):
-            self._reload_history()
+        if self.tabs.widget(index) is getattr(self, "history_tab", None):
+            self.history_tab.reload()
+
+    def _open_info_viewer(self, path=None):
+        dialog = InfoViewerDialog(path, self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _build_status_bar(self):
         self.status_label = QLabel(self.tr("Ready"))
@@ -290,7 +508,7 @@ class MainWindow(
         help_menu.addAction(log_action)
         learning_action = QAction(self.tr("Learning Center"), self)
         learning_action.triggered.connect(
-            lambda: self.tabs.setCurrentWidget(self.learning_page)
+            lambda: self.tabs.setCurrentWidget(self.learning_tab)
         )
         help_menu.addAction(learning_action)
         glossary_action = QAction(self.tr("Glossary"), self)
@@ -384,8 +602,8 @@ class MainWindow(
                 else self.tr("Switch to the dark theme")
             )
         # The Learning Center HTML carries its own colours, so re-render it.
-        if hasattr(self, "learning_view") and hasattr(self, "learning_topics"):
-            self._show_learning_topic(self.learning_topics.currentRow())
+        if hasattr(self, "learning_tab"):
+            self.learning_tab.rerender()
         # Same for a rendered HTML article: rebuild it with the new theme's CSS.
         if hasattr(self, "article_html") and hasattr(self, "article_html_cache"):
             cached_html = self.article_html_cache.get(self.preview_message_id or "")
@@ -481,6 +699,46 @@ class MainWindow(
         dialog.exec()
         dialog.deleteLater()
         self._load_group_cache()
+
+    # Preferences section indexes, matching ServerSettingsDialog's page order.
+    LEARNING_ACTIONS = {
+        "directory": "directory",
+        "import-nzb": "import-nzb",
+        "settings-servers": "settings:0",
+        "settings-downloads": "settings:1",
+        "settings-bandwidth": "settings:2",
+        "settings-postproc": "settings:3",
+        "settings-indexers": "settings:4",
+        "settings-rss": "settings:5",
+        "settings-automation": "settings:6",
+        "settings-interface": "settings:7",
+    }
+
+    def _open_learning_topic(self, topic_id):
+        self.tabs.setCurrentWidget(self.learning_tab)
+        self.learning_tab.open_topic(topic_id)
+
+    def _run_learning_action(self, target):
+        action = self.LEARNING_ACTIONS.get(target, "")
+        if action == "directory":
+            self.open_group_directory()
+        elif action == "import-nzb":
+            self._import_nzb_dialog()
+        elif action.startswith("settings:"):
+            self.open_settings(section=int(action.split(":", 1)[1]))
+        elif action:
+            self._log(f"Learning Center action: {action}")
+        else:
+            self._log(f"Unknown Learning Center action: {target}")
+
+    def _help_link_activated(self, link):
+        link = str(link)
+        if link.startswith("topic:"):
+            self._open_learning_topic(link.split(":", 1)[1])
+        elif link.startswith("action:"):
+            self._run_learning_action(link.split(":", 1)[1])
+        elif link.startswith(("http://", "https://")):
+            QGuiApplication.openUrl(QUrl(link))
 
     def _focus_search(self):
         self.global_search.setFocus()

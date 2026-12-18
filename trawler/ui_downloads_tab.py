@@ -5,8 +5,8 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QTimer,
     QUrl,
+    Signal,
 )
 from PySide6.QtGui import (
     QColor,
@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QMessageBox,
     QPushButton,
@@ -60,7 +59,6 @@ from .ui_widgets import (
     SpeedGraph,
 )
 from .utils import (
-    format_duration,
     format_speed,
     human_size,
     safe_filename,
@@ -79,40 +77,42 @@ def _status_colour(status):
     return ""
 
 
-class DownloadsTabMixin:
-    def _set_status(self, message, timeout=0):
-        self.status_label.setText(message)
-        if not timeout:
-            return
-        # A timer owned by the window: it dies with the window instead of
-        # firing later against deleted widgets.
-        timer = getattr(self, "_status_timer", None)
-        if timer is None:
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.timeout.connect(self._clear_status)
-            self._status_timer = timer
-        timer.stop()
-        self._status_message = message
-        timer.start(timeout)
+class DownloadsView(QWidget):
+    """The Downloads tab: queue, servers, bandwidth and post-processing.
 
-    def _clear_status(self):
-        if self.status_label.text() == getattr(self, "_status_message", ""):
-            self.status_label.setText(self.tr("Ready"))
+    It drives ``queue_manager`` directly and takes the few window services it
+    needs through an :class:`~trawler.ui_context.AppContext`.
+    """
 
-    # -- queue view --------------------------------------------------------
-    # -- NZB import / export ----------------------------------------------
-    def dragEnterEvent(self, event):
-        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
-        if any(nzb.is_nzb_filename(url.toLocalFile()) for url in urls):
-            event.acceptProposedAction()
+    status_message = Signal(str)
+    queue_changed = Signal()   # the queue strip belongs to the main window
+    queue_activated = Signal()  # a new batch was queued: show the strip
 
-    def dropEvent(self, event):
-        for url in event.mimeData().urls():
-            path = url.toLocalFile()
-            if nzb.is_nzb_filename(path):
-                self.import_nzb(path)
-        event.acceptProposedAction()
+    def __init__(self, queue_manager, context, parent=None):
+        super().__init__(parent)
+        self.queue_manager = queue_manager
+        self.config = context.config
+        self.plugins = context.plugins
+        self._log = context.log
+        self._server_key = context.server_key
+        self._download_dir = context.download_dir
+        self._setup_columns = context.setup_columns
+        self._run_background = context.run_background
+        self._finished_job = context.finished_job
+        self._notify = context.notify
+        self._queue_idle = context.queue_idle
+        self._run_indexer_search = context.run_indexer_search
+        self._search_scope = context.search_scope
+        self._recovery_holds = context.recovery_holds
+        self.postprocess_job = None
+        self._postprocess_queue = []
+        self._postprocessed_paths = set()
+        self._last_postprocess_paths = []
+        self._postprocess_batch = None
+        self._quota_warned = set()
+        self._quota_paused_month = ""
+        self._watch_job = None
+        self._build_downloads_tab()
 
     def _import_nzb_dialog(self):
         patterns = " ".join(f"*{extension}" for extension in nzb.NZB_EXTENSIONS)
@@ -140,45 +140,6 @@ class DownloadsTabMixin:
                 self._log(f"NZB import failed for {Path(path).name}: {error}")
                 continue
             self._import_parsed(files, Path(path).name)
-
-    def _split_nzb_dialog(self):
-        patterns = " ".join(f"*{extension}" for extension in nzb.NZB_EXTENSIONS)
-        path, _ = QFileDialog.getOpenFileName(
-            self, self.tr("Split NZB"), "",
-            f"NZB files ({patterns});;All files (*)",
-        )
-        if not path:
-            return
-        try:
-            files = nzb.parse_nzb(path)
-        except Exception as exc:
-            QMessageBox.critical(
-                self, self.tr("Split NZB"), self.tr("Could not read {path}:\n{error}").format(
-                    path=path, error=exc
-                )
-            )
-            return
-        if not files:
-            QMessageBox.information(
-                self, self.tr("Split NZB"), self.tr("That NZB contains no files.")
-            )
-            return
-        max_files, ok = QInputDialog.getInt(
-            self, self.tr("Split NZB"), self.tr("Files per part:"),
-            100, 1, max(1, len(files)),
-        )
-        if not ok:
-            return
-        base = Path(path)
-        chunks = nzb.split_files(files, max_files)
-        written = []
-        for index, chunk in enumerate(chunks, 1):
-            target = base.with_name(f"{base.stem}.part{index:02d}.nzb")
-            nzb.write_nzb(target, chunk, title=f"{base.stem} part {index}")
-            written.append(target)
-        self._log(
-            f"Split {len(files):,} file(s) into {len(written)} NZB part(s) next to {base.name}."
-        )
 
     def import_nzb(self, source, label=None, batch=None, extra_password="",
                    category="", http_headers=None):
@@ -300,26 +261,8 @@ class DownloadsTabMixin:
             + f", skipped {skipped} duplicate/empty."
         )
         if added:
-            self.queue_panel.show()
-            self.toggle_queue_btn.setText(self.tr("Hide queue"))
+            self.queue_activated.emit()
         return added
-
-    def _export_nzb(self, node=None):
-        node = node or self.detail_node
-        if node is None:
-            QMessageBox.information(self, "Export NZB", "Select a post or collection first.")
-            return
-        files = nzb.files_from_nodes([node], self.current_group or "")
-        if not files:
-            QMessageBox.information(self, "Export NZB", "The selection has no message-IDs to export.")
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export selected as NZB", f"{safe_filename(node.name)}.nzb", "NZB files (*.nzb)"
-        )
-        if not path:
-            return
-        nzb.write_nzb(path, files, title=node.name)
-        self._log(f"Exported {len(files)} file(s) to {path}.")
 
     def _scan_watch_folder(self):
         folder = (self.config.get("nzb_watch_folder") or "").strip()
@@ -598,9 +541,7 @@ class DownloadsTabMixin:
         self._run_next_postprocess()
 
     def _build_downloads_tab(self):
-        page = QWidget()
-        self.downloads_page = page
-        layout = QVBoxLayout(page)
+        layout = QVBoxLayout(self)
         heading_row = QHBoxLayout()
         heading = QLabel(self.tr("Downloads"))
         heading.setObjectName("pageHeading")
@@ -721,7 +662,6 @@ class DownloadsTabMixin:
         servers_layout.addWidget(self.server_table)
         layout.addWidget(servers_box)
         self.server_statuses = {}
-        self.tabs.addTab(page, self.tr("Downloads"))
         self.server_diagnostics_btn.clicked.connect(self._open_server_diagnostics)
 
         self.queue_pause_btn.clicked.connect(self.queue_manager.pause_all)
@@ -740,9 +680,7 @@ class DownloadsTabMixin:
         self.queue_manager.values_changed.connect(self._refresh_queue_values)
         self.queue_manager.speeds_changed.connect(self._queue_speed_changed)
         self.queue_manager.batch_finished.connect(self._batch_finished)
-        self.queue_manager.log.connect(self._log)
         self.queue_manager.server_activity.connect(self._server_activity)
-        self.queue_manager.queue_idle.connect(self._queue_idle)
         self.limit_check.toggled.connect(self._limit_changed)
         self.limit_spin.valueChanged.connect(self._limit_changed)
         self._refresh_queue_view()
@@ -807,7 +745,7 @@ class DownloadsTabMixin:
     def _schedule_selected_queue_item(self):
         item = self._selected_queue_item()
         if item is None:
-            self.status_label.setText(self.tr("Select a queue item first."))
+            self.status_message.emit(self.tr("Select a queue item first."))
             return
         dialog = StartAfterDialog(int(item.get("start_after") or 0), self)
         if dialog.exec() != QDialog.Accepted:
@@ -872,58 +810,17 @@ class DownloadsTabMixin:
 
     def _refresh_queue_view(self):
         self.queue_model.set_items(self.queue_manager.items)
-        self._refresh_queue_strip()
+        self.queue_changed.emit()
         if hasattr(self, "server_table"):
             self._refresh_server_table()
 
     def _refresh_queue_values(self):
         self.queue_model.refresh()
-        self._refresh_queue_strip()
+        self.queue_changed.emit()
 
     def _queue_speed_changed(self, item_speed, global_speed):
         self.global_speed_label.setText(format_speed(global_speed) if global_speed > 0 else "Idle")
-        if hasattr(self, "speed_pill"):
-            label = f"↓ {format_speed(global_speed)}" if global_speed > 0 else self.tr("Idle")
-            active = self.queue_manager.active_item()
-            if active and global_speed > 0:
-                expected = max(1, int(active.get("expected_parts") or 0))
-                percent = min(100, round(100 * int(active.get("done_parts") or 0) / expected))
-                label += f" · {percent}%"
-            self.speed_pill.setText(label)
         self.speed_graph.set_values(self.queue_manager.speed_history)
-        if self.tray is not None:
-            self.tray.setToolTip(
-                f"Trawler - {format_speed(global_speed)}" if global_speed > 0
-                else "Trawler - idle"
-            )
-
-    def _refresh_queue_strip(self):
-        items = self.queue_manager.items
-        active = self.queue_manager.active_item()
-        if not items:
-            self.queue_status.setText(self.tr("No downloads queued"))
-            self.queue_summary.setText(self.tr("Your active downloads will appear here."))
-            self.queue_progress.hide()
-            return
-        speed = active["speed"] if active else 0.0
-        speed_text = format_speed(speed) if speed > 0 else "Idle"
-        queued = sum(1 for item in items if item["status"] == "queued")
-        self.queue_status.setText(f"{len(items)} item(s) · {queued} queued · {speed_text}")
-        if active is not None:
-            total_bytes = max(1, active["total_bytes"])
-            progress = active.get("progress_bytes", active["done_bytes"])
-            percent = min(100, round(100 * progress / total_bytes))
-            self.queue_summary.setText(
-                f"{active['name']} · {percent}% · ETA {format_duration(active['eta'])}"
-            )
-            # QProgressBar ranges are 32-bit ints: use percent, not bytes
-            # (files larger than 2 GB would overflow).
-            self.queue_progress.setRange(0, 100)
-            self.queue_progress.setValue(percent)
-            self.queue_progress.show()
-        else:
-            self.queue_summary.setText(self.tr("Nothing is downloading right now."))
-            self.queue_progress.hide()
 
     def _limit_changed(self, *_):
         self.config["speed_limit_enabled"] = self.limit_check.isChecked()

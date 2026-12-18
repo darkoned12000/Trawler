@@ -37,6 +37,7 @@ from trawler import (
     ui_automation,
     ui_browse_tab,
     ui_downloads_tab,
+    ui_posts_panel,
     ui_theme,
     ui_widgets,
 )
@@ -175,7 +176,9 @@ class MainWindowTests(QtTestCase):
             for n in range(1, 6)
         ]
         self.seed(headers, high=5)
-        with patch.object(ui_browse_tab, "POST_LOAD_LIMIT", 2), patch.object(ui_browse_tab, "POST_LOAD_STEP", 2):
+        with patch.object(ui_browse_tab, "POST_LOAD_LIMIT", 2), \
+             patch.object(ui_browse_tab, "POST_LOAD_STEP", 2), \
+             patch.object(ui_posts_panel, "POST_LOAD_STEP", 2):
             self.win._show_group("alt.ui")
             self.assertEqual(self.win.post_model.rowCount(), 2)
             self.assertFalse(self.win.load_more_btn.isHidden())
@@ -212,7 +215,7 @@ class MainWindowTests(QtTestCase):
             self.win._show_group("alt.ui")
             node = self.win.post_model.roots()[0]
             self.win._start_download(node)
-            self.assertEqual(self.win.queue_model.rowCount(), 1)
+            self.assertEqual(self.win.downloads_tab.queue_model.rowCount(), 1)
             self.assertTrue(
                 process_until(
                     self.app,
@@ -390,7 +393,7 @@ class MainWindowTests(QtTestCase):
         self.win.queue_manager.set_config(self.win.config)
         self.win.queue_manager.pause_all()
         self.win._download_wishlist_item(items[0])
-        self.assertEqual(self.win.queue_model.rowCount(), len(collection.children))
+        self.assertEqual(self.win.downloads_tab.queue_model.rowCount(), len(collection.children))
 
     def test_import_failure_returns_minus_one_and_rss_stays_unseen(self):
         self.assertEqual(self.win.import_nzb(b"<nzb><file>", label="bad.nzb"), -1)
@@ -517,11 +520,11 @@ class MainWindowTests(QtTestCase):
 
     def test_server_table_shows_stats(self):
         db.add_server_stats(self.key, articles=3, failures=1, nbytes=2048, seconds=2)
-        self.win._refresh_server_table()
-        self.assertEqual(self.win.server_table.rowCount(), 1)
-        self.assertEqual(self.win.server_table.item(0, 5).text(), "3")
-        self.assertEqual(self.win.server_table.item(0, 6).text(), "1")
-        self.assertEqual(self.win.server_table.item(0, 7).text(), "2.0 KB")
+        self.win.downloads_tab._refresh_server_table()
+        self.assertEqual(self.win.downloads_tab.server_table.rowCount(), 1)
+        self.assertEqual(self.win.downloads_tab.server_table.item(0, 5).text(), "3")
+        self.assertEqual(self.win.downloads_tab.server_table.item(0, 6).text(), "1")
+        self.assertEqual(self.win.downloads_tab.server_table.item(0, 7).text(), "2.0 KB")
 
     def test_server_diagnostics_dialog(self):
         entries = [
@@ -544,16 +547,16 @@ class MainWindowTests(QtTestCase):
         dialog.deleteLater()
 
     def test_postprocess_timeline_and_failure_hints(self):
-        self.win._postprocess_stages = {}
-        self.win._postprocess_stage("download", "done")
-        self.win._postprocess_stage("verify", "running")
-        self.assertIn("Verifying …", self.win.postprocess_timeline.text())
-        self.win._postprocess_stage("verify", "done")
-        self.win._postprocess_stage("repair", "failed")
-        self.win._postprocess_finished("PAR2: repair failed (not enough recovery blocks?).")
-        self.assertIn("Repairing ✗", self.win.postprocess_timeline.text())
-        self.assertIn("backup server", self.win.postprocess_note.text())
-        self.assertIn("Extracting –", self.win.postprocess_timeline.text())
+        self.win.downloads_tab._postprocess_stages = {}
+        self.win.downloads_tab._postprocess_stage("download", "done")
+        self.win.downloads_tab._postprocess_stage("verify", "running")
+        self.assertIn("Verifying …", self.win.downloads_tab.postprocess_timeline.text())
+        self.win.downloads_tab._postprocess_stage("verify", "done")
+        self.win.downloads_tab._postprocess_stage("repair", "failed")
+        self.win.downloads_tab._postprocess_finished("PAR2: repair failed (not enough recovery blocks?).")
+        self.assertIn("Repairing ✗", self.win.downloads_tab.postprocess_timeline.text())
+        self.assertIn("backup server", self.win.downloads_tab.postprocess_note.text())
+        self.assertIn("Extracting –", self.win.downloads_tab.postprocess_timeline.text())
 
     def test_details_panel_toggles_and_layout_is_saved(self):
         self.assertTrue(self.win.details_panel.isVisibleTo(self.win))
@@ -602,12 +605,12 @@ class MainWindowTests(QtTestCase):
     def test_history_tab_lists_and_filters(self):
         db.add_history(self.key, "Movie.mkv", "alt.movies", 1000, "completed", "/dl/Movie.mkv")
         db.add_history(self.key, "Show.rar", "alt.tv", 500, "failed", "", "missing")
-        self.win._reload_history()
-        self.assertEqual(self.win.history_model.rowCount(), 2)
-        self.win.history_search.setText("movie")
-        self.assertEqual(self.win.history_model.rowCount(), 1)
-        self.win.history_search.setText("")
-        self.assertEqual(self.win.history_model.rowCount(), 2)
+        self.win.history_tab.reload()
+        self.assertEqual(self.win.history_tab.model.rowCount(), 2)
+        self.win.history_tab.search.setText("movie")
+        self.assertEqual(self.win.history_tab.model.rowCount(), 1)
+        self.win.history_tab.search.setText("")
+        self.assertEqual(self.win.history_tab.model.rowCount(), 2)
 
     def test_dark_theme_palette(self):
         self.win._apply_theme("dark")
@@ -622,7 +625,7 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.log_box.accessibleName(), "Activity log")
 
     def test_learning_center_header_has_the_logo(self):
-        labels = self.win.learning_page.findChildren(QLabel)
+        labels = self.win.learning_tab.findChildren(QLabel)
         pixmaps = [
             label.pixmap() for label in labels
             if label.pixmap() is not None and not label.pixmap().isNull()
@@ -784,7 +787,7 @@ class MainWindowTests(QtTestCase):
         item["status"] = "downloading"
         item["progress_bytes"] = 2_500_000_000
         self.win.queue_manager.active_id = item["id"]
-        self.win._refresh_queue_values()  # must not raise OverflowError
+        self.win.downloads_tab._refresh_queue_values()  # must not raise OverflowError
         self.assertEqual(self.win.queue_progress.maximum(), 100)
         self.assertEqual(self.win.queue_progress.value(), 50)
 
@@ -923,27 +926,28 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(ids[-1], "glossary")
 
     def test_learning_center_navigates_and_filters(self):
-        self.assertEqual(self.win.learning_topics.count(), len(learning.TOPICS))
+        view = self.win.learning_tab
+        self.assertEqual(view.topics.count(), len(learning.TOPICS))
         # Internal links must reach the handler instead of opening the OS.
-        self.assertFalse(self.win.learning_view.openExternalLinks())
-        self.assertFalse(self.win.learning_view.openLinks())
+        self.assertFalse(view.view.openExternalLinks())
+        self.assertFalse(view.view.openLinks())
         glossary_row = next(
             row for row, topic in enumerate(learning.TOPICS) if topic["id"] == "glossary"
         )
-        headers_title = self.win.learning_topics.item(1).text()
-        self.win.learning_topics.setCurrentRow(1)
-        self.assertIn(headers_title, self.win.learning_view.toPlainText())
-        self.win.learning_search.setText(self.win.learning_topics.item(glossary_row).text())
-        self.assertFalse(self.win.learning_topics.item(glossary_row).isHidden())
-        self.assertTrue(self.win.learning_topics.item(0).isHidden())
-        self.win.learning_search.setText("")
-        self.win._learning_link_clicked(QUrl("topic:glossary"))
-        self.assertEqual(self.win.learning_topics.currentRow(), glossary_row)
+        headers_title = view.topics.item(1).text()
+        view.topics.setCurrentRow(1)
+        self.assertIn(headers_title, view.view.toPlainText())
+        view.search.setText(view.topics.item(glossary_row).text())
+        self.assertFalse(view.topics.item(glossary_row).isHidden())
+        self.assertTrue(view.topics.item(0).isHidden())
+        view.search.setText("")
+        view._link_clicked(QUrl("topic:glossary"))
+        self.assertEqual(view.topics.currentRow(), glossary_row)
         with patch.object(self.win, "open_group_directory") as directory:
-            self.win._learning_link_clicked(QUrl("action:directory"))
+            view._link_clicked(QUrl("action:directory"))
         directory.assert_called_once()
         with patch.object(self.win, "open_settings") as settings:
-            self.win._learning_link_clicked(QUrl("action:settings-indexers"))
+            view._link_clicked(QUrl("action:settings-indexers"))
         settings.assert_called_once_with(section=4)
 
     def test_column_widths_are_interactive_and_remembered(self):
@@ -981,22 +985,22 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win._download_dir(), Path(self._tmp.name) / "incoming")
 
     def test_speed_limit_controls_apply_immediately(self):
-        self.assertFalse(self.win.limit_spin.isEnabled())
-        self.win.limit_check.setChecked(True)
-        self.assertTrue(self.win.limit_spin.isEnabled())
-        self.win.limit_spin.setValue(100)
+        self.assertFalse(self.win.downloads_tab.limit_spin.isEnabled())
+        self.win.downloads_tab.limit_check.setChecked(True)
+        self.assertTrue(self.win.downloads_tab.limit_spin.isEnabled())
+        self.win.downloads_tab.limit_spin.setValue(100)
         self.assertEqual(bandwidth.limiter.rate, 100 * 1024)
-        self.assertIn("100 KB/s", self.win.bandwidth_label.text())
-        self.win.limit_check.setChecked(False)
-        self.assertFalse(self.win.limit_spin.isEnabled())
+        self.assertIn("100 KB/s", self.win.downloads_tab.bandwidth_label.text())
+        self.win.downloads_tab.limit_check.setChecked(False)
+        self.assertFalse(self.win.downloads_tab.limit_spin.isEnabled())
         self.assertEqual(bandwidth.limiter.rate, 0)
 
     def test_quota_label_and_warning(self):
         self.win.config["monthly_quota_gb"] = 1
-        db.add_bandwidth_usage(self.win._current_month(), 900 * 1024 ** 2)
-        self.win._apply_bandwidth_policy()
-        self.assertIn("900.0 MB of 1 GB", self.win.quota_label.text())
-        self.assertIn("(88%)", self.win.quota_label.text())
+        db.add_bandwidth_usage(self.win.downloads_tab._current_month(), 900 * 1024 ** 2)
+        self.win.downloads_tab._apply_bandwidth_policy()
+        self.assertIn("900.0 MB of 1 GB", self.win.downloads_tab.quota_label.text())
+        self.assertIn("(88%)", self.win.downloads_tab.quota_label.text())
         self.assertIn("quota warning", self.win.log_box.toPlainText())
 
     def test_import_nzb_ignores_history_names_with_new_message_ids(self):
@@ -1023,8 +1027,8 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(self.win.import_nzb(data, label="locked.nzb"), 1)
         self.assertEqual(self.win.queue_manager.items[0]["password"], "secret")
         captured = {}
-        with patch.object(self.win, "_run_next_postprocess"):
-            self.win._start_postprocess(["/tmp/locked.rar"], ["secret"])
+        with patch.object(self.win.downloads_tab, "_run_next_postprocess"):
+            self.win.downloads_tab._start_postprocess(["/tmp/locked.rar"], ["secret"])
         self.assertEqual(self.win._postprocess_queue[-1], (["/tmp/locked.rar"], ["secret"], None))
 
     def test_import_nzb_queues_files_and_skips_duplicates(self):
@@ -1244,13 +1248,13 @@ class MainWindowTests(QtTestCase):
             "group": "alt.ui",
         }
         self.win._recovery_holds["batch1"] = held
-        self.win._postprocess_batch = "batch1"
+        self.win.downloads_tab._postprocess_batch = "batch1"
         calls = []
         with patch.object(
             self.win.queue_manager, "enqueue",
             side_effect=lambda files, group, directory: calls.append((files, group)) or 1,
         ):
-            self.win._postprocess_finished("PAR2: repair failed – not enough recovery data")
+            self.win.downloads_tab._postprocess_finished("PAR2: repair failed – not enough recovery data")
         self.assertEqual(calls, [(held["files"], "alt.ui")])
         self.assertNotIn("batch1", self.win._recovery_holds)
 
@@ -1258,9 +1262,9 @@ class MainWindowTests(QtTestCase):
         self.win._recovery_holds["batch1"] = {
             "files": [{"name": "x.par2", "parts": []}], "group": "alt.ui",
         }
-        self.win._postprocess_batch = "batch1"
+        self.win.downloads_tab._postprocess_batch = "batch1"
         with patch.object(self.win.queue_manager, "enqueue") as enqueue:
-            self.win._postprocess_finished("PAR2: all files verified.")
+            self.win.downloads_tab._postprocess_finished("PAR2: all files verified.")
         enqueue.assert_not_called()
         self.assertNotIn("batch1", self.win._recovery_holds)
 
@@ -1283,12 +1287,12 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(len(nzb.parse_nzb(parts[1])), 1)
 
     def test_postprocess_retry_requeues_last_batch(self):
-        self.win._last_postprocess_paths = ["/tmp/x"]
-        with patch.object(self.win, "_run_next_postprocess") as run:
-            self.win._retry_postprocess()
+        self.win.downloads_tab._last_postprocess_paths = ["/tmp/x"]
+        with patch.object(self.win.downloads_tab, "_run_next_postprocess") as run:
+            self.win.downloads_tab._retry_postprocess()
         self.assertEqual(self.win._postprocess_queue[-1], (["/tmp/x"], [], None))
         run.assert_called_once()
-        self.assertEqual(self.win._last_postprocess_paths, [])
+        self.assertEqual(self.win.downloads_tab._last_postprocess_paths, [])
 
     def test_embedded_password_is_added_to_postprocess_settings(self):
         self.win.config["archive_passwords"] = "known"
@@ -1300,7 +1304,7 @@ class MainWindowTests(QtTestCase):
 
         with patch.object(ui_downloads_tab, "PostProcessJob", side_effect=fake_job):
             self.win._postprocess_queue.append((["/tmp/x"], ["secret"], None))
-            self.win._run_next_postprocess()
+            self.win.downloads_tab._run_next_postprocess()
         self.assertEqual(captured["passwords"], ["known", "secret"])
 
     def test_saving_settings_keeps_other_config(self):
@@ -1498,17 +1502,17 @@ class MainWindowTests(QtTestCase):
         db.queue_insert(key, "g", "one.bin", "", "/tmp", 1, 1, 1, 0, [(1, "<a>", 1, 1)])
         db.queue_insert(key, "g", "two.bin", "", "/tmp", 1, 1, 1, 0, [(2, "<b>", 1, 1)])
         self.win.queue_manager.reload()
-        self.win._refresh_queue_view()
-        self.assertEqual(self.win.queue_model.rowCount(), 2)
-        selection = self.win.queue_table.selectionModel()
+        self.win.downloads_tab._refresh_queue_view()
+        self.assertEqual(self.win.downloads_tab.queue_model.rowCount(), 2)
+        selection = self.win.downloads_tab.queue_table.selectionModel()
         for row in (0, 1):
             selection.select(
-                self.win.queue_model.index(row, 0),
+                self.win.downloads_tab.queue_model.index(row, 0),
                 QItemSelectionModel.Select | QItemSelectionModel.Rows,
             )
-        self.assertEqual(len(self.win._selected_queue_items()), 2)
-        self.win._remove_selected_queue_item()
-        self.assertEqual(self.win.queue_model.rowCount(), 0)
+        self.assertEqual(len(self.win.downloads_tab._selected_queue_items()), 2)
+        self.win.downloads_tab._remove_selected_queue_item()
+        self.assertEqual(self.win.downloads_tab.queue_model.rowCount(), 0)
         self.assertEqual(self.win.queue_manager.items, [])
 
     def test_multi_download_groups_by_release(self):
@@ -1536,6 +1540,13 @@ class MainWindowTests(QtTestCase):
                 ("second.release", ["Second.Release.part01.rar"]),
             ],
         )
+
+    def test_info_viewer_opens_for_a_path(self):
+        path = Path(self._tmp.name) / "example.nfo"
+        path.write_text("hello nfo")
+        with patch.object(ui.InfoViewerDialog, "exec") as run:
+            self.win._open_info_viewer(str(path))
+        run.assert_called_once()
 
     def test_marking_headers_is_logged(self):
         self.seed_sample()
