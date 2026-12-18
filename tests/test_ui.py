@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QTableView,
 )
 
-from tests.base import QtTestCase, process_until
+from tests.base import QtTestCase, inline_background, process_until
 from tests.nntp_server import (
     FakeNNTPServer,
     handler_for,
@@ -49,6 +49,9 @@ class MainWindowTests(QtTestCase):
         self.win.config["host"] = "news.example.com"
         self.win.config["port"] = 563
         self.win._load_group_cache()
+        # Run background work inline so assertions stay deterministic; the real
+        # thread wiring has its own test (test_async_post_reload_updates_the_model).
+        inline_background(self.win)
 
     def tearDown(self):
         self.win.close()
@@ -1397,6 +1400,7 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(rows["<new>"], "posted")
 
     def test_async_post_reload_updates_the_model(self):
+        del self.win._run_background  # use the real background runner
         self.seed_sample()
         self.win._show_group("alt.ui")
         self.win.post_search.setText("lone")

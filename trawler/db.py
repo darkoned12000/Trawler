@@ -10,6 +10,7 @@ from datetime import datetime
 
 from . import config
 from .parsing import longest_literal, parse_search_query
+from .records import HeaderRecord, QueueItem
 from .utils import like_pattern
 
 
@@ -407,6 +408,28 @@ def save_header_chunk(key, group_name, rows, fetched_through):
                 (key, group_name, fetched_through),
             )
 
+def header_dict(row, group_name="", search=False) -> HeaderRecord:
+    """One cached header row as a HeaderRecord dict.
+
+    Group queries return (..., tag, note); search queries return
+    (..., group_name) instead, so the caller says which shape it has.
+    """
+    header = {
+        "article": row[0], "subject": row[1], "author": row[2], "date": row[3],
+        "timestamp": row[4], "bytes": row[5], "message_id": row[6], "lines": row[7],
+        "seen": row[8], "bookmarked": row[9], "references": row[10],
+    }
+    if search:
+        header["group_name"] = row[11] if len(row) > 11 else ""
+        header["tag"] = ""
+        header["note"] = ""
+    else:
+        header["group_name"] = group_name
+        header["tag"] = row[11] if len(row) > 11 else ""
+        header["note"] = row[12] if len(row) > 12 else ""
+    return header
+
+
 def load_group_headers(key, group_name, limit, search_text="", min_size=0, max_size=0, max_age_days=0):
     """Newest headers for a group matching the SQL-side filters.
 
@@ -618,7 +641,7 @@ def queue_insert(server, group_name, name, temp_path, final_dir, expected_parts,
         return queue_id
 
 
-def queue_items(server, batch=None):
+def queue_items(server, batch=None) -> list[QueueItem]:
     with _connection() as con:
         where = "q.server = ?"
         args = [server]

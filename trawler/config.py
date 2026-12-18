@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from . import secrets
+from .records import ServerConfig
 
 APP_TITLE = "Trawler"
 LEGACY_APP_NAME = "usenet-groups"
@@ -289,7 +290,7 @@ def migrate_legacy_paths():
 DEFAULT_CONNECTIONS = 4
 
 
-def legacy_server(config):
+def legacy_server(config) -> ServerConfig:
     return {
         "name": config.get("host") or "Primary",
         "host": config.get("host", ""),
@@ -304,13 +305,13 @@ def legacy_server(config):
     }
 
 
-def server_entries(config):
+def server_entries(config) -> list[ServerConfig]:
     """All configured servers (the legacy single server if none are stored)."""
     entries = config.get("servers") or []
     return [dict(entry) for entry in entries] if entries else [legacy_server(config)]
 
 
-def enabled_servers(config):
+def enabled_servers(config) -> list[ServerConfig]:
     """Enabled servers with a host, primary first (priority 0 is primary)."""
     entries = [
         entry for entry in server_entries(config)
@@ -319,7 +320,7 @@ def enabled_servers(config):
     return sorted(entries, key=lambda entry: int(entry.get("priority", 0)))
 
 
-def primary_server(config):
+def primary_server(config) -> ServerConfig:
     """The server used for browsing groups and fetching headers."""
     entries = enabled_servers(config)
     return entries[0] if entries else legacy_server(config)

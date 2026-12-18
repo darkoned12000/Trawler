@@ -60,6 +60,7 @@ from .db import (
     delete_search,
     get_cached_article,
     group_activity,
+    header_dict,
     history_names,
     load_group_headers,
     load_group_info,
@@ -1248,7 +1249,7 @@ class BrowseTabMixin:
             self._show_binary_guide()
         self.current_group = name
         self.post_composer.set_default_group(name)
-        self._reload_posts()
+        self._reload_posts_async()
         self._reset_detail_panel()
 
     def _show_binary_guide(self):
@@ -1335,20 +1336,25 @@ class BrowseTabMixin:
         if view is not None:
             self._apply_post_view(inputs, view)
 
-    def _reload_posts_async(self):
-        """Reload off the UI thread; a newer request discards older results."""
+    def _reload_posts_async(self, after=None):
+        """Reload off the UI thread; a newer request discards older results.
+
+        ``after`` runs on the UI thread once the result has been applied.
+        """
         self._post_generation += 1
         generation = self._post_generation
         inputs = self._post_view_inputs()
         self._run_background(
             lambda: self._compute_post_view(inputs),
-            lambda view: self._apply_async_posts(generation, inputs, view),
+            lambda view: self._apply_async_posts(generation, inputs, view, after),
         )
 
-    def _apply_async_posts(self, generation, inputs, view):
+    def _apply_async_posts(self, generation, inputs, view, after=None):
         if generation != self._post_generation or view is None:
             return  # a newer reload is already on its way
         self._apply_post_view(inputs, view)
+        if after is not None:
+            after()
 
     def _compute_post_view(self, inputs):
         """The post view for these inputs, computed without touching widgets."""
@@ -1376,22 +1382,9 @@ class BrowseTabMixin:
             )
         except sqlite3.Error as exc:
             return {"error": f"Could not load posts: {exc}"}
-        headers = []
-        for row in rows:
-            header = {
-                "article": row[0], "subject": row[1], "author": row[2], "date": row[3],
-                "timestamp": row[4], "bytes": row[5], "message_id": row[6], "lines": row[7],
-                "seen": row[8], "bookmarked": row[9], "references": row[10],
-            }
-            if query:
-                header["group_name"] = row[11] if len(row) > 11 else ""
-                header["tag"] = ""
-                header["note"] = ""
-            else:
-                header["group_name"] = inputs["group"]
-                header["tag"] = row[11] if len(row) > 11 else ""
-                header["note"] = row[12] if len(row) > 12 else ""
-            headers.append(header)
+        headers = [
+            header_dict(row, inputs["group"], search=bool(query)) for row in rows
+        ]
         rules = inputs["junk_rules"]
         if filters["hide_junk"] and rules:
             headers = [header for header in headers if not junk.is_junk(header, rules)]
@@ -1516,8 +1509,9 @@ class BrowseTabMixin:
         scroll = self.post_tree.verticalScrollBar().value()
         self.post_load_limit += POST_LOAD_STEP
         self._log(f"Showing older results for {self.current_group} (window {self.post_load_limit:,})…")
-        self._reload_posts()
-        self.post_tree.verticalScrollBar().setValue(scroll)
+        self._reload_posts_async(
+            lambda: self.post_tree.verticalScrollBar().setValue(scroll)
+        )
 
     # -- global search, saved searches and indexers ------------------------
     def _clear_global_search(self):
@@ -1540,19 +1534,50 @@ class BrowseTabMixin:
         if not self._finished_job("search_index_job"):
             return
 
+    def _saved_search_new_count(self, search):
+        """Cached new-result count for a saved search (0 until computed)."""
+        counts = getattr(self, "_saved_search_counts", None) or {}
+        return counts.get((search["id"], search["last_rowid"]), 0)
+
+    def _refresh_saved_search_counts(self, searches):
+        """Recompute new-result counts off the UI thread for the next open."""
+        entries = [
+            (search["id"], search["last_rowid"], search["query"], search["group_name"],
+             search["min_size"], search["max_size"], search["max_age_days"])
+            for search in searches
+        ]
+        key = self._server_key()
+
+        def count():
+            counts = {}
+            for search_id, last_rowid, query, group, min_size, max_size, max_age in entries:
+                _, new_count = search_headers(
+                    key, query, 1, group, min_size, max_size, max_age,
+                    after_rowid=last_rowid,
+                )
+                counts[(search_id, last_rowid)] = new_count
+            return counts
+
+        def apply(counts):
+            current = getattr(self, "_saved_search_counts", None)
+            if current is None:
+                current = self._saved_search_counts = {}
+            current.update(counts)
+
+        self._run_background(count, apply)
+
     def _build_saved_search_menu(self):
         menu = self.saved_search_menu
         menu.clear()
         searches = load_searches(self._server_key())
         for search in searches:
-            _, new_count = search_headers(
-                self._server_key(), search["query"], 1, search["group_name"],
-                search["min_size"], search["max_size"], search["max_age_days"],
-                after_rowid=search["last_rowid"],
-            )
+            new_count = self._saved_search_new_count(search)
             label = search["name"] + (f"  ({new_count} new)" if new_count else "")
             action = menu.addAction(label)
             action.triggered.connect(lambda checked=False, saved=search: self._apply_saved_search(saved))
+        if searches:
+            # Never block the menu on one count query per saved search.
+            self._refresh_saved_search_counts(searches)
         if not searches:
             empty = menu.addAction(self.tr("No saved searches"))
             empty.setEnabled(False)
@@ -1581,7 +1606,7 @@ class BrowseTabMixin:
         self.max_age.setValue(search["max_age_days"])
         for widget in widgets:
             widget.blockSignals(False)
-        self._reload_posts()
+        self._reload_posts_async()
         update_search_seen(search["id"], search_max_rowid(
             self._server_key(), search["query"], search["group_name"],
             search["min_size"], search["max_size"], search["max_age_days"],
@@ -1659,7 +1684,7 @@ class BrowseTabMixin:
         self.indexer_results = results
         self.indexer_results_query = query
         self._log(f"Indexers returned {len(results):,} result(s).")
-        self._reload_posts()
+        self._reload_posts_async()
 
     def _download_indexer(self, node):
         payload = node.payload or {}
@@ -1766,7 +1791,7 @@ class BrowseTabMixin:
         self.hide_seen.setChecked(False)
         for widget in widgets:
             widget.blockSignals(False)
-        self._reload_posts()
+        self._reload_posts_async()
 
     def _post_selected(self, *_):
         indexes = self.post_tree.selectionModel().selectedRows()
@@ -2547,7 +2572,7 @@ class BrowseTabMixin:
         watching = message_id in watched_ids(self._server_key(), group)
         set_watched(self._server_key(), group, message_id, not watching)
         self._log(("Stopped watching " if watching else "Watching ") + node.name)
-        self._reload_posts()
+        self._reload_posts_async()
 
     def _jump_to_next_unread(self):
         nodes = []
@@ -2607,7 +2632,7 @@ class BrowseTabMixin:
         self.config["hide_junk"] = True
         self.hide_junk.setChecked(True)
         self._save_config()
-        self._reload_posts()
+        self._reload_posts_async()
         self._log(f"Junk rule added: {kind} contains {pattern!r}.")
 
     def _edit_junk_rules(self):
@@ -2615,7 +2640,7 @@ class BrowseTabMixin:
         if dialog.exec() == QDialog.Accepted:
             self.config["junk_rules"] = dialog.rules()
             self._save_config()
-            self._reload_posts()
+            self._reload_posts_async()
         dialog.deleteLater()
 
     def _remember_hide_junk(self, checked):
@@ -2634,7 +2659,7 @@ class BrowseTabMixin:
         else:
             self._log(f"{'Bookmarked' if value else 'Removed bookmark from'} {count:,} header(s) in {self.current_group}.")
         if field == "seen" and self.hide_seen.isChecked():
-            self._reload_posts()
+            self._reload_posts_async()
 
     def _start_header_fetch(self, name, choice, last_fetched):
         mode = choice["mode"]

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 
-from tests.base import QtTestCase, process_until
+from tests.base import QtTestCase, inline_background, process_until
 from tests.nntp_server import FakeNNTPServer, handler_for, sample_articles, yenc_encode
 from trawler import db, jobs, models, nntp, ui
 
@@ -289,6 +289,7 @@ class TextPreviewUiTests(QtTestCase):
             nntp.header_record(2, "Re: Root post", "c@d", "Mon, 07 Dec 2026 10:01:00 +0000", "<msg3@example.com>", "<msg1@example.com>", 100, 5),
         ], 2)
         self.win._load_group_cache()
+        inline_background(self.win)
 
     def tearDown(self):
         self.win.close()

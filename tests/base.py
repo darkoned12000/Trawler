@@ -29,6 +29,21 @@ def process_until(app, condition, timeout=10.0):
     return condition()
 
 
+def inline_background(window):
+    """Run a window's background tasks inline for deterministic assertions.
+
+    Tests that exercise the real thread wiring delete the attribute first.
+    """
+    def inline(function, on_success, on_error=None):
+        try:
+            result = function()
+        except Exception as exc:
+            (on_error or window._log)(str(exc))
+            return
+        on_success(result)
+    window._run_background = inline
+
+
 class DatabaseTestCase(unittest.TestCase):
     """Points the application's storage at a throwaway directory per test."""
 

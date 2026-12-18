@@ -141,6 +141,16 @@ class DaysResumeTests(DatabaseTestCase):
 
 
 class HeaderCacheTests(DatabaseTestCase):
+    def test_header_dict_maps_group_and_search_rows(self):
+        group_row = (1, "Subj", "a@b", "date", 100, 10, "<m>", 1, 0, 1, "<ref>", "tag", "note")
+        header = db.header_dict(group_row, "alt.test")
+        self.assertEqual(header["group_name"], "alt.test")
+        self.assertEqual((header["tag"], header["note"]), ("tag", "note"))
+        search_row = (1, "Subj", "a@b", "date", 100, 10, "<m>", 1, 0, 1, "<ref>", "alt.other")
+        header = db.header_dict(search_row, search=True)
+        self.assertEqual(header["group_name"], "alt.other")
+        self.assertEqual((header["tag"], header["note"]), ("", ""))
+
     def setUp(self):
         super().setUp()
         db.save_groups(self.key, [("alt.test", 10, "", "y", 10, 1)])

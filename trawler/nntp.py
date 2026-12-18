@@ -8,6 +8,7 @@ import zlib
 from email import message_from_bytes
 
 from . import bandwidth
+from .records import HeaderRecord
 from .utils import normalize_message_id, parse_header_date
 
 
@@ -45,7 +46,7 @@ def _ssl_context():
         _SSL_CONTEXT = ssl.create_default_context()
     return _SSL_CONTEXT
 
-def header_record(article, subject, author, date, message_id, references, size, lines):
+def header_record(article, subject, author, date, message_id, references, size, lines) -> HeaderRecord:
     """Normalise one overview/HDR result into a dict used by the database layer."""
     try:
         size = max(0, int(size))
