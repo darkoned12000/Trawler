@@ -4,8 +4,8 @@ import json
 import re
 import sqlite3
 import threading
-from contextlib import contextmanager
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
 from . import config

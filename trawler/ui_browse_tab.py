@@ -1,9 +1,7 @@
 """The Browse workspace: groups panel, posts tree, details panel, preview and posting."""
 import html
 import json
-import shutil
 import sqlite3
-import subprocess
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -112,7 +110,6 @@ from .jobs import (
     IndexerFetchJob,
     IndexerSearchJob,
     PostJob,
-    PostPrepareJob,
     SearchIndexJob,
 )
 from .models import (
@@ -134,6 +131,7 @@ from .models import (
 )
 from .parsing import (
     GROUP_CATEGORIES,
+    collection_base,
     parse_natural_query,
     parse_subject,
     release_metadata,
@@ -2320,11 +2318,7 @@ class BrowseTabMixin:
 
     def _submit_post(self, request):
         """Start the post, or queue it when one is already running."""
-        busy = (
-            (self.post_job is not None and self.post_job.isRunning())
-            or (self._post_prepare_job is not None and self._post_prepare_job.isRunning())
-        )
-        if busy:
+        if self.post_job is not None and self.post_job.isRunning():
             self._post_queue.append(request)
             self._log(f"Post queued ({len(self._post_queue)} waiting).")
             self.post_composer.status.setText(
@@ -2360,63 +2354,23 @@ class BrowseTabMixin:
             self._save_config()
         self._submit_post(request)
 
-    def _create_par2_files(self, path):
-        """Create a PAR2 set next to a file; returns the .par2 paths."""
-        if shutil.which("par2") is None:
-            self._log("PAR2 creation skipped: the par2 tool is not installed.")
-            return []
-        result = subprocess.run(
-            ["par2", "create", "-q", "-r10", str(path) + ".par2", str(path)],
-            cwd=str(path.parent), capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            self._log(f"PAR2 creation failed: {result.stderr.strip() or result.stdout.strip()}")
-            return []
-        return sorted(path.parent.glob(path.name + "*.par2"))
 
     def _start_post(self, request):
-        if self._post_prepare_job is not None and self._post_prepare_job.isRunning():
-            return
-        self.post_composer.status.setText("Preparing the post…")
-        self._post_prepare_job = PostPrepareJob(request, self)
-        self._post_prepare_job.progress.connect(self._log)
-        self._post_prepare_job.prepared.connect(
-            lambda articles, nzb_path, req=request: self._post_prepared(
-                req, articles, nzb_path
-            )
-        )
-        self._post_prepare_job.failed.connect(self._post_failed)
-        self._post_prepare_job.finished.connect(self._post_prepare_finished)
-        self._post_prepare_job.start()
-
-    def _post_prepared(self, request, articles, nzb_path):
-        if not articles:
-            QMessageBox.information(self, "Nothing to post", "There was nothing to send.")
-            return
-        groups = request["groups"]
-        self.post_job = PostJob(dict(self.config), articles, self)
+        self.post_composer.status.setText("Posting…")
+        self.post_job = PostJob(dict(self.config), request=request, parent=self)
         self.post_job.progress.connect(lambda done, total, message: self._log(message))
         self.post_job.posted.connect(
             lambda message_ids, req=request: self._record_posted(message_ids, req)
         )
-        self.post_job.succeeded.connect(
-            lambda message: self._post_done(message, nzb_path)
-        )
+        self.post_job.succeeded.connect(self._post_done)
         self.post_job.failed.connect(self._post_failed)
         self.post_job.cancelled.connect(self._log)
         self.post_job.finished.connect(self._post_finished)
-        self._log(f"Posting {len(articles)} article(s) to {', '.join(groups)}…")
+        self._log(f"Posting to {', '.join(request['groups'])}…")
         self.post_job.start()
 
-    def _post_prepare_finished(self):
-        job = self.sender()
-        if job is self._post_prepare_job:
-            self._post_prepare_job = None
-        if self.post_job is None:
-            self._post_queue_next()
-
-    def _post_done(self, message, nzb_path):
-        self._log(message + (f" NZB saved to {nzb_path}." if nzb_path else ""))
+    def _post_done(self, message):
+        self._log(message)
         self.status_label.setText(message)
         self.post_composer.status.setText("Posted.")
 
@@ -2446,7 +2400,7 @@ class BrowseTabMixin:
         self._post_queue_next()
 
     def _post_queue_next(self):
-        while self._post_queue and self.post_job is None and self._post_prepare_job is None:
+        while self._post_queue and self.post_job is None:
             self._start_post(self._post_queue.pop(0))
 
     def _show_poster_profile(self, node):
@@ -2839,13 +2793,19 @@ class BrowseTabMixin:
         if not self._confirm_redownload(label, [file["name"] for file in unique]):
             return
         group = self.current_group or nodes[0].group or ""
-        directory = self._download_dir(group)
-        batch = uuid.uuid4().hex[:12]
-        added = self.queue_manager.enqueue(unique, group, directory, batch=batch)
+        base_dir = self._download_dir(group)
+        by_release = {}
+        for file in unique:
+            release = safe_filename(collection_base(file["name"]) or file["name"] or "download")
+            by_release.setdefault(release, []).append(file)
+        added = 0
+        for release, files in by_release.items():
+            batch = uuid.uuid4().hex[:12]
+            added += self.queue_manager.enqueue(files, group, base_dir / release, batch=batch)
         if added:
             self.queue_panel.show()
             self.toggle_queue_btn.setText(self.tr("Hide queue"))
-            self._set_status(f"Queued {added} file(s) to {directory}", timeout=8000)
+            self._set_status(f"Queued {added} file(s) to {base_dir}", timeout=8000)
 
     def _confirm_redownload(self, label, names):
         """True when nothing was downloaded before, or the user wants it again."""
@@ -2886,11 +2846,15 @@ class BrowseTabMixin:
         if not self._confirm_redownload(node.name, [file["name"] for file in files]):
             return
         group = self.current_group if group_name is None else group_name
-        directory = self._download_dir(group)
+        # One folder per release: back-to-back downloads must not mix before
+        # post-processing scans the directory.
+        directory = self._download_dir(group) / self._release_folder(node, files)
         batch = uuid.uuid4().hex[:12]
         held = self._files_for_nodes(recovery)
         if held:
-            self._recovery_holds[batch] = {"files": held, "group": group}
+            self._recovery_holds[batch] = {
+                "files": held, "group": group, "dir": directory,
+            }
         added = self.queue_manager.enqueue(files, group, directory, batch=batch)
         if added:
             self.queue_panel.show()
@@ -2898,6 +2862,13 @@ class BrowseTabMixin:
             self._set_status(f"Queued {added} file(s) to {directory}", timeout=8000)
         else:
             self._recovery_holds.pop(batch, None)
+
+    def _release_folder(self, node, files):
+        """A folder name per release, so parallel downloads never mix."""
+        name = node.name or (files[0]["name"] if files else "")
+        if node.kind != "collection":
+            name = Path(name).stem or name
+        return safe_filename(name or "download")
 
     def _save_to_wishlist(self, node):
         files = self._download_files_for(node)

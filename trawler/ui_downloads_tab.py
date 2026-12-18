@@ -247,13 +247,15 @@ class DownloadsTabMixin:
             duplicate = False
             # Message-IDs are globally unique; bare file names are not (obfuscated
             # posts reuse names like 1.rar), so only IDs mark a real duplicate.
-            for segment in entry["segments"]:
+            for index, segment in enumerate(entry["segments"], 1):
                 if segment["message_id"] in known:
                     duplicate = True
                     break
                 parts.append({
                     "message_id": segment["message_id"],
-                    "article": segment["number"],
+                    # An enumerated key: merged NZBs sometimes repeat segment
+                    # numbers, and queue_parts is keyed by this value.
+                    "article": index,
                     "number": segment["number"],
                     "bytes": segment["bytes"],
                 })
@@ -454,6 +456,7 @@ class DownloadsTabMixin:
         settings = self._postprocess_settings()
         if not any((settings["par2_verify"], settings["auto_extract"], settings["postprocess_script"])):
             return
+        self.plugins.run_hook("postprocess", list(paths))
         self._postprocess_queue.append((list(paths), list(passwords), batch))
         self._run_next_postprocess()
 
@@ -563,6 +566,8 @@ class DownloadsTabMixin:
         if hints:
             note += "\n\nWhat to try: " + " ".join(hints)
         self.postprocess_note.setText(note)
+        if getattr(self, "_finish_pending", False):
+            self._queue_idle()
 
     def _postprocess_done(self):
         if not self._finished_job("postprocess_job"):

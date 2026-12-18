@@ -217,7 +217,14 @@ class MainWindowTests(QtTestCase):
                 ),
                 self.win.queue_manager.items,
             )
-            self.assertEqual((Path(self._tmp.name) / "dl" / "movie.bin").read_bytes(), data)
+            self.assertEqual(
+                (Path(self.win.queue_manager.items[0]["final_dir"]) / "movie.bin").read_bytes(),
+                data,
+            )
+            self.assertEqual(
+                Path(self.win.queue_manager.items[0]["final_dir"]).parent,
+                Path(self._tmp.name) / "dl",
+            )
         finally:
             server.stop()
 
@@ -1035,6 +1042,36 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(len(self.win.queue_manager.items), 1)
         self.assertEqual(self.win.import_nzb(path), 0)  # duplicate message-IDs
 
+    def test_import_nzb_keeps_segments_with_duplicate_numbers(self):
+        self.win.queue_manager.set_config(self.win.config)
+        self.win.queue_manager.pause_all()
+        files = [{
+            "subject": '"movie.bin" yEnc (1/2)',
+            "poster": "a@b", "date": 0, "groups": ["alt.ui"],
+            "segments": [
+                {"number": 1, "bytes": 100, "message_id": "<one@test>"},
+                {"number": 1, "bytes": 200, "message_id": "<two@test>"},  # merged NZB
+            ],
+            "filename": "movie.bin", "password": "",
+        }]
+        path = Path(self._tmp.name) / "merged.nzb"
+        path.write_bytes(nzb.build_nzb(files))
+        self.assertEqual(self.win.import_nzb(path), 1)
+        item = self.win.queue_manager.items[0]
+        self.assertEqual(len(db.queue_parts(item["id"])), 2)
+
+    def test_queue_idle_waits_for_postprocessing(self):
+        self.win.config["queue_finish_action"] = "quit"
+        self.win.postprocess_job = MagicMock()
+        with patch.object(self.win, "close") as close:
+            self.win._queue_idle()
+        close.assert_not_called()
+        self.assertTrue(self.win._finish_pending)
+        self.win.postprocess_job = None
+        with patch.object(self.win, "close") as close:
+            self.win._queue_idle()
+        close.assert_called_once()
+
     def test_watch_folder_imports_and_moves_nzbs(self):
         watch = Path(self._tmp.name) / "watch"
         watch.mkdir()
@@ -1469,6 +1506,32 @@ class MainWindowTests(QtTestCase):
         self.win._remove_selected_queue_item()
         self.assertEqual(self.win.queue_model.rowCount(), 0)
         self.assertEqual(self.win.queue_manager.items, [])
+
+    def test_multi_download_groups_by_release(self):
+        node = MagicMock()
+        node.name = "Two releases"
+        node.group = "alt.ui"
+        node.kind = "file"
+        files = [
+            {"name": "First.Release.part01.rar", "parts": [{"message_id": "<a>"}]},
+            {"name": "Second.Release.part01.rar", "parts": [{"message_id": "<b>"}]},
+        ]
+        calls = []
+
+        def fake_enqueue(files, group, directory, batch=None):
+            calls.append((directory.name, [f["name"] for f in files]))
+            return len(files)
+
+        with patch.object(self.win, "_download_files_for", return_value=files), \
+             patch.object(self.win.queue_manager, "enqueue", side_effect=fake_enqueue):
+            self.win._start_download_nodes([node])
+        self.assertEqual(
+            calls,
+            [
+                ("first.release", ["First.Release.part01.rar"]),
+                ("second.release", ["Second.Release.part01.rar"]),
+            ],
+        )
 
     def test_marking_headers_is_logged(self):
         self.seed_sample()

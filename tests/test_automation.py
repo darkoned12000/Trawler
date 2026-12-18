@@ -94,6 +94,22 @@ class ScanTests(QtTestCase):
                         [(1, "<m1>", 1, 1_000_000)])
         self.assertEqual(automation.scan_auto_downloads(config, self.key), [])
 
+    def test_scan_skips_already_downloaded_posts(self):
+        db.save_groups(self.key, [("alt.one", 1, "", "y", 1, 1)])
+        db.set_subscription(self.key, "alt.one", True)
+        db.save_header_chunk(self.key, "alt.one", [
+            nntp.header_record(1, '"movie.mkv" yEnc (1/1)', "a@b",
+                               "Mon, 07 Dec 2026 10:00:00 +0000", "<m1>", "", 1_000_000, 1),
+        ], 1)
+        config = {"auto_rules": [{
+            "enabled": True, "group_pattern": "alt.*", "file_type": "video",
+            "min_size_mb": 0, "max_size_mb": 0, "max_age_days": 0, "min_completion": 0,
+        }]}
+        self.assertEqual(len(automation.scan_auto_downloads(config, self.key)), 1)
+        # A finished download is not queued again, even after "Clear finished".
+        db.add_history(self.key, "movie.mkv", "alt.one", 1_000_000, "completed")
+        self.assertEqual(automation.scan_auto_downloads(config, self.key), [])
+
 
 class RssJobTests(QtTestCase):
     def test_matches_rules_and_skips_seen(self):

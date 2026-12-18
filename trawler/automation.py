@@ -106,6 +106,7 @@ def scan_auto_downloads(config, key, limit=5000):
         return []
     subscriptions = [row[0] for row in db.load_subscriptions(key)]
     queued = db.queue_message_ids(key)
+    downloaded = db.history_names(key)
     files = []
     for group in subscriptions:
         matching = [
@@ -123,6 +124,8 @@ def scan_auto_downloads(config, key, limit=5000):
         for root in models.build_post_nodes(headers, group):
             file_nodes = root.children if root.kind == "collection" else [root]
             for file_node in file_nodes:
+                if file_node.name in downloaded:
+                    continue  # already completed once (also after "Clear finished")
                 if not any(node_matches_rule(file_node, rule) for rule in matching):
                     continue
                 parts = []

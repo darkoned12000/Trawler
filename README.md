@@ -409,6 +409,12 @@ NewsReader/
 
 - Some post-processing refinements remain: extra PAR2 recovery volumes are not
   fetched on demand, and cover-art metadata needs an online provider.
+- Download batches share one connection window: pausing or removing one active
+  file pauses the whole batch, and the speed column shows the batch total on
+  the first active row rather than per-file speeds.
+- Archive passwords are passed to `7z`/`unrar`/`unzip` as `-p…` arguments
+  while extracting, so another user on the same machine can briefly see them
+  in `ps`/`/proc`. The tools offer no stdin or file-based alternative.
 - Passwords use the system keyring only when the optional `keyring` package is
   installed; otherwise they stay in the config file (`0600`).
 - Header completion is based on locally cached parts, not server-side checks.

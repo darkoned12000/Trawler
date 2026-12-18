@@ -90,7 +90,6 @@ class MainWindow(
         self.postprocess_job = None
         self.post_job = None
         self._post_queue = []
-        self._post_prepare_job = None
         self._post_generation = 0
         self.search_index_job = None
         self.indexer_job = None
@@ -875,8 +874,7 @@ class MainWindow(
             job for job in (
                 self.header_job, self.article_job, self.availability_job,
                 self.search_index_job, self.indexer_job, self.indexer_fetch_job,
-                self.postprocess_job, self.post_job, self._post_prepare_job,
-                self.queue_manager.job,
+                self.postprocess_job, self.post_job, self.queue_manager.job,
                 self._rss_job, self._rss_fetch_job, *self._sab_jobs,
                 *self._background_jobs,
             )

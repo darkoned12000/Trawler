@@ -4,12 +4,20 @@ The Newznab API is a simple XML-over-HTTP interface used by most Usenet
 indexers: GET <url>/api?t=search&q=...&apikey=... returns an RSS feed whose
 items carry a title, size, category and an NZB enclosure link.
 """
-import gzip
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from email.utils import parsedate_to_datetime
+
+try:  # defusedxml hardens against entity-expansion attacks when installed
+    from defusedxml import ElementTree as SafeET
+except ImportError:  # pragma: no cover - optional dependency
+    SafeET = ET
+
+# Indexer and RSS responses are small; refuse anything that is not.
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 CATEGORIES = [
     ("", "All categories"),
@@ -53,19 +61,26 @@ def fetch_url_with_headers(url, timeout=30):
     request = urllib.request.Request(url, headers={"User-Agent": "Trawler"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = response.read()
+            data = response.read(MAX_RESPONSE_BYTES + 1)
             headers = {key: value for key, value in response.headers.items()}
     except urllib.error.HTTPError as exc:
         raise IndexerError(f"HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         raise IndexerError(f"could not connect ({reason})") from None
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise IndexerError("the server response is too large")
     compressed = "gzip" in (headers.get("Content-Encoding", "") or "").lower()
     if compressed or data[:2] == b"\x1f\x8b":
         try:
-            data = gzip.decompress(data)
-        except OSError:
+            # Bounded: a gzip bomb must not expand past the cap.
+            data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(
+                data, MAX_RESPONSE_BYTES
+            )
+        except zlib.error:
             pass  # not actually gzip data: return the body untouched
+        if len(data) >= MAX_RESPONSE_BYTES:
+            raise IndexerError("the server response is too large")
     return data, headers
 
 
@@ -85,7 +100,7 @@ def parse_feed(data, indexer_name=""):
     """Parse an RSS/Newznab XML document into result dicts."""
 
     try:
-        root = ET.fromstring(data)
+        root = SafeET.fromstring(data)
     except ET.ParseError:
         prefix = f"{indexer_name}: " if indexer_name else ""
         raise IndexerError(f"{prefix}invalid XML from the feed") from None

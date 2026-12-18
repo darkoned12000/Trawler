@@ -48,9 +48,9 @@ from .nntp import (
 from .pool import ConnectionPool
 from .posting import (
     binary_subject,
-    build_binary_articles_from_file,
     build_text_article,
-    nzb_entries,
+    iter_binary_articles_from_file,
+    nzb_entry,
 )
 from .postproc import is_encrypted_rar_header
 from .utils import human_size, safe_filename, unique_path
@@ -517,7 +517,11 @@ class DownloadJob(QThread):
 
     def _pool_for(self, index):
         if self._pool_provider is not None:
-            return self._pool_provider(self.servers[index])
+            # Track borrowed pools too, so cancel() can abort their sockets.
+            pool = self._pool_provider(self.servers[index])
+            with self._pools_lock:
+                self._pools[index] = pool
+            return pool
         with self._pools_lock:
             if index not in self._pools:
                 server = self.servers[index]
@@ -589,7 +593,9 @@ class DownloadJob(QThread):
         if not self.servers:
             self.failed.emit("No Usenet server is configured.")
             return
-        limit = max(1, int(self.servers[0].get("connections", 4)))
+        limit = max(
+            1, sum(int(server.get("connections", 4)) for server in self.servers)
+        )
         try:
             self.download_dir.mkdir(parents=True, exist_ok=True)
             total = sum(
@@ -1172,91 +1178,27 @@ class WebhookJob(QThread):
             self.log.emit(f"Webhook failed: {exc}")
 
 
-class PostPrepareJob(QThread):
-    """Create PAR2 files and build the articles for a post off the UI thread."""
-    progress = Signal(str)
-    prepared = Signal(list, str)   # [(message-ID, article bytes)], NZB path
-    failed = Signal(str)
-
-    def __init__(self, request, parent=None):
-        super().__init__(parent)
-        self.request = request
-
-    def _create_par2_files(self, path):
-        """Create a PAR2 set next to a file; returns the .par2 paths."""
-        if shutil.which("par2") is None:
-            self.progress.emit("PAR2 creation skipped: the par2 tool is not installed.")
-            return []
-        result = subprocess.run(
-            ["par2", "create", "-q", "-r10", str(path) + ".par2", str(path)],
-            cwd=str(path.parent), capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            self.progress.emit(
-                f"PAR2 creation failed: {result.stderr.strip() or result.stdout.strip()}"
-            )
-            return []
-        return sorted(path.parent.glob(path.name + "*.par2"))
-
-    def run(self):
-        request = self.request
-        identity = request["identity"]
-        groups = request["groups"]
-        try:
-            if request["kind"] == "text":
-                self.prepared.emit(
-                    [build_text_article(
-                        identity, request["subject"], request["body"], groups,
-                        references=request.get("references", ""),
-                        supersedes=request.get("supersedes", ""),
-                    )],
-                    "",
-                )
-                return
-            path = Path(request["file"])
-            par2_files = self._create_par2_files(path) if request["create_par2"] else []
-            uploads = [(path, request["subject"])] + [
-                (par2, f"{request['subject']} [PAR2]") for par2 in par2_files
-            ]
-            articles, nzb_files = [], []
-            for upload, subject in uploads:
-                self.progress.emit(f"Encoding {upload.name}…")
-                parts = build_binary_articles_from_file(
-                    identity, subject, groups, upload, upload.name,
-                    request["part_size"],
-                    progress=lambda done, total, name: self.progress.emit(
-                        f"Encoding {name}: {done}/{total} part(s)…"
-                    ),
-                )
-                articles.extend(parts)
-                nzb_files.append(
-                    nzb_entries(
-                        identity, binary_subject(upload.name), groups, parts, upload.name
-                    )
-                )
-            nzb_path = ""
-            if nzb_files:
-                nzb_path = str(path.with_name(path.name + ".nzb"))
-                nzb.write_nzb(Path(nzb_path), nzb_files, title=request["subject"])
-            self.prepared.emit(articles, nzb_path)
-        except Exception as exc:  # keep the UI alive no matter what
-            self.failed.emit(f"Could not prepare the post: {exc}")
-
-
 class PostJob(QThread):
-    """Posts a list of composed articles over one connection."""
+    """Posts articles over one connection.
+
+    Either a ready list of (message-ID, article bytes) or a *request* that is
+    encoded on the fly, so a multi-GB upload never sits in memory.
+    """
     progress = Signal(int, int, str)
     posted = Signal(list)     # message-IDs that made it to the server
     succeeded = Signal(str)
     failed = Signal(str)
     cancelled = Signal(str)
 
-    def __init__(self, cfg, articles, parent=None):
+    def __init__(self, cfg, articles=None, request=None, parent=None):
         super().__init__(parent)
         self.cfg = cfg
-        self.articles = articles   # [(message-ID, article bytes)]
+        self.articles = articles or []   # [(message-ID, article bytes)]
+        self.request = request
+        self.nzb_path = ""
         self._client = None
         self._stop = False
+        self._total_parts = len(self.articles)
 
     def cancel(self):
         self._stop = True
@@ -1267,42 +1209,102 @@ class PostJob(QThread):
             except (OSError, ValueError, ssl.SSLError):
                 pass
 
+    def _create_par2_files(self, path):
+        """Create a PAR2 set next to a file; returns the .par2 paths."""
+        if shutil.which("par2") is None:
+            self.progress.emit(0, 0, "PAR2 creation skipped: the par2 tool is not installed.")
+            return []
+        result = subprocess.run(
+            ["par2", "create", "-q", "-r10", str(path) + ".par2", str(path)],
+            cwd=str(path.parent), capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            self.progress.emit(
+                0, 0,
+                f"PAR2 creation failed: {result.stderr.strip() or result.stdout.strip()}",
+            )
+            return []
+        return sorted(path.parent.glob(path.name + "*.par2"))
+
+    def _iter_articles(self):
+        """Yield (message-ID, article bytes): the ready list, or encoded lazily."""
+        if self.request is None:
+            yield from self.articles
+            return
+        request = self.request
+        identity, groups = request["identity"], request["groups"]
+        if request["kind"] == "text":
+            self._total_parts = 1
+            yield build_text_article(
+                identity, request["subject"], request["body"], groups,
+                references=request.get("references", ""),
+                supersedes=request.get("supersedes", ""),
+            )
+            return
+        path = Path(request["file"])
+        part_size = max(1024, int(request["part_size"]))
+        par2_files = self._create_par2_files(path) if request["create_par2"] else []
+        uploads = [(path, request["subject"])] + [
+            (par2, f"{request['subject']} [PAR2]") for par2 in par2_files
+        ]
+        self._total_parts = sum(
+            max(1, (upload.stat().st_size + part_size - 1) // part_size)
+            for upload, _subject in uploads
+        )
+        nzb_files = []
+        for upload, subject in uploads:
+            segments = []
+            for msgid, article in iter_binary_articles_from_file(
+                identity, subject, groups, upload, upload.name, part_size,
+            ):
+                segments.append((msgid, len(article)))
+                yield msgid, article
+            nzb_files.append(
+                nzb_entry(identity, binary_subject(upload.name), groups, segments, upload.name)
+            )
+        if nzb_files:
+            self.nzb_path = str(path.with_name(path.name + ".nzb"))
+            nzb.write_nzb(Path(self.nzb_path), nzb_files, title=request["subject"])
+
     def run(self):
         cfg = self.cfg
         client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"], proxy=cfg.get("proxy"))
         self._client = client
-        posted = 0
+        posted_ids = []
         try:
-            self.progress.emit(0, len(self.articles), "Connecting…")
+            self.progress.emit(0, self._total_parts, "Connecting…")
             client.connect()
             client.login(cfg.get("username", ""), cfg.get("password", ""))
-            for number, (_msgid, article) in enumerate(self.articles, 1):
+            for number, (msgid, article) in enumerate(self._iter_articles(), 1):
                 if self._stop:
                     break
                 client.post(article)
-                posted = number
+                posted_ids.append(msgid)
                 self.progress.emit(
-                    number, len(self.articles),
-                    f"Posted {number} of {len(self.articles)} article(s)…",
+                    number, self._total_parts,
+                    f"Posted {number} of {self._total_parts} article(s)…",
                 )
             if self._stop:
-                self.cancelled.emit(f"Cancelled after {posted} article(s).")
+                self.cancelled.emit(f"Cancelled after {len(posted_ids)} article(s).")
             else:
-                self.succeeded.emit(f"Posted {posted} article(s).")
+                message = f"Posted {len(posted_ids)} article(s)."
+                if self.nzb_path:
+                    message += f" NZB saved to {self.nzb_path}."
+                self.succeeded.emit(message)
         except NNTPError as exc:
             if self._stop:
-                self.cancelled.emit(f"Cancelled after {posted} article(s).")
+                self.cancelled.emit(f"Cancelled after {len(posted_ids)} article(s).")
             else:
                 self.failed.emit(str(exc))
         except OSError as exc:
             if self._stop:
-                self.cancelled.emit(f"Cancelled after {posted} article(s).")
+                self.cancelled.emit(f"Cancelled after {len(posted_ids)} article(s).")
             else:
                 self.failed.emit(f"Network error: {exc.strerror or exc}")
         except Exception as exc:  # keep the UI alive no matter what
             self.failed.emit(f"Unexpected error: {exc}")
         finally:
             # Report what made it to the server even when the job failed later.
-            if posted:
-                self.posted.emit([msgid for msgid, _article in self.articles[:posted]])
+            if posted_ids:
+                self.posted.emit(posted_ids)
             client.quit()

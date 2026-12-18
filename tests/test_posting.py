@@ -184,6 +184,41 @@ class PostJobTests(QtTestCase):
         self.assertIn(b"Subject: One", server.posted[0])
         self.assertIn(b"Subject: Two", server.posted[1])
 
+    def test_streams_a_file_request(self):
+        with FakeNNTPServer(handler_for(sample_articles(1))) as server:
+            cfg = {
+                "host": "127.0.0.1", "port": server.port, "ssl": False,
+                "username": "", "password": "",
+            }
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "upload.bin"
+                path.write_bytes(bytes(range(256)) * 8)  # 2048 bytes = 2 parts
+                request = {
+                    "identity": {"name": "A", "email": "a@b"},
+                    "groups": ["alt.test"],
+                    "subject": "Upload",
+                    "kind": "file",
+                    "body": "",
+                    "file": str(path),
+                    "part_size": 1024,
+                    "create_par2": False,
+                    "references": "",
+                    "supersedes": "",
+                }
+                job = jobs.PostJob(cfg, request=request)
+                result, posted = {}, []
+                job.posted.connect(posted.extend)
+                job.succeeded.connect(lambda message: result.setdefault("ok", message))
+                job.failed.connect(lambda message: result.setdefault("fail", message))
+                job.start()
+                self.assertTrue(process_until(self.app, job.isFinished))
+                self.app.processEvents()
+                job.wait()
+                self.assertTrue(Path(job.nzb_path).exists())
+        self.assertIn("ok", result, result)
+        self.assertEqual(len(posted), 2)
+        self.assertEqual(len(server.posted), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

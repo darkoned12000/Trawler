@@ -218,6 +218,19 @@ class AutomationMixin:
         action = finish_action(self.config)
         if not action:
             return
+        if self.postprocess_job is not None or self._postprocess_queue:
+            # Post-processing (and a possible PAR2 recovery-volume retry) must
+            # finish before quitting or shutting the machine down.
+            self._finish_pending = True
+            self._log("The queue is empty; waiting for post-processing before the finish action.")
+            return
+        if any(
+            item["status"] in ("queued", "downloading")
+            for item in self.queue_manager.items
+        ):
+            self._finish_pending = False
+            return
+        self._finish_pending = False
         self._log(f"The queue is empty; finish action: {action}.")
         if action == "quit":
             self.close()

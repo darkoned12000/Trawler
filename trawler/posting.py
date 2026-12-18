@@ -133,11 +133,11 @@ def build_binary_articles(identity, subject, groups, data, name,
     return articles
 
 
-def build_binary_articles_from_file(identity, subject, groups, path, name,
-                                    part_size=DEFAULT_PART_SIZE,
-                                    line_length=DEFAULT_LINE_LENGTH,
-                                    progress=None):
-    """Like build_binary_articles, reading one part at a time from disk.
+def iter_binary_articles_from_file(identity, subject, groups, path, name,
+                                   part_size=DEFAULT_PART_SIZE,
+                                   line_length=DEFAULT_LINE_LENGTH,
+                                   progress=None):
+    """Yield (message-ID, article bytes) one part at a time (low memory).
 
     ``progress(number, total_parts, name)`` is called per encoded part.
     """
@@ -147,23 +147,31 @@ def build_binary_articles_from_file(identity, subject, groups, path, name,
     total_parts = max(1, (size + part_size - 1) // part_size)
     whole_crc = codec.crc32_file(path) if size else 0
     domain = identity_domain(identity)
-    articles = []
     with open(path, "rb") as handle:
         for number in range(1, total_parts + 1):
             piece = handle.read(part_size)
             begin = (number - 1) * part_size
             end = begin + len(piece)
-            articles.append(_binary_part(
+            yield _binary_part(
                 identity, groups, name, piece, number, total_parts,
                 begin, end, size, whole_crc, line_length, domain,
-            ))
+            )
             if progress is not None:
                 progress(number, total_parts, name)
-    return articles
 
 
-def nzb_entries(identity, subject, groups, articles, filename):
-    """NZB file entries for articles built by build_binary_articles."""
+def build_binary_articles_from_file(identity, subject, groups, path, name,
+                                    part_size=DEFAULT_PART_SIZE,
+                                    line_length=DEFAULT_LINE_LENGTH,
+                                    progress=None):
+    """The list form of iter_binary_articles_from_file."""
+    return list(iter_binary_articles_from_file(
+        identity, subject, groups, path, name, part_size, line_length, progress,
+    ))
+
+
+def nzb_entry(identity, subject, groups, segments, filename):
+    """One NZB file entry from (message-ID, bytes) segments."""
     return {
         "subject": subject or binary_subject(filename),
         "poster": identity_name(identity),
@@ -172,10 +180,18 @@ def nzb_entries(identity, subject, groups, articles, filename):
         "filename": filename,
         "password": "",
         "segments": [
-            {"number": number, "bytes": len(article), "message_id": msgid}
-            for number, (msgid, article) in enumerate(articles, 1)
+            {"number": number, "bytes": size, "message_id": msgid}
+            for number, (msgid, size) in enumerate(segments, 1)
         ],
     }
+
+
+def nzb_entries(identity, subject, groups, articles, filename):
+    """NZB file entries for articles built by build_binary_articles."""
+    return nzb_entry(
+        identity, subject, groups,
+        [(msgid, len(article)) for msgid, article in articles], filename,
+    )
 
 
 def build_cancel_article(identity, target_msgid, groups, reason=""):

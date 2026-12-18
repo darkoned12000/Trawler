@@ -91,6 +91,8 @@ def main(argv=None):
                 app.installTranslator(qt_translator)
                 break
     window = MainWindow()
+    if config.LAST_LOAD_ERROR:
+        window._log(config.LAST_LOAD_ERROR)
     window.show()
     window.maybe_show_first_run()
     for target in _open_targets(arguments[1:]):
