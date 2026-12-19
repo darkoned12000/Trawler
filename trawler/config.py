@@ -85,6 +85,7 @@ DEFAULT_CONFIG = {
     "junk_rules": [],
     "hide_junk": True,
     "pause_on_battery": False,
+    "inhibit_sleep": True,
     "min_post_age_minutes": 0,
     "header_retention_days": 0,
     "posting_identities": [],

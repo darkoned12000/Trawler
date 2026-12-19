@@ -402,7 +402,6 @@ class GroupsPanelMixin:
 
     def _build_groups_panel(self):
         self.groups_panel = QFrame()
-        self.groups_panel.setFrameShape(QFrame.StyledPanel)
         left = QVBoxLayout(self.groups_panel)
         left.setContentsMargins(8, 8, 8, 8)
         group_search_row = QHBoxLayout()

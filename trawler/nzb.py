@@ -310,7 +310,7 @@ def files_from_nodes(nodes, group_name=""):
     """Turn posts-tree nodes (collections or files) into NZB file entries."""
     files = []
     for node in nodes:
-        file_nodes = node.children if node.kind == "collection" else [node]
+        file_nodes = node.children if node.kind in ("collection", "release") else [node]
         for file_node in file_nodes:
             parts = sorted(file_node.parts, key=lambda part: part["article"])
             if not parts:

@@ -12,7 +12,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPalette
 
 from .learning import help_text
 from .parsing import (
@@ -22,6 +22,15 @@ from .parsing import (
     group_category,
     parse_subject,
 )
+from .ui_icons import category_icon, icon
+
+# Quality tokens shown as badges on a merged release row.
+QUALITY_RE = re.compile(
+    r"\b(2160p|1080p|720p|480p|4k|uhd|x265|x264|h\.?265|h\.?264|hevc|av1|"
+    r"10bit|hdr10?|dv|remux|proper|repack|extended|dts(?:-hd)?|ddp?)\b",
+    re.I,
+)
+from .ui_theme import STATUS_COLOURS
 from .utils import (
     date_with_age,
     display_header_date,
@@ -620,14 +629,26 @@ class PostTreeModel(QAbstractItemModel):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and column == 0:
             if node.seen:
-                return QColor("#8a8f98")
+                return QColor(STATUS_COLOURS["muted"])
             if node.completion < 100:
-                return QColor("#c77d2f")
-            return QColor("#3f9b55")
-        if role == Qt.FontRole and column == 0 and node.bookmarked:
+                return QColor(STATUS_COLOURS["warn"])
+            return None  # complete and unread: default text, bold below
+        if role == Qt.FontRole and column == 0 and (node.bookmarked or not node.seen):
             font = QFont()
             font.setBold(True)
             return font
+        if role == Qt.DecorationRole and column == 0:
+            app = QGuiApplication.instance()
+            colour = (
+                app.palette().color(QPalette.Text).name() if app else "#8a8f98"
+            )
+            if node.kind == "collection":
+                return icon("folder", colour)
+            if node.kind == "file":
+                return category_icon(file_category(node.name), colour)
+            if node.kind == "thread":
+                return icon("text", colour)
+            return None
         if role == Qt.ToolTipRole:
             return self._tooltip(node)
         return None
@@ -648,6 +669,17 @@ class PostTreeModel(QAbstractItemModel):
                 return f"Indexer · {node.author}" if node.author else "Indexer"
             return ""
         if column == 0:
+            if node.kind == "release":
+                badges = []
+                for child in node.children:
+                    for match in QUALITY_RE.finditer(child.name):
+                        label = match.group(0).lower()
+                        if label not in badges:
+                            badges.append(label)
+                suffix = f"  ·  {' '.join(badges[:5])}" if badges else ""
+                return (
+                    f"{star}{node.name}{suffix}  ·  {len(node.children)} releases"
+                )
             if node.kind == "collection":
                 count = len(node.children)
                 if node.collection_total and count < node.collection_total:
@@ -903,10 +935,10 @@ class QueueModel(QAbstractItemModel):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and column == 5:
             return {
-                "downloading": QColor("#3f9b55"),
-                "failed": QColor("#c0392b"),
-                "paused": QColor("#8a8f98"),
-                "completed": QColor("#2c7fb8"),
+                "downloading": QColor(STATUS_COLOURS["ok"]),
+                "failed": QColor(STATUS_COLOURS["error"]),
+                "paused": QColor(STATUS_COLOURS["muted"]),
+                "completed": QColor(STATUS_COLOURS["info"]),
             }.get(item["status"])
         if role == Qt.ToolTipRole:
             reason = {
@@ -982,10 +1014,10 @@ class QueueModel(QAbstractItemModel):
             return font
         if role == Qt.ForegroundRole and column == 5:
             return {
-                "Downloading": QColor("#3f9b55"),
-                "Failed": QColor("#c0392b"),
-                "Paused": QColor("#8a8f98"),
-                "Completed": QColor("#2c7fb8"),
+                "Downloading": QColor(STATUS_COLOURS["ok"]),
+                "Failed": QColor(STATUS_COLOURS["error"]),
+                "Paused": QColor(STATUS_COLOURS["muted"]),
+                "Completed": QColor(STATUS_COLOURS["info"]),
             }.get(status)
         if role == Qt.ToolTipRole:
             return f"{len(items)} file(s) · {status}"
@@ -1118,7 +1150,7 @@ class HistoryModel(QAbstractTableModel):
 
 def post_summary(node):
     """A shareable summary of a post or collection (metadata only)."""
-    file_nodes = node.children if node.kind == "collection" else [node]
+    file_nodes = node.children if node.kind in ("collection", "release") else [node]
     files = []
     for child in file_nodes:
         articles = child.articles

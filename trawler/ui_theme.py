@@ -12,6 +12,22 @@ BASE_STYLE = (
     "QInputDialog { min-width: 420px; }"
 )
 
+# Semantic status colours shared by models, delegates and badges.
+STATUS_COLOURS = {
+    "ok": "#3f9b55", "warn": "#c77d2f", "error": "#c0392b",
+    "muted": "#8a8f98", "info": "#2c7fb8", "accent": "#3d78b8",
+}
+STATUS_COLOURS_DARK = {
+    "ok": "#5fbf7a", "warn": "#e0a054", "error": "#ef6b5e",
+    "muted": "#8a8f98", "info": "#6aa9e9", "accent": "#6aa9e9",
+}
+
+
+def status_colours(palette):
+    """The semantic status colours for a palette's theme."""
+    dark = palette.color(QPalette.Window).lightness() < 128
+    return STATUS_COLOURS_DARK if dark else STATUS_COLOURS
+
 
 def should_show_qt_message(message):
     """False for Qt messages that are harmless noise in this app."""

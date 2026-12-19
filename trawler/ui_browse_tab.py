@@ -225,7 +225,6 @@ class BrowseTabMixin:
         self.copy_log_btn.clicked.connect(self._copy_log)
 
         self.queue_panel = QFrame()
-        self.queue_panel.setFrameShape(QFrame.StyledPanel)
         queue_layout = QVBoxLayout(self.queue_panel)
         queue_head = QHBoxLayout()
         queue_head.addWidget(QLabel(self.tr("<b>Download queue</b>")))
@@ -272,6 +271,7 @@ class BrowseTabMixin:
         self.hide_junk.toggled.connect(self._schedule_post_reload)
         self.hide_junk.toggled.connect(self._remember_hide_junk)
         self.watched_check.toggled.connect(self._schedule_post_reload)
+        self.merge_releases_check.toggled.connect(self._schedule_post_reload)
         self.threads_check.toggled.connect(self._threads_toggled)
         self.min_size.valueChanged.connect(self._schedule_post_reload)
         self.max_size.valueChanged.connect(self._schedule_post_reload)
@@ -440,7 +440,15 @@ class BrowseTabMixin:
 
     def _threads_toggled(self, _checked):
         self._threads_user_set = True
+        self._update_post_columns()
         self._schedule_post_reload()
+
+    def _update_post_columns(self, text_group=None):
+        """Hide binary-only columns while reading a text group."""
+        if text_group is None:
+            text_group = self._looks_text_group(self.current_group or "")
+        for column in (1, 4):  # Health, Complete
+            self.post_tree.setColumnHidden(column, text_group)
 
     def _show_group(self, name):
         if self.current_group != name:
@@ -457,6 +465,7 @@ class BrowseTabMixin:
             self._show_binary_guide()
         self.current_group = name
         self.post_composer.set_default_group(name)
+        self._update_post_columns(text_group)
         self._reload_posts_async()
         self._reset_detail_panel()
 
@@ -615,7 +624,7 @@ class BrowseTabMixin:
         return files
 
     def _download_files_for(self, node):
-        file_nodes = node.children if node.kind == "collection" else [node]
+        file_nodes = node.children if node.kind in ("collection", "release") else [node]
         return self._files_for_nodes(download_order(file_nodes))
 
     def _download_selected(self):
@@ -683,7 +692,7 @@ class BrowseTabMixin:
         if node.kind == "indexer":
             self._download_indexer(node)
             return
-        file_nodes = node.children if node.kind == "collection" else [node]
+        file_nodes = node.children if node.kind in ("collection", "release") else [node]
         ordered = download_order(file_nodes)
         # Recovery volumes are held back: PAR2 only needs them when repair
         # cannot manage with the index and the data already downloaded.
@@ -796,7 +805,6 @@ class BrowseTabMixin:
 
     def _build_posts_panel(self):
         center = QFrame()
-        center.setFrameShape(QFrame.StyledPanel)
         middle = QVBoxLayout(center)
         self.posts_title = QLabel(self.tr("<b>Posts</b>"))
         middle.addWidget(self.posts_title)
@@ -814,6 +822,10 @@ class BrowseTabMixin:
         self.hide_junk.setChecked(bool(self.config.get("hide_junk", True)))
         self.hide_junk.setAccessibleName("Hide junk posts")
         self.watched_check = QCheckBox(self.tr("Watched"))
+        self.merge_releases_check = QCheckBox(self.tr("Merge releases"))
+        self.merge_releases_check.setToolTip(
+            self.tr("Group quality variants of one release into a single row")
+        )
         self.watched_check.setAccessibleName("Show watched threads only")
         self.threads_check = QCheckBox(self.tr("Threads"))
         self.threads_check.setAccessibleName("Group posts into threads")
@@ -825,9 +837,17 @@ class BrowseTabMixin:
         search_row.addWidget(self.hide_seen)
         search_row.addWidget(self.hide_junk)
         search_row.addWidget(self.watched_check)
+        search_row.addWidget(self.merge_releases_check)
         search_row.addWidget(self.threads_check)
         search_row.addWidget(self.filters_btn)
         middle.addLayout(search_row)
+        self.smart_chips = QWidget()
+        self.smart_chips_layout = QHBoxLayout(self.smart_chips)
+        self.smart_chips_layout.setContentsMargins(0, 0, 0, 0)
+        self._smart_removed = set()
+        self._smart_removed_query = ""
+        self.smart_chips.hide()
+        middle.addWidget(self.smart_chips)
 
         self.filter_panel = QWidget()
         filter_layout = QHBoxLayout(self.filter_panel)
@@ -923,7 +943,6 @@ class BrowseTabMixin:
 
     def _build_details_panel(self):
         self.details_panel = right = QFrame()
-        right.setFrameShape(QFrame.StyledPanel)
         detail = QVBoxLayout(right)
         self.detail_title = QLabel(self.tr("Nothing selected"))
         self.detail_title.setWordWrap(True)

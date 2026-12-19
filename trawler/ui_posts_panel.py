@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QMenu,
     QMessageBox,
+    QToolButton,
 )
 
 from . import junk
@@ -55,6 +56,7 @@ from .models import (
 )
 from .parsing import (
     parse_natural_query,
+    release_metadata,
 )
 from .utils import (
     human_size,
@@ -133,6 +135,8 @@ class PostsPanelMixin:
             "watched_only": self.watched_check.isChecked(),
             "junk_rules": [dict(rule) for rule in self.config.get("junk_rules") or []],
             "limit": self.post_load_limit,
+            "smart_removed": set(self._smart_removed_set()),
+            "merge_releases": self.merge_releases_check.isChecked(),
         }
 
     def _reload_posts(self):
@@ -168,6 +172,77 @@ class PostsPanelMixin:
         if after is not None:
             after()
 
+    def _merge_releases(self, roots):
+        """Group quality variants of one release under a single row."""
+        groups, merged = {}, []
+        for root in roots:
+            if root.kind == "thread":  # discussion threads are not releases
+                merged.append(root)
+                continue
+            title = (release_metadata(root.name).get("title") or "").strip()
+            key = title.casefold()
+            if not key:
+                merged.append(root)
+                continue
+            node = groups.get(key)
+            if node is None:
+                node = PostNode("release", title)
+                groups[key] = node
+                merged.append(node)
+            node.children.append(root)
+            root.parent = node
+        for node in groups.values():
+            node.children.sort(key=lambda child: child.newest, reverse=True)
+            if len(node.children) == 1:
+                only = node.children[0]
+                only.parent = None
+                merged[merged.index(node)] = only
+        return merged
+
+    def _smart_removed_set(self):
+        """Chip removals only apply to the query they were made for."""
+        query = self.global_search.text().strip()
+        if getattr(self, "_smart_removed_query", "") != query:
+            self._smart_removed = set()
+            self._smart_removed_query = query
+        return self._smart_removed
+
+    def _clear_smart_chips(self):
+        layout = self.smart_chips_layout
+        while layout.count():
+            widget = layout.takeAt(0).widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _show_smart_chips(self, parsed):
+        """Show the filters Smart search detected, each removable."""
+        self._clear_smart_chips()
+        chips = []
+        if parsed:
+            if parsed["min_size"]:
+                chips.append(("min_size", f"≥ {human_size(parsed['min_size'])}"))
+            if parsed["max_size"]:
+                chips.append(("max_size", f"≤ {human_size(parsed['max_size'])}"))
+            if parsed["max_age_days"]:
+                chips.append(("max_age_days", f"≤ {parsed['max_age_days']} days"))
+            if parsed["file_type"]:
+                chips.append(("file_type", parsed["file_type"]))
+        for key, label in chips:
+            chip = QToolButton()
+            chip.setText(f"{label}  ×")
+            chip.setToolTip(self.tr("Remove this filter from the search"))
+            chip.clicked.connect(
+                lambda _checked=False, name=key: self._remove_smart_chip(name)
+            )
+            self.smart_chips_layout.addWidget(chip)
+        if chips:
+            self.smart_chips_layout.addStretch(1)
+        self.smart_chips.setVisible(bool(chips))
+
+    def _remove_smart_chip(self, key):
+        self._smart_removed_set().add(key)
+        self._reload_posts_async()
+
     def _compute_post_view(self, inputs):
         """The post view for these inputs, computed without touching widgets."""
         query = inputs["query"]
@@ -182,6 +257,11 @@ class PostsPanelMixin:
             if query and inputs["smart"] and not inputs["regex"]
             else None
         )
+        removed = inputs.get("smart_removed") or set()
+        if parsed and removed:
+            parsed = dict(parsed)
+            for key in removed:
+                parsed[key] = "" if key == "file_type" else 0
         effective_query = (parsed["text"] or query) if parsed else query
         min_size = max(filters["min_size"], parsed["min_size"]) if parsed else filters["min_size"]
         max_size = max(filters["max_size"], parsed["max_size"]) if parsed else filters["max_size"]
@@ -217,6 +297,8 @@ class PostsPanelMixin:
         unread = self._mark_watched(roots, watched)
         if inputs["watched_only"]:
             roots = [root for root in roots if root.watched]
+        if inputs.get("merge_releases"):
+            roots = self._merge_releases(roots)
         return {
             "title": title, "rows": rows, "total": total, "roots": roots,
             "threaded": threaded, "unread": unread, "parsed": parsed, "log": log,
@@ -291,18 +373,7 @@ class PostsPanelMixin:
             note = "Select a group first."
         else:
             note = "No headers cached for this group yet."
-        if parsed:
-            hints = []
-            if parsed["min_size"]:
-                hints.append(f"min {human_size(parsed['min_size'])}")
-            if parsed["max_size"]:
-                hints.append(f"max {human_size(parsed['max_size'])}")
-            if parsed["max_age_days"]:
-                hints.append(f"≤{parsed['max_age_days']} days")
-            if parsed["file_type"]:
-                hints.append(parsed["file_type"])
-            if hints:
-                note += " · smart: " + ", ".join(hints)
+        self._show_smart_chips(parsed)
         self.headers_note.setText(note)
         more = total > len(rows)
         self.load_more_btn.setVisible(more)

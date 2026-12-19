@@ -1,16 +1,22 @@
 """The Downloads tab: download queue, servers, bandwidth and post-processing."""
+import shutil
+import subprocess
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
+    Qt,
+    QTimer,
     QUrl,
     Signal,
 )
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
     QGuiApplication,
+    QPalette,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -21,6 +27,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -41,6 +48,7 @@ from .db import (
     queue_message_ids,
     server_key,
 )
+from .dbus_service import SleepInhibitor
 from .dialogs import (
     ServerDiagnosticsDialog,
     StartAfterDialog,
@@ -58,6 +66,7 @@ from .postproc import (
     select_recovery_volumes,
 )
 from .queue import PRIORITY_LEVELS
+from .ui_icons import icon
 from .ui_widgets import (
     ProgressDelegate,
     SpeedGraph,
@@ -116,7 +125,14 @@ class DownloadsView(QWidget):
         self._quota_warned = set()
         self._quota_paused_month = ""
         self._watch_job = None
+        self._sleep_inhibitor = SleepInhibitor(self)
+        self._play_item = 0
+        self._play_player = ""
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(2000)
+        self._play_timer.timeout.connect(self._poll_playback)
         self._build_downloads_tab()
+        self.queue_manager.items_changed.connect(self._update_sleep_inhibitor)
 
     def _import_nzb_dialog(self):
         patterns = " ".join(f"*{extension}" for extension in nzb.NZB_EXTENSIONS)
@@ -436,6 +452,7 @@ class DownloadsView(QWidget):
         self.postprocess_job.finished_ok.connect(self._postprocess_finished)
         self.postprocess_job.finished.connect(self._postprocess_done)
         self.postprocess_job.start()
+        self._update_sleep_inhibitor()
 
     def _postprocess_stage(self, stage, state):
         self._postprocess_stages[stage] = state
@@ -534,6 +551,7 @@ class DownloadsView(QWidget):
     def _postprocess_done(self):
         if not self._finished_job("postprocess_job"):
             return
+        self._update_sleep_inhibitor()
         self.postprocess_cancel_btn.setEnabled(False)
         self.postprocess_retry_btn.setEnabled(bool(self._last_postprocess_paths))
         self._run_next_postprocess()
@@ -584,6 +602,13 @@ class DownloadsView(QWidget):
         self.queue_down_btn.setText(self.tr("Down"))
         self.queue_schedule_btn = QPushButton(self.tr("Start after…"))
         self.queue_clear_btn = QPushButton(self.tr("Clear finished"))
+        button_colour = self.palette().color(QPalette.Text).name()
+        for button, name in (
+            (self.queue_pause_btn, "pause"), (self.queue_resume_btn, "play"),
+            (self.queue_retry_btn, "retry"), (self.queue_remove_btn, "remove"),
+            (self.queue_schedule_btn, "schedule"),
+        ):
+            button.setIcon(icon(name, button_colour))
         for widget in (
             self.queue_pause_btn, self.queue_resume_btn, self.queue_retry_btn,
             self.queue_remove_btn, self.queue_priority, self.queue_up_btn,
@@ -696,6 +721,8 @@ class DownloadsView(QWidget):
         self.queue_schedule_btn.clicked.connect(self._schedule_selected_queue_item)
         self.queue_clear_btn.clicked.connect(self.queue_manager.clear_finished)
         self.queue_table.doubleClicked.connect(self._toggle_selected_queue_item)
+        self.queue_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.queue_table.customContextMenuRequested.connect(self._show_queue_context_menu)
         self.queue_model.rows_reordered.connect(self.queue_manager.move_item_to)
         self.queue_table.selectionModel().selectionChanged.connect(self._queue_selection_changed)
         self.queue_manager.items_changed.connect(self._refresh_queue_view)
@@ -835,6 +862,88 @@ class DownloadsView(QWidget):
         if hasattr(self, "server_table"):
             self._refresh_server_table()
 
+    PLAY_MIN_BYTES = 5 * 1024 * 1024
+    PLAY_PERCENT = 5
+
+    def _show_queue_context_menu(self, pos):
+        index = self.queue_table.indexAt(pos)
+        if not index.isValid():
+            return
+        node = self.queue_model.node_at(index)
+        if node is None:
+            return
+        item = node.item if node.item is not None else (
+            node.children[0].item if node.children else None
+        )
+        if item is None:
+            return
+        menu = QMenu(self)
+        play = menu.addAction(self.tr("Play while downloading…"))
+        play.setEnabled(item["status"] in ("downloading", "queued", "paused"))
+        play.triggered.connect(lambda: self._play_while_downloading(item))
+        open_folder = menu.addAction(self.tr("Open download folder"))
+        open_folder.triggered.connect(lambda: self._open_item_folder(item))
+        menu.exec(self.queue_table.viewport().mapToGlobal(pos))
+
+    def _open_item_folder(self, item):
+        folder = Path(item.get("final_path") or item.get("temp_path") or "").parent
+        if folder.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _play_while_downloading(self, item):
+        """Start a player on the file once enough of it has arrived."""
+        player = next((name for name in ("mpv", "vlc") if shutil.which(name)), "")
+        if not player:
+            self._log("No media player found; install mpv or vlc to preview downloads.")
+            return
+        if not self.config.get("sequential_download", False):
+            self._log(
+                "Sequential download is off; enable it in Settings → Downloads "
+                "for smooth playback."
+            )
+        if item["status"] == "paused":
+            self.queue_manager.resume_item(item["id"])
+        self.queue_manager.set_priority(item["id"], 3)  # force
+        self._play_item = item["id"]
+        self._play_player = player
+        self._log(
+            f"Waiting for {item['name']} to buffer before playing it with {player}…"
+        )
+        self._play_timer.start()
+        self._poll_playback()
+
+    def _poll_playback(self):
+        item = next(
+            (entry for entry in self.queue_manager.items if entry["id"] == self._play_item),
+            None,
+        )
+        if item is None:
+            self._play_timer.stop()
+            return
+        path = Path(item["temp_path"])
+        total = int(item.get("total_bytes") or 0)
+        needed = min(total, max(
+            self.PLAY_MIN_BYTES, total * self.PLAY_PERCENT // 100,
+        )) if total else self.PLAY_MIN_BYTES
+        if path.exists() and path.stat().st_size >= needed:
+            self._play_timer.stop()
+            self._launch_player(path)
+
+    def _launch_player(self, path):
+        player = self._play_player
+        command = [player]
+        if player == "mpv":
+            command.append("--force-window=immediate")
+        elif player == "vlc":
+            command.append("--started-from-file")
+        command.append(str(path))
+        try:
+            subprocess.Popen(command)
+        except OSError as exc:
+            self._log(f"Could not start {player}: {exc}")
+            return
+        self._log(f"Playing {path.name} while it downloads ({player}).")
+
     def _refresh_queue_values(self):
         self.queue_model.refresh()
         self.queue_changed.emit()
@@ -851,6 +960,27 @@ class DownloadsView(QWidget):
     def _bandwidth_tick(self):
         self._flush_usage()
         self._apply_bandwidth_policy()
+
+    def _update_sleep_inhibitor(self, *_):
+        """Keep the machine awake while downloading or repairing."""
+        if not self.config.get("inhibit_sleep", True):
+            self._sleep_inhibitor.release()
+            return
+        busy = (
+            any(
+                item["status"] in ("downloading", "queued")
+                for item in self.queue_manager.items
+            )
+            or bool(self._postprocess_queue)
+            or (
+                self.postprocess_job is not None
+                and self.postprocess_job.isRunning()
+            )
+        )
+        if busy:
+            self._sleep_inhibitor.acquire("Downloading or repairing Usenet files")
+        else:
+            self._sleep_inhibitor.release()
 
     def _check_power(self):
         """Pause while on battery (and resume on AC) when the option is on."""

@@ -67,6 +67,7 @@ from .ui_details_panel import DetailsPanelMixin
 from .ui_downloads_tab import DownloadsView
 from .ui_groups_panel import GroupsPanelMixin
 from .ui_history_tab import HistoryView
+from .ui_icons import icon
 from .ui_learning_tab import LearningView
 from .ui_posting import PostingMixin
 from .ui_posts_panel import PostsPanelMixin
@@ -205,6 +206,9 @@ class MainWindow(
         self.learning_tab = LearningView(self.config, self._app_icon(), self)
         self.tabs.addTab(self.learning_tab, self.tr("Learning Center"))
         self.learning_tab.action_requested.connect(self._run_learning_action)
+        tab_colour = self.palette().color(QPalette.Text).name()
+        for index, name in enumerate(("browse", "downloads", "history", "learn")):
+            self.tabs.setTabIcon(index, icon(name, tab_colour))
         self._build_status_bar()
         self._build_menu()
         self._apply_theme(self.theme_name)

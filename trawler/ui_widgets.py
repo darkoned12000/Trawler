@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .ui_theme import status_colours
+
 
 class HealthDelegate(QStyledItemDelegate):
     """Paints the Health column as a small coloured bar."""
@@ -39,12 +41,13 @@ class HealthDelegate(QStyledItemDelegate):
         painter.fillRect(rect, option.palette.mid())
         filled = QRect(rect)
         filled.setWidth(int(rect.width() * percent / 100))
+        colours = status_colours(option.palette)
         if percent >= 99:
-            color = QColor("#3f9b55")
+            color = QColor(colours["ok"])
         elif percent >= 50:
-            color = QColor("#c77d2f")
+            color = QColor(colours["warn"])
         else:
-            color = QColor("#c0392b")
+            color = QColor(colours["error"])
         painter.fillRect(filled, color)
         painter.setPen(option.palette.text().color())
         painter.drawText(option.rect, Qt.AlignCenter, f"{percent}%")
@@ -61,14 +64,15 @@ class ProgressDelegate(QStyledItemDelegate):
             return super().paint(painter, option, index)
         percent = min(100, int(match.group(1)))
         status = str(index.sibling(index.row(), 5).data(Qt.DisplayRole) or "")
+        colours = status_colours(option.palette)
         if percent >= 100 or status.startswith("Completed"):
-            colour = QColor("#3f9b55")
+            colour = QColor(colours["ok"])
         elif status.startswith("Paused"):
-            colour = QColor("#c77d2f")
+            colour = QColor(colours["warn"])
         elif "Failed" in status:
-            colour = QColor("#c0392b")
+            colour = QColor(colours["error"])
         else:
-            colour = QColor("#3d78b8")
+            colour = QColor(colours["accent"])
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
         rect = option.rect.adjusted(4, 7, -4, -7)

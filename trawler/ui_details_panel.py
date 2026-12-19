@@ -404,6 +404,7 @@ class DetailsPanelMixin:
         self.download_btn.setEnabled(bool(node.articles))
         self.download_btn.setText(
             self.tr("Download collection") if node.kind == "collection"
+            else self.tr("Download release") if node.kind == "release"
             else self.tr("Download file")
         )
         self._fill_file_manifest(node)
@@ -478,7 +479,7 @@ class DetailsPanelMixin:
     def _fill_file_manifest(self, node):
         self.file_manifest.setRowCount(0)
         self._manifest_nodes = []
-        files = node.children if node.kind == "collection" else [node]
+        files = node.children if node.kind in ("collection", "release") else [node]
         self.file_manifest.setRowCount(len(files))
         for row, child in enumerate(files):
             self._manifest_nodes.append(child)

@@ -188,6 +188,20 @@ class QueueModelTests(QtTestCase):
         self.assertTrue(model.dropMimeData(mime, Qt.MoveAction, 3, 0, QModelIndex()))
         self.assertEqual(received, [(0, 2)])
 
+    def test_complete_unread_posts_use_the_default_colour(self):
+        roots = models.build_post_nodes([header(1, "Post")], "alt.test")
+        model = models.PostTreeModel()
+        model.set_roots(roots)
+        self.assertIsNone(model.data(model.index(0, 0), Qt.ForegroundRole))
+
+    def test_file_nodes_get_an_icon(self):
+        roots = models.build_post_nodes([header(1, "movie.mkv")], "alt.test")
+        model = models.PostTreeModel()
+        model.set_roots(roots)
+        self.assertFalse(
+            model.data(model.index(0, 0), Qt.DecorationRole).isNull()
+        )
+
     def test_health_column(self):
         roots = models.build_post_nodes([header(1, "Post")], "alt.test")
         model = models.PostTreeModel()

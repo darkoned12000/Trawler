@@ -65,6 +65,7 @@ from .db import (
     update_wishlist_health,
     vacuum,
 )
+from .desktop import register as register_desktop_handler
 from .indexers import CATEGORIES as INDEXER_CATEGORIES
 from .indexers import NewznabClient
 from .jobs import AvailabilityJob, IndexerTestJob, PortScanJob, PostJob, ServerJob
@@ -285,6 +286,9 @@ class ServerSettingsDialog(QDialog):
         self.pause_on_battery = QCheckBox("Pause downloads while on battery power")
         self.pause_on_battery.setChecked(bool(self.config.get("pause_on_battery", False)))
         downloads_form.addRow("", self.pause_on_battery)
+        self.inhibit_sleep = QCheckBox("Keep the computer awake while downloading")
+        self.inhibit_sleep.setChecked(bool(self.config.get("inhibit_sleep", True)))
+        downloads_form.addRow("", self.inhibit_sleep)
         self.min_post_age = QSpinBox()
         self.min_post_age.setRange(0, 24 * 60)
         self.min_post_age.setSuffix(" min")
@@ -467,7 +471,15 @@ class ServerSettingsDialog(QDialog):
         self.theme.setCurrentIndex(max(0, idx))
         appearance_form.addRow("Appearance", self.theme)
         self.identities_btn = QPushButton("Posting identities…")
+        self.register_handler_btn = QPushButton("Register .nzb / nzblnk handler")
+        self.register_handler_btn.setToolTip(
+            "Open .nzb files and nzblnk:// links with Trawler"
+        )
+        self.register_handler_note = QLabel("")
+        self.register_handler_note.setObjectName("mutedHint")
+        self.register_handler_note.setWordWrap(True)
         self.identities_btn.clicked.connect(self._edit_identities)
+        self.register_handler_btn.clicked.connect(self._register_handler)
         self.posting_identities = [
             dict(identity) for identity in self.config.get("posting_identities") or []
         ]
@@ -493,6 +505,8 @@ class ServerSettingsDialog(QDialog):
         language_layout.addWidget(self.language_note)
         appearance_form.addRow("Language", language_row)
         appearance_form.addRow("Posting identities", self.identities_btn)
+        appearance_form.addRow("File handler", self.register_handler_btn)
+        appearance_form.addRow("", self.register_handler_note)
         self.language.currentIndexChanged.connect(self._update_language_note)
         self._update_language_note()
         self.notifications_enabled = QCheckBox("Desktop notifications for finished downloads and errors")
@@ -1291,6 +1305,19 @@ class ServerSettingsDialog(QDialog):
         for entry in self.indexer_entries:
             self.indexer_list.addItem(f"{entry['name']} | {entry['url']}")
 
+    def _register_handler(self):
+        notes = register_desktop_handler()
+        skipped = [note for note in notes if note.startswith("skipped")]
+        if skipped:
+            self.register_handler_note.setText(
+                "Installed, but some steps were skipped (are the xdg tools "
+                "installed?): " + "; ".join(skipped)
+            )
+        else:
+            self.register_handler_note.setText(
+                ".nzb files and nzblnk:// links now open in Trawler."
+            )
+
     def _edit_identities(self):
         dialog = IdentitiesDialog(self.posting_identities, self)
         if dialog.exec() == QDialog.Accepted:
@@ -1340,6 +1367,7 @@ class ServerSettingsDialog(QDialog):
             "nntp_compression": self.nntp_compression.isChecked(),
             "sequential_download": self.sequential_download.isChecked(),
             "pause_on_battery": self.pause_on_battery.isChecked(),
+            "inhibit_sleep": self.inhibit_sleep.isChecked(),
             "min_post_age_minutes": self.min_post_age.value(),
             "header_retention_days": self.header_retention.value(),
             "par2_verify": self.par2_verify.isChecked(),

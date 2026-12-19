@@ -481,6 +481,16 @@ class MainWindowTests(QtTestCase):
         self.win._reload_posts()
         self.assertEqual(self.win.post_model.rowCount(), 1)
         self.assertEqual(self.win.post_model.roots()[0].name, "Movie.Big.mkv")
+        # The detected filter is a chip; removing it widens the result.
+        self.assertFalse(self.win.smart_chips.isHidden())
+        self.win._remove_smart_chip("min_size")
+        self.assertEqual(self.win.post_model.rowCount(), 2)
+        chip_texts = [
+            self.win.smart_chips_layout.itemAt(index).widget().text()
+            for index in range(self.win.smart_chips_layout.count())
+            if self.win.smart_chips_layout.itemAt(index).widget() is not None
+        ]
+        self.assertFalse(any("GB" in text for text in chip_texts))
 
     def test_category_mode_shows_indexer_results(self):
         result = {
@@ -1538,6 +1548,106 @@ class MainWindowTests(QtTestCase):
         for _ in range(manager.DEAD_FILES_PAUSE):
             manager._note_dead_file()
         self.assertTrue(manager.is_paused())
+
+    def test_status_colours_have_semantic_keys(self):
+        colours = ui_theme.status_colours(self.app.palette())
+        for key in ("ok", "warn", "error", "muted", "info", "accent"):
+            self.assertIn(key, colours)
+
+    def test_binary_columns_hide_in_text_groups(self):
+        self.win.config["seen_binary_guide"] = True
+        self.seed_sample()
+        self.win._show_group("alt.ui")  # binary-looking posts
+        self.assertFalse(self.win.post_tree.isColumnHidden(1))
+        self.win._show_group("alt.empty")  # nothing cached: treated as text
+        self.assertTrue(self.win.post_tree.isColumnHidden(1))
+
+    def test_sleep_inhibitor_without_a_service_is_harmless(self):
+        from trawler.dbus_service import SleepInhibitor
+        inhibitor = SleepInhibitor()
+        with patch.object(inhibitor, "_dbus", return_value=None):
+            inhibitor.acquire()
+        self.assertFalse(inhibitor.held())
+        inhibitor.release()
+
+    def test_sleep_inhibitor_follows_the_queue(self):
+        view = self.win.downloads_tab
+        view._sleep_inhibitor = MagicMock()
+        key = self.win.queue_manager.server
+        db.queue_insert(key, "g", "a.bin", "", "/tmp", 1, 1, 1, 0, [(1, "<a>", 1, 1)])
+        self.win.queue_manager.reload()
+        view._sleep_inhibitor.acquire.assert_called()
+        for item in list(self.win.queue_manager.items):
+            self.win.queue_manager.remove_item(item["id"])
+        view._sleep_inhibitor.release.assert_called()
+
+    def test_play_while_downloading_waits_for_enough_data(self):
+        view = self.win.downloads_tab
+        key = self.win.queue_manager.server
+        db.queue_insert(
+            key, "g", "movie.mkv", str(Path(self._tmp.name) / "movie.mkv"),
+            self._tmp.name, 1, 100 * 1024 * 1024, 1, 0, [(1, "<a>", 1, 100)],
+        )
+        self.win.queue_manager.reload()
+        item = self.win.queue_manager.items[0]
+        path = Path(item["temp_path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 2048)
+        with patch("trawler.ui_downloads_tab.shutil.which", return_value="/usr/bin/mpv"), \
+             patch("trawler.ui_downloads_tab.subprocess.Popen") as popen:
+            view._play_while_downloading(item)
+            view._poll_playback()
+            popen.assert_not_called()
+            path.write_bytes(b"x" * (6 * 1024 * 1024))
+            view._poll_playback()
+        popen.assert_called_once()
+        self.assertIn("mpv", popen.call_args.args[0][0])
+
+    def test_register_nzb_handler_installs_files(self):
+        from trawler import desktop
+        home = Path(self._tmp.name)
+        ran = []
+        notes = desktop.register(home=home, run=lambda command: ran.append(command) or True)
+        desktop_file = home / ".local/share/applications/trawler.desktop"
+        mime_file = home / ".local/share/mime/packages/trawler-nzb.xml"
+        self.assertTrue(desktop_file.exists())
+        self.assertTrue(mime_file.exists())
+        entry = desktop_file.read_text()
+        self.assertIn("Exec=", entry)
+        self.assertIn("%f", entry)
+        self.assertIn("application/x-nzb", entry)
+        self.assertTrue(any(command[0] == "update-mime-database" for command in ran))
+        self.assertEqual(len([c for c in ran if c[0] == "xdg-mime"]), 3)
+        self.assertTrue(all(not note.startswith("skipped") for note in notes))
+
+    def test_icon_set_draws(self):
+        from trawler import ui_icons
+        for name in ui_icons.DRAWERS:
+            self.assertFalse(ui_icons.icon(name).isNull(), name)
+        self.assertTrue(ui_icons.icon("nope").isNull())
+
+    def test_merge_releases_groups_variants(self):
+        self.win.config["seen_binary_guide"] = True
+        db.save_groups(self.key, [("alt.binaries.test", 2, "", "y", 2, 1)])
+        db.save_header_chunk(self.key, "alt.binaries.test", [
+            nntp.header_record(1, "Some.Movie.2024.1080p.x264-GRP.mkv yEnc (1/1)",
+                               "a@b", "Mon, 07 Dec 2026 10:00:00 +0000", "<q1>", "", 100, 1),
+            nntp.header_record(2, "Some.Movie.2024.2160p.x265-GRP.mkv yEnc (1/1)",
+                               "a@b", "Mon, 07 Dec 2026 10:01:00 +0000", "<q2>", "", 200, 1),
+        ], 2)
+        self.win._load_group_cache()
+        self.win._show_group("alt.binaries.test")
+        self.assertEqual(len(self.win.post_model.roots()), 2)
+        self.win.merge_releases_check.setChecked(True)
+        self.win._reload_posts()
+        roots = self.win.post_model.roots()
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0].kind, "release")
+        self.assertEqual(len(roots[0].children), 2)
+        label = self.win.post_model.data(self.win.post_model.index(0, 0))
+        self.assertIn("1080p", label)
+        self.assertIn("2160p", label)
+        self.assertEqual(len(self.win._download_files_for(roots[0])), 2)
 
     def test_queue_tree_groups_files_by_batch(self):
         key = self.win.queue_manager.server
