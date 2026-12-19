@@ -2,10 +2,11 @@
 import secrets
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .api import ApiServer
-from .automation import finish_action, scan_auto_downloads
+from .automation import finish_action, fresh_post_delay, scan_auto_downloads
 from .db import (
     mark_rss_seen,
 )
@@ -166,7 +167,13 @@ class AutomationMixin:
         self._rss_fetch_job.start()
 
     def _rss_nzb_ready(self, item, data):
-        added = self.import_nzb(data, label=item.get("title") or "RSS NZB")
+        delay = fresh_post_delay(
+            item.get("timestamp", 0), self.config.get("min_post_age_minutes", 0)
+        )
+        added = self.import_nzb(
+            data, label=item.get("title") or "RSS NZB",
+            start_after=int(time.time()) + delay if delay else 0,
+        )
         if added < 0:
             self._log(
                 f"RSS: {item.get('title') or item['nzb_url']} could not be imported; "
@@ -204,8 +211,13 @@ class AutomationMixin:
         for file in files:
             by_group.setdefault(file["group"], []).append(file)
         for group, group_files in by_group.items():
+            newest = max(file.get("timestamp") or 0 for file in group_files)
+            delay = fresh_post_delay(
+                newest, self.config.get("min_post_age_minutes", 0)
+            )
             added = self.queue_manager.enqueue(
-                group_files, group, self._download_dir(group)
+                group_files, group, self._download_dir(group),
+                start_after=int(time.time()) + delay if delay else 0,
             )
             if added:
                 self._log(f"Auto-download: queued {added} file(s) from {group}.")

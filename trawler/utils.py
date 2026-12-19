@@ -160,6 +160,25 @@ def in_time_window(now, start, end):
     return current >= begin or current < finish
 
 
+QUOTE_LINE_RE = re.compile(r"^\s*>")
+
+
+def collapse_quoted_lines(text):
+    """Replace each run of quoted (>) lines with a one-line marker."""
+    result, count = [], 0
+    for line in (text or "").splitlines():
+        if QUOTE_LINE_RE.match(line):
+            count += 1
+            continue
+        if count:
+            result.append(f"⋯ {count} quoted line(s)")
+            count = 0
+        result.append(line)
+    if count:
+        result.append(f"⋯ {count} quoted line(s)")
+    return "\n".join(result)
+
+
 def redact_secrets(text):
     """Hide credentials that might have slipped into a log line."""
     text = re.sub(

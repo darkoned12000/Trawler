@@ -1,4 +1,5 @@
 """Settings, group directory and header fetch dialogs."""
+import fnmatch
 import html
 import json
 from datetime import datetime
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -55,6 +57,7 @@ from .db import (
     find_newer_header,
     load_drafts,
     posted_articles,
+    prune_old_headers,
     purge_group_headers,
     save_draft,
     server_key,
@@ -172,6 +175,16 @@ class ServerSettingsDialog(QDialog):
         self.priority.setRange(0, 99)
         self.priority.setToolTip("0 is the primary server; higher numbers are backup/fill servers")
         self.server_enabled = QCheckBox("Enabled")
+        self.server_block = QCheckBox("Block account (fill only)")
+        self.server_block.setToolTip(
+            "Only used for articles the primary is missing; never for headers or health checks"
+        )
+        self.block_remaining = QDoubleSpinBox()
+        self.block_remaining.setRange(0, 100_000)
+        self.block_remaining.setDecimals(2)
+        self.block_remaining.setSuffix(" GB left")
+        self.block_backbone = QLineEdit()
+        self.block_backbone.setPlaceholderText("Backbone (e.g. Omicron, UsenetExpress)")
         self.proxy_type = QComboBox()
         self.proxy_type.addItem("No proxy", "")
         self.proxy_type.addItem("HTTP proxy", "http")
@@ -208,6 +221,9 @@ class ServerSettingsDialog(QDialog):
         form.addRow("Parallel connections", self.connections)
         form.addRow("Priority", self.priority)
         form.addRow("", self.server_enabled)
+        form.addRow("", self.server_block)
+        form.addRow("Block balance", self.block_remaining)
+        form.addRow("Backbone", self.block_backbone)
         form.addRow("Proxy", self.proxy_type)
         form.addRow("Proxy address", self.proxy_host)
         form.addRow("Proxy port", self.proxy_port)
@@ -220,6 +236,10 @@ class ServerSettingsDialog(QDialog):
         actions.addWidget(self.port_scan_btn)
         server_layout.addLayout(actions)
         server_layout.addWidget(self.server_status)
+        self.server_warning = QLabel("")
+        self.server_warning.setWordWrap(True)
+        self.server_warning.setStyleSheet("color: #d9534f;")
+        server_layout.addWidget(self.server_warning)
         self.server_entries = []
         self._load_servers(self.config)
         self._add_section(self.tr("Servers"), server_page)
@@ -265,6 +285,24 @@ class ServerSettingsDialog(QDialog):
         self.pause_on_battery = QCheckBox("Pause downloads while on battery power")
         self.pause_on_battery.setChecked(bool(self.config.get("pause_on_battery", False)))
         downloads_form.addRow("", self.pause_on_battery)
+        self.min_post_age = QSpinBox()
+        self.min_post_age.setRange(0, 24 * 60)
+        self.min_post_age.setSuffix(" min")
+        self.min_post_age.setSpecialValueText("No delay")
+        self.min_post_age.setValue(int(self.config.get("min_post_age_minutes", 0)))
+        self.min_post_age.setToolTip(
+            "Hold automated downloads this long so fresh posts can propagate"
+        )
+        downloads_form.addRow("Minimum post age", self.min_post_age)
+        self.header_retention = QSpinBox()
+        self.header_retention.setRange(0, 3650)
+        self.header_retention.setSuffix(" days")
+        self.header_retention.setSpecialValueText("Keep forever")
+        self.header_retention.setValue(int(self.config.get("header_retention_days", 0)))
+        self.header_retention.setToolTip(
+            "Old cached headers are pruned at startup; bookmarked and watched posts are kept"
+        )
+        downloads_form.addRow("Keep headers", self.header_retention)
         self.maintain_db_btn = QPushButton("Maintain database…")
         downloads_form.addRow("", self.maintain_db_btn)
         self._add_section(self.tr("Downloads"), downloads_page)
@@ -428,6 +466,11 @@ class ServerSettingsDialog(QDialog):
         idx = self.theme.findData(theme)
         self.theme.setCurrentIndex(max(0, idx))
         appearance_form.addRow("Appearance", self.theme)
+        self.identities_btn = QPushButton("Posting identities…")
+        self.identities_btn.clicked.connect(self._edit_identities)
+        self.posting_identities = [
+            dict(identity) for identity in self.config.get("posting_identities") or []
+        ]
         self.language = QComboBox()
         self.language.addItem("System default", "")
         for code in app_config.available_languages():
@@ -449,6 +492,7 @@ class ServerSettingsDialog(QDialog):
         language_layout.addWidget(self.language)
         language_layout.addWidget(self.language_note)
         appearance_form.addRow("Language", language_row)
+        appearance_form.addRow("Posting identities", self.identities_btn)
         self.language.currentIndexChanged.connect(self._update_language_note)
         self._update_language_note()
         self.notifications_enabled = QCheckBox("Desktop notifications for finished downloads and errors")
@@ -944,6 +988,7 @@ class ServerSettingsDialog(QDialog):
         self.server_list.blockSignals(False)
         self.server_list.setCurrentRow(0)
         self._show_server(0)
+        self._update_backbone_warning()
 
     def _server_row_label(self, entry):
         label = entry.get("name") or entry.get("host") or "New server"
@@ -952,6 +997,8 @@ class ServerSettingsDialog(QDialog):
             notes.append("primary")
         if not entry.get("enabled", True):
             notes.append("disabled")
+        if entry.get("block"):
+            notes.append("block")
         if notes:
             label += f"  ({', '.join(notes)})"
         return label
@@ -963,6 +1010,7 @@ class ServerSettingsDialog(QDialog):
         widgets = (
             self.server_name, self.host, self.port, self.use_ssl, self.username,
             self.password, self.connections, self.priority, self.server_enabled,
+            self.server_block, self.block_remaining, self.block_backbone,
             self.proxy_type, self.proxy_host, self.proxy_port,
             self.proxy_username, self.proxy_password,
         )
@@ -977,6 +1025,9 @@ class ServerSettingsDialog(QDialog):
         self.connections.setValue(int(entry.get("connections", 4)))
         self.priority.setValue(int(entry.get("priority", 0)))
         self.server_enabled.setChecked(bool(entry.get("enabled", True)))
+        self.server_block.setChecked(bool(entry.get("block", False)))
+        self.block_remaining.setValue(float(entry.get("block_remaining_gb", 0) or 0))
+        self.block_backbone.setText(entry.get("backbone", ""))
         proxy = entry.get("proxy") or {}
         index = self.proxy_type.findData(proxy.get("type", ""))
         self.proxy_type.setCurrentIndex(max(0, index))
@@ -1019,6 +1070,9 @@ class ServerSettingsDialog(QDialog):
             "connections": self.connections.value(),
             "priority": self.priority.value(),
             "enabled": self.server_enabled.isChecked(),
+            "block": self.server_block.isChecked(),
+            "block_remaining_gb": self.block_remaining.value(),
+            "backbone": self.block_backbone.text().strip(),
             "proxy": self._current_proxy(),
         })
 
@@ -1031,6 +1085,28 @@ class ServerSettingsDialog(QDialog):
         self._commit_server()
         self._refresh_server_row()
         self._show_server(self.server_list.currentRow())
+        self._update_backbone_warning()
+
+    def _update_backbone_warning(self):
+        seen = {}
+        for entry in self.server_entries:
+            name = (entry.get("backbone") or "").strip()
+            if name and entry.get("enabled", True) and entry.get("host"):
+                display, labels = seen.get(name.lower(), (name, []))
+                labels.append(app_config.server_label(entry))
+                seen[name.lower()] = (display, labels)
+        shared = [
+            f"{', '.join(labels)} (shared {display} backbone)"
+            for display, labels in seen.values()
+            if len(labels) > 1
+        ]
+        if shared:
+            self.server_warning.setText(
+                "A backup on the same backbone cannot recover what the primary is "
+                "missing: " + "; ".join(shared)
+            )
+        else:
+            self.server_warning.setText("")
 
     def _add_server(self):
         self._commit_server()
@@ -1038,6 +1114,7 @@ class ServerSettingsDialog(QDialog):
             "name": "New server", "host": "", "port": 563, "ssl": True,
             "username": "", "password": "", "connections": 4,
             "priority": len(self.server_entries), "enabled": True, "proxy": {},
+            "block": False, "block_remaining_gb": 0, "backbone": "",
         })
         self._load_servers({"servers": self.server_entries})
         self.server_list.setCurrentRow(len(self.server_entries) - 1)
@@ -1214,10 +1291,18 @@ class ServerSettingsDialog(QDialog):
         for entry in self.indexer_entries:
             self.indexer_list.addItem(f"{entry['name']} | {entry['url']}")
 
+    def _edit_identities(self):
+        dialog = IdentitiesDialog(self.posting_identities, self)
+        if dialog.exec() == QDialog.Accepted:
+            self.posting_identities = dialog.identities()
+        dialog.deleteLater()
+
     def _open_database_maintenance(self):
         primary = app_config.primary_server(self.config)
         key = server_key(primary.get("host", ""), int(primary.get("port", 563)))
-        dialog = DatabaseMaintenanceDialog(key, self)
+        dialog = DatabaseMaintenanceDialog(
+            key, int(self.config.get("header_retention_days", 0) or 0), self
+        )
         dialog.exec()
         dialog.deleteLater()
 
@@ -1255,6 +1340,8 @@ class ServerSettingsDialog(QDialog):
             "nntp_compression": self.nntp_compression.isChecked(),
             "sequential_download": self.sequential_download.isChecked(),
             "pause_on_battery": self.pause_on_battery.isChecked(),
+            "min_post_age_minutes": self.min_post_age.value(),
+            "header_retention_days": self.header_retention.value(),
             "par2_verify": self.par2_verify.isChecked(),
             "auto_extract": self.auto_extract.isChecked(),
             "delete_after_extract": self.delete_after_extract.isChecked(),
@@ -1280,6 +1367,7 @@ class ServerSettingsDialog(QDialog):
             "api_port": self.api_port.value(),
             "theme": self.theme.currentData() or "system",
             "language": self.language.currentData() or "",
+            "posting_identities": [dict(identity) for identity in self.posting_identities],
             "notifications_enabled": self.notifications_enabled.isChecked(),
             "enabled_plugins": [
                 self.plugin_list.item(row).data(Qt.UserRole)
@@ -1783,7 +1871,7 @@ class JunkRulesDialog(QDialog):
 class DatabaseMaintenanceDialog(QDialog):
     """Purge cached headers per group and compact the database."""
 
-    def __init__(self, key, parent=None):
+    def __init__(self, key, retention_days=0, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Database maintenance")
         self.resize(560, 420)
@@ -1804,6 +1892,18 @@ class DatabaseMaintenanceDialog(QDialog):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         layout.addWidget(self.table, 1)
+        retention_row = QHBoxLayout()
+        self.retention = QSpinBox()
+        self.retention.setRange(0, 3650)
+        self.retention.setSuffix(" days")
+        self.retention.setSpecialValueText("Keep forever")
+        self.retention.setValue(int(retention_days or 0))
+        self.prune_btn = QPushButton("Prune old headers")
+        retention_row.addWidget(QLabel("Delete headers older than"))
+        retention_row.addWidget(self.retention)
+        retention_row.addWidget(self.prune_btn)
+        retention_row.addStretch(1)
+        layout.addLayout(retention_row)
         actions = QHBoxLayout()
         self.purge_btn = QPushButton("Purge selected")
         self.vacuum_btn = QPushButton("Compact database")
@@ -1820,6 +1920,7 @@ class DatabaseMaintenanceDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.purge_btn.clicked.connect(self._purge_selected)
+        self.prune_btn.clicked.connect(self._prune_old)
         self.vacuum_btn.clicked.connect(self._vacuum)
         self.refresh_btn.clicked.connect(self._refresh)
         self._refresh()
@@ -1858,6 +1959,15 @@ class DatabaseMaintenanceDialog(QDialog):
         self.status.setText(
             f"Purged {removed:,} header(s) - use Compact database to reclaim the space."
         )
+
+    def _prune_old(self):
+        days = self.retention.value()
+        if days <= 0:
+            QMessageBox.information(self, "Prune headers", "Choose how many days to keep first.")
+            return
+        removed = prune_old_headers(days)
+        self._refresh()
+        self.status.setText(f"Pruned {removed:,} header(s) older than {days} day(s).")
 
     def _vacuum(self):
         vacuum()
@@ -2539,6 +2649,107 @@ class WishlistDialog(QDialog):
         super().closeEvent(event)
 
 
+class IdentitiesDialog(QDialog):
+    """Manage posting identities: name, email, group pattern and signature."""
+
+    def __init__(self, identities, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Posting identities")
+        self.resize(640, 460)
+        self.identity_data = [dict(identity) for identity in identities]
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "The first identity whose groups pattern matches the newsgroup is "
+            "picked automatically when you start a post. Leave groups empty to "
+            "make one apply everywhere."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.identity_list = QListWidget()
+        layout.addWidget(self.identity_list, 1)
+        form = QFormLayout()
+        self.name = QLineEdit()
+        self.email = QLineEdit()
+        self.groups = QLineEdit()
+        self.groups.setPlaceholderText("comp.*, rec.audio.*")
+        self.signature = QPlainTextEdit()
+        self.signature.setMaximumHeight(90)
+        form.addRow("Name", self.name)
+        form.addRow("Email", self.email)
+        form.addRow("Groups", self.groups)
+        form.addRow("Signature", self.signature)
+        layout.addLayout(form)
+        actions = QHBoxLayout()
+        self.add_btn = QPushButton("Add identity")
+        self.apply_btn = QPushButton("Apply changes")
+        self.remove_btn = QPushButton("Remove selected")
+        for button in (self.add_btn, self.apply_btn, self.remove_btn):
+            actions.addWidget(button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.identity_list.currentRowChanged.connect(self._show_identity)
+        self.add_btn.clicked.connect(self._add_identity)
+        self.apply_btn.clicked.connect(self._apply_identity)
+        self.remove_btn.clicked.connect(self._remove_identity)
+        self._refresh()
+
+    def identities(self):
+        return [dict(identity) for identity in self.identity_data]
+
+    def _label(self, identity):
+        label = identity.get("name") or identity.get("email") or "New identity"
+        if identity.get("groups"):
+            label += f"  [{identity['groups']}]"
+        return label
+
+    def _refresh(self):
+        self.identity_list.blockSignals(True)
+        self.identity_list.clear()
+        for identity in self.identity_data:
+            self.identity_list.addItem(self._label(identity))
+        self.identity_list.blockSignals(False)
+
+    def _show_identity(self, row):
+        if row < 0 or row >= len(self.identity_data):
+            return
+        identity = self.identity_data[row]
+        self.name.setText(identity.get("name", ""))
+        self.email.setText(identity.get("email", ""))
+        self.groups.setText(identity.get("groups", ""))
+        self.signature.setPlainText(identity.get("signature", ""))
+
+    def _form_identity(self):
+        return {
+            "name": self.name.text().strip(),
+            "email": self.email.text().strip(),
+            "groups": self.groups.text().strip(),
+            "signature": self.signature.toPlainText().strip(),
+        }
+
+    def _add_identity(self):
+        self.identity_data.append(self._form_identity())
+        self._refresh()
+        self.identity_list.setCurrentRow(len(self.identity_data) - 1)
+
+    def _apply_identity(self):
+        row = self.identity_list.currentRow()
+        if row < 0 or row >= len(self.identity_data):
+            return
+        self.identity_data[row] = self._form_identity()
+        self._refresh()
+        self.identity_list.setCurrentRow(row)
+
+    def _remove_identity(self):
+        row = self.identity_list.currentRow()
+        if row >= 0:
+            del self.identity_data[row]
+            self._refresh()
+
+
 class PostComposer(QWidget):
     """Fields for composing a text or binary post.
 
@@ -2547,12 +2758,16 @@ class PostComposer(QWidget):
 
     def __init__(self, config_data, default_group="", parent=None):
         super().__init__(parent)
+        self.config = config_data
         self.reply_references = ""
         self.supersedes = ""
+        self.identities = []
+        self._applied_signature = ""
         identity = config_data.get("posting_identity") or {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         form = QFormLayout()
+        self.identity_combo = QComboBox()
         self.poster_name = QLineEdit(identity.get("name", ""))
         self.poster_email = QLineEdit(identity.get("email", ""))
         self.groups = QLineEdit(default_group)
@@ -2561,6 +2776,7 @@ class PostComposer(QWidget):
         self.kind = QComboBox()
         self.kind.addItem("Text post", "text")
         self.kind.addItem("File (split + yEnc)", "file")
+        form.addRow("Identity", self.identity_combo)
         form.addRow("Your name", self.poster_name)
         form.addRow("Email", self.poster_email)
         form.addRow("Newsgroup(s)", self.groups)
@@ -2610,6 +2826,8 @@ class PostComposer(QWidget):
         layout.addWidget(self.status)
         self.kind.currentIndexChanged.connect(self._kind_changed)
         self.file_browse.clicked.connect(self._choose_file)
+        self.identity_combo.currentIndexChanged.connect(self._identity_changed)
+        self._populate_identities(default_group)
         self.save_draft_btn.clicked.connect(self._save_draft)
         self.drafts_btn.clicked.connect(self._open_drafts)
         self._kind_changed()
@@ -2617,6 +2835,51 @@ class PostComposer(QWidget):
     def set_default_group(self, group):
         if group:
             self.groups.setText(group)
+        self._populate_identities(group or self.groups.text().split(",")[0].strip())
+
+    def _populate_identities(self, group=""):
+        self.identities = [
+            dict(identity) for identity in self.config.get("posting_identities") or []
+        ]
+        self.identity_combo.blockSignals(True)
+        self.identity_combo.clear()
+        self.identity_combo.addItem("Custom identity", -1)
+        for index, identity in enumerate(self.identities):
+            label = identity.get("name") or identity.get("email") or f"Identity {index + 1}"
+            self.identity_combo.addItem(
+                f"{label} <{identity.get('email', '')}>", index
+            )
+        self.identity_combo.blockSignals(False)
+        self._preselect_identity(group)
+
+    def _preselect_identity(self, group):
+        for index, identity in enumerate(self.identities):
+            pattern = identity.get("groups") or ""
+            if pattern and group and fnmatch.fnmatch(group, pattern):
+                self.identity_combo.setCurrentIndex(index + 1)
+                return
+        if self.identities:
+            self.identity_combo.setCurrentIndex(1)
+
+    def _identity_changed(self, *_):
+        index = self.identity_combo.currentData()
+        if index is None or index < 0 or index >= len(self.identities):
+            return
+        identity = self.identities[index]
+        self.poster_name.setText(identity.get("name", ""))
+        self.poster_email.setText(identity.get("email", ""))
+        signature = identity.get("signature") or ""
+        body = self.body.toPlainText()
+        if self._applied_signature:
+            block = "\n\n-- \n" + self._applied_signature
+            if block in body:
+                body = body.replace(block, "")
+        if signature:
+            body = (body.rstrip() + "\n\n-- \n" + signature).lstrip("\n")
+            self._applied_signature = signature
+        else:
+            self._applied_signature = ""
+        self.body.setPlainText(body)
 
     def _kind_changed(self, *_):
         is_file = self.kind.currentData() == "file"
@@ -2661,6 +2924,7 @@ class PostComposer(QWidget):
         return "", post
 
     def clear(self):
+        self._applied_signature = ""
         self.subject.clear()
         self.body.clear()
         self.file_path.clear()

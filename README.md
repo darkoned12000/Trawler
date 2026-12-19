@@ -276,7 +276,9 @@ first launch after the rename, the old `usenet-groups` directories are moved to
 `trawler` automatically. Passwords go to the system keyring when one is
 available (`keyring` package), and fall back to the config file protected only
 by its permissions (`0600`). SQLite runs in WAL mode, so
-`groups.db-wal` / `groups.db-shm` may also exist.
+`groups.db-wal` / `groups.db-shm` may also exist. Cached headers can be pruned
+automatically (**Settings → Downloads → Keep headers**, at startup; bookmarked
+and watched posts are kept) or manually from the database maintenance dialog.
 
 For debugging (read-only is safest while the app runs):
 

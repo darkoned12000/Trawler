@@ -282,6 +282,7 @@ class ArticleFetchJob(QThread):
     raw_ready = Signal(str, bytes)  # message_id, raw body (for NFO/checksum viewers)
     html_ready = Signal(str, str)   # message_id, sanitized HTML body
     image_ready = Signal(str, QImage)
+    avatar_ready = Signal(str, QImage)  # a Face: header avatar
     failed = Signal(str, str)      # message_id, message
 
     def __init__(self, cfg, message_id, parent=None):
@@ -340,6 +341,11 @@ class ArticleFetchJob(QThread):
                 image = QImage.fromData(image_bytes)
                 if not image.isNull():
                     self.image_ready.emit(self.message_id, image)
+            avatar = preview.get("avatar_bytes")
+            if avatar:
+                image = QImage.fromData(avatar)
+                if not image.isNull():
+                    self.avatar_ready.emit(self.message_id, image)
             video_bytes = preview.get("video_bytes")
             if video_bytes:
                 suffix = ".mp4" if preview["detected"] == "MP4 video" else ".mkv"
@@ -463,6 +469,7 @@ class DownloadJob(QThread):
     part_missing = Signal(int, int)    # queue id, article number the server no longer has
     disk_low = Signal(int)             # free bytes left on the target filesystem
     fill_report = Signal(str, str)     # server label, message-ID it supplied
+    server_usage = Signal(dict)        # server label -> bytes fetched in this run
     file_named = Signal(int, str)      # queue id, real name discovered in the header
     encrypted_archive = Signal(str)   # first RAR volume has encrypted headers
     item_finished = Signal(int, str, bool)  # queue id, summary, ok
@@ -474,6 +481,8 @@ class DownloadJob(QThread):
 
     SERVER_COOLDOWN = 60.0
     MARK_BATCH = 32
+    PIPELINE_DEPTH = 4  # BODY commands in flight per connection
+    MISSING_ABORT_PARTS = 8  # give up on a file after this many missing with nothing written
 
     def __init__(self, cfg, files, download_dir, parent=None,
                  min_free_bytes=200 * 1024 * 1024, pool_for=None):
@@ -497,6 +506,7 @@ class DownloadJob(QThread):
         self._bytes_lock = threading.Lock()
         self._last_bytes_emit = 0.0
         self._window = 4
+        self._depth = 1
 
     @staticmethod
     def _server_list(cfg):
@@ -614,7 +624,12 @@ class DownloadJob(QThread):
             # A single in-flight part writes the file front-to-back, so media
             # can be played while it downloads (sequential mode). Otherwise the
             # part window is shared across the files being written.
-            self._window = 1 if sequential else max(4, (limit * 4) // max(1, workers))
+            self._depth = 1 if sequential else self.PIPELINE_DEPTH
+            # The window counts futures; each future carries a batch of parts.
+            self._window = (
+                1 if sequential
+                else max(2, (limit * 4) // max(1, workers) // self._depth)
+            )
             try:
                 with ThreadPoolExecutor(max_workers=workers) as file_executor:
                     futures = {
@@ -671,10 +686,23 @@ class DownloadJob(QThread):
                     pool.close()
             for index, server in enumerate(self.servers):
                 self.server_status.emit(server_label(server), "idle")
+            with self._stats_lock:
+                usage = {
+                    server_label(server): self._stats[index]["bytes"]
+                    for index, server in enumerate(self.servers)
+                    if index in self._stats and self._stats[index]["bytes"]
+                }
+            if usage:
+                self.server_usage.emit(usage)
             try:
                 self._persist_stats()
             except sqlite3.Error as exc:
                 self.log.emit(f"Could not save server statistics: {exc}")
+
+    @classmethod
+    def _give_up_on_file(cls, written, missing, expected):
+        """Whether a file is clearly gone: nothing written, enough parts missing."""
+        return written == 0 and missing >= min(max(1, expected), cls.MISSING_ABORT_PARTS)
 
     @staticmethod
     def _valid_decoded(decoded):
@@ -695,6 +723,53 @@ class DownloadJob(QThread):
                 raise
             time.sleep(1.0)  # one retry for transient failures
             return self._try_servers(message_id)
+
+    def _fetch_batch(self, parts):
+        """Fetch several parts with pipelined BODY commands on one connection.
+
+        Anything the pipeline cannot deliver falls back to the per-part path
+        (which tries every server). Returns one outcome per part: a decoded
+        dict, or the exception for the caller to handle.
+        """
+        results = {}
+        client = pool = None
+        started = time.monotonic()
+        try:
+            pool = self._pool_for(0)
+            client = pool.acquire()
+            for message_id, body in client.body_many(
+                [part["message_id"] for part in parts]
+            ):
+                if body is None:
+                    continue
+                decoded = codec.decode_body(body)
+                if self._valid_decoded(decoded):
+                    results[message_id] = decoded
+        except (NNTPError, OSError) as exc:
+            if client is not None and pool is not None:
+                pool.release(client, broken=True, error=exc)
+                client = None
+            if not self._stop:
+                self._record(0, failures=1, seconds=time.monotonic() - started)
+        finally:
+            if client is not None and pool is not None:
+                pool.release(client)
+                self._record(
+                    0, articles=len(results),
+                    nbytes=sum(len(decoded["data"]) for decoded in results.values()),
+                    seconds=time.monotonic() - started,
+                )
+        outcomes = []
+        for part in parts:
+            decoded = results.get(part["message_id"])
+            if decoded is not None:
+                outcomes.append(decoded)
+                continue
+            try:
+                outcomes.append(self._fetch_part(part["message_id"]))
+            except (ArticleNotFound, NNTPError) as exc:
+                outcomes.append(exc)
+        return outcomes
 
     def _try_servers(self, message_id):
         last_error = None
@@ -795,28 +870,41 @@ class DownloadJob(QThread):
         with open(path, "r+b" if not created else "wb") as handle:
             try:
                 queue = deque()
+                ready = deque()
                 remaining = iter(parts)
                 exhausted = False
-                while queue or not exhausted:
+                while queue or ready or not exhausted:
                     if self._stop:
                         for queued_future, _queued_part in queue:
                             queued_future.cancel()
                         queue.clear()
                         break
                     while not exhausted and len(queue) < self._window:
-                        part = next(remaining, None)
-                        if part is None:
-                            exhausted = True
+                        batch = []
+                        while len(batch) < self._depth:
+                            part = next(remaining, None)
+                            if part is None:
+                                exhausted = True
+                                break
+                            batch.append(part)
+                        if not batch:
                             break
-                        queue.append((executor.submit(self._fetch_part, part["message_id"]), part))
-                    if not queue:
+                        queue.append((executor.submit(self._fetch_batch, batch), batch))
+                    if not queue and not ready:
                         break
-                    future, part = queue.popleft()
-                    try:
-                        decoded = future.result()
-                    except CancelledError:
-                        continue
-                    except ArticleNotFound as e:
+                    if not ready:
+                        future, batch = queue.popleft()
+                        try:
+                            outcomes = future.result()
+                        except CancelledError:
+                            continue
+                        except NNTPError:
+                            if self._stop:
+                                continue
+                            raise
+                        ready.extend(zip(batch, outcomes))
+                    part, decoded = ready.popleft()
+                    if isinstance(decoded, ArticleNotFound):
                         missing += 1
                         self.part_missing.emit(item.get("queue_id", 0), part["article"])
                         with done_state["lock"]:
@@ -824,13 +912,19 @@ class DownloadJob(QThread):
                             done = done_state["done"]
                         self.progress.emit(
                             done, total,
-                            f"{name}: part {part.get('number') or '?'} unavailable ({e})",
+                            f"{name}: part {part.get('number') or '?'} unavailable ({decoded})",
                         )
+                        if self._give_up_on_file(written, missing, expected):
+                            self.log.emit(
+                                f"{name}: {missing} parts were unavailable and nothing "
+                                "was downloaded; giving up on this file."
+                            )
+                            break
                         continue
-                    except NNTPError:
+                    if isinstance(decoded, NNTPError):
                         if self._stop:
                             continue
-                        raise
+                        raise decoded
                     data = decoded["data"]
                     if decoded["name"] and str(path) not in self.discovered:
                         discovered = decoded["name"]

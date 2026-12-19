@@ -169,20 +169,22 @@ class QueueModelTests(QtTestCase):
     def test_columns(self):
         model = models.QueueModel()
         model.set_items([self.item("file.bin")])
-        self.assertEqual(model.data(model.index(0, 0)), "file.bin")
-        self.assertEqual(model.data(model.index(0, 1)), "2.0 KB")
-        self.assertEqual(model.data(model.index(0, 2)), "50% (2/4)")
-        self.assertIn("KB/s", model.data(model.index(0, 3)))
-        self.assertEqual(model.data(model.index(0, 4)), "1m 05s")
-        self.assertEqual(model.data(model.index(0, 5)), "Downloading")
-        self.assertEqual(model.data(model.index(0, 6)), "srv:563")
+        batch = model.index(0, 0)
+        self.assertIn("file.bin", model.data(batch))
+        self.assertEqual(model.data(model.index(0, 0, batch)), "file.bin")
+        self.assertEqual(model.data(model.index(0, 1, batch)), "2.0 KB")
+        self.assertEqual(model.data(model.index(0, 2, batch)), "50% (2/4)")
+        self.assertIn("KB/s", model.data(model.index(0, 3, batch)))
+        self.assertEqual(model.data(model.index(0, 4, batch)), "1m 05s")
+        self.assertEqual(model.data(model.index(0, 5, batch)), "Downloading")
+        self.assertEqual(model.data(model.index(0, 6, batch)), "srv:563")
 
     def test_dropping_a_row_reports_the_reorder(self):
         model = models.QueueModel()
         model.set_items([self.item("a"), self.item("b"), self.item("c")])
         received = []
         model.rows_reordered.connect(lambda source, target: received.append((source, target)))
-        mime = model.mimeData([model.index(0, 0)])
+        mime = model.mimeData([model.index(0, 0, model.index(0, 0))])
         self.assertTrue(model.dropMimeData(mime, Qt.MoveAction, 3, 0, QModelIndex()))
         self.assertEqual(received, [(0, 2)])
 

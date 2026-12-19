@@ -74,6 +74,14 @@ class HelperTests(unittest.TestCase):
 
 
 class ScanTests(QtTestCase):
+    def test_fresh_post_delay(self):
+        now = 10_000
+        self.assertEqual(automation.fresh_post_delay(0, 10, now=now), 0)
+        self.assertEqual(automation.fresh_post_delay(now - 100, 10, now=now), 500)
+        self.assertEqual(automation.fresh_post_delay(now - 700, 10, now=now), 0)
+        self.assertEqual(automation.fresh_post_delay(now, 0, now=now), 0)
+        self.assertEqual(automation.fresh_post_delay("bad", 10, now=now), 0)
+
     def test_scan_auto_downloads(self):
         db.save_groups(self.key, [("alt.one", 1, "", "y", 1, 1)])
         db.set_subscription(self.key, "alt.one", True)

@@ -81,9 +81,13 @@ DEFAULT_CONFIG = {
     "theme": "system",
     "preview_font_size": 9,
     "preview_wrap": True,
+    "collapse_quotes": False,
     "junk_rules": [],
     "hide_junk": True,
     "pause_on_battery": False,
+    "min_post_age_minutes": 0,
+    "header_retention_days": 0,
+    "posting_identities": [],
 }
 
 
@@ -109,7 +113,11 @@ def _normalise(loaded):
     merged["port"] = _as_int(merged.get("port"), 563, 1, 65535)
     merged["connections"] = _as_int(merged.get("connections"), 4, 1, 64)
     merged["api_port"] = _as_int(merged.get("api_port"), 8765, 1024, 65535)
-    for key in ("rss_feeds", "auto_rules", "indexers", "download_days", "servers", "junk_rules"):
+    merged["header_retention_days"] = _as_int(
+        merged.get("header_retention_days"), 0, 0, 3650
+    )
+    for key in ("rss_feeds", "auto_rules", "indexers", "download_days", "servers",
+                "junk_rules", "posting_identities"):
         if not isinstance(merged.get(key), list):
             merged[key] = []
     merged["servers"] = [
@@ -321,9 +329,18 @@ def enabled_servers(config) -> list[ServerConfig]:
 
 
 def primary_server(config) -> ServerConfig:
-    """The server used for browsing groups and fetching headers."""
+    """The server used for browsing groups and fetching headers.
+
+    Block/fill accounts exist for missing articles only, so they are never the
+    primary unless nothing else is configured.
+    """
     entries = enabled_servers(config)
-    return entries[0] if entries else legacy_server(config)
+    if not entries:
+        return legacy_server(config)
+    for entry in entries:
+        if not entry.get("block"):
+            return entry
+    return entries[0]
 
 
 def server_label(server):

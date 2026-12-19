@@ -1,6 +1,7 @@
 """Small shared helpers in utils.py."""
 import unittest
 
+from trawler import utils
 from trawler.utils import safe_filename
 
 
@@ -13,6 +14,14 @@ class SafeFilenameTests(unittest.TestCase):
         for name in ("CON", "aux.par2", "NUL.txt", "COM1", "lpt9.bin"):
             with self.subTest(name):
                 self.assertTrue(safe_filename(name).startswith("_"), name)
+
+    def test_collapse_quoted_lines(self):
+        text = "Hello\n> one\n> two\nWorld\n>> deep\n"
+        self.assertEqual(
+            utils.collapse_quoted_lines(text),
+            "Hello\n⋯ 2 quoted line(s)\nWorld\n⋯ 1 quoted line(s)",
+        )
+        self.assertEqual(utils.collapse_quoted_lines(""), "")
 
     def test_empty_names_fall_back(self):
         self.assertEqual(safe_filename(""), "download.bin")

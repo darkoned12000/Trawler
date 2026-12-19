@@ -21,6 +21,48 @@ from .parsing import collection_base
 from .utils import unique_path
 
 PAR2_VOLUME_RE = re.compile(r"\.vol\d+\+\d+\.par2$", re.I)
+PAR2_VOLUME_BLOCKS_RE = re.compile(r"\.vol\d+\+(\d+)\.par2$", re.I)
+RECOVERY_BLOCKS_RE = re.compile(r"(\d+)\s+more recovery blocks?", re.I)
+
+
+def needed_recovery_blocks(text):
+    """How many extra recovery blocks par2 asked for (0 when unknown)."""
+    match = RECOVERY_BLOCKS_RE.search(text or "")
+    return int(match.group(1)) if match else 0
+
+
+def select_recovery_volumes(files, needed_blocks):
+    """The smallest PAR2 volume subset that covers ``needed_blocks``.
+
+    Returns (chosen, remaining). Volumes are ranked by their block count, so a
+    large release downloads only the smallest volumes that can still repair.
+    """
+    ranked, unknown = [], []
+    for entry in files:
+        match = PAR2_VOLUME_BLOCKS_RE.search(entry.get("name", ""))
+        if match:
+            ranked.append((int(match.group(1)), entry))
+        else:
+            unknown.append(entry)
+    ranked.sort(key=lambda pair: (pair[0], pair[1].get("name", "")))
+    chosen, chosen_indexes, covered = [], set(), 0
+    for index, (blocks, entry) in enumerate(ranked):
+        if covered >= needed_blocks:
+            break
+        chosen.append(entry)
+        chosen_indexes.add(index)
+        covered += blocks
+    # Drop volumes that the rest already covers (largest first).
+    for index in sorted(chosen_indexes, key=lambda i: ranked[i][0], reverse=True):
+        if covered - ranked[index][0] >= needed_blocks:
+            covered -= ranked[index][0]
+            chosen_indexes.discard(index)
+    chosen = [entry for index, (_blocks, entry) in enumerate(ranked) if index in chosen_indexes]
+    remaining = [
+        entry for index, (_blocks, entry) in enumerate(ranked)
+        if index not in chosen_indexes
+    ] + unknown
+    return chosen, remaining
 PAR2_MAGIC = b"PAR2\x00PKT"
 PAR2_FILE_DESC = b"PAR 2.0\x00FileDesc"
 SPLIT_ARCHIVE_RE = re.compile(r"\.(r\d{2,}|part\d+\.rar|\d{3})$", re.I)
@@ -702,7 +744,11 @@ class PostProcessJob(QThread):
             self.stage.emit("repair", "done")
             return "PAR2: repair successful.", True
         self.stage.emit("repair", "failed")
-        return f"PAR2: repair failed – {self._par2_error(code, out, err)}", False
+        detail = self._par2_error(code, out, err)
+        needed = needed_recovery_blocks((out or "") + "\n" + (err or ""))
+        if needed:
+            detail += f"; {needed} more recovery block(s) needed"
+        return f"PAR2: repair failed – {detail}", False
 
     @staticmethod
     def _par2_error(code, stdout, stderr):

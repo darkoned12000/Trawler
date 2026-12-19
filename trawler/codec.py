@@ -90,6 +90,35 @@ def _as_crc(fields, key):
         return None
 
 
+_SHIFT_TABLE = bytes((value + 42) & 0xFF for value in range(256))
+_YENC_ESCAPE_RE = re.compile(rb"[\x00\n\r=]")
+
+
+def _escape_yenc(match):
+    return b"=" + bytes([(match.group(0)[0] + 64) & 0xFF])
+
+
+def _encode_payload_lines(data, line_length):
+    """yEnc-encode a payload into lines: translate + escape at C speed."""
+    line_length = max(1, int(line_length))
+    escaped = _YENC_ESCAPE_RE.sub(_escape_yenc, data.translate(_SHIFT_TABLE))
+    length = len(escaped)
+    index = 0
+    lines = []
+    while index < length:
+        end = min(length, index + line_length)
+        if end < length and escaped[end - 1] == 0x3D:
+            end -= 1  # never split an escape pair across lines
+        line = escaped[index:end]
+        if line.startswith(b"."):
+            line = b"=n" + line[1:]
+        elif line.endswith((b" ", b"\t")):
+            line = line[:-1] + b"=" + bytes([(line[-1] + 64) & 0xFF])
+        lines.append(line)
+        index = end
+    return lines
+
+
 def encode_yenc(data, name="", part=0, total=0, begin=0, end=0, size=0,
                 line_length=128, whole_crc=None):
     """Encode bytes as a yEnc body (the inverse of decode_yenc)."""
@@ -102,33 +131,9 @@ def encode_yenc(data, name="", part=0, total=0, begin=0, end=0, size=0,
     lines = [" ".join(head)]
     if part:
         lines.append(f"=ypart begin={begin} end={end}")
-    out = bytearray()
-    line = bytearray()
-    column = 0
-
-    def flush():
-        nonlocal line, column
-        if line.endswith(b" ") or line.endswith(b"\t"):
-            last = line[-1]
-            line[-1:] = b"=" + bytes([(last + 64) & 0xFF])
-        out.extend(line)
-        out.extend(b"\r\n")
-        line = bytearray()
-        column = 0
-
-    for byte in data:
-        value = (byte + 42) & 0xFF
-        escape = value in (0x00, 0x0A, 0x0D, 0x3D) or (column == 0 and value == 0x2E)
-        if escape:
-            line.extend(b"=" + bytes([(value + 64) & 0xFF]))
-            column += 2
-        else:
-            line.append(value)
-            column += 1
-        if column >= line_length:
-            flush()
-    if line:
-        flush()
+    payload = b"".join(
+        line + b"\r\n" for line in _encode_payload_lines(data, line_length)
+    )
     if part:
         tail = f"=yend size={len(data)} part={part} pcrc32={crc32(data):08x}"
         if whole_crc is not None and end >= (size or 0):
@@ -137,7 +142,7 @@ def encode_yenc(data, name="", part=0, total=0, begin=0, end=0, size=0,
         tail = f"=yend size={len(data)} crc32={crc32(data):08x}"
     return (
         ("\r\n".join(lines) + "\r\n").encode("utf-8")
-        + bytes(out)
+        + payload
         + (tail + "\r\n").encode("utf-8")
     )
 
@@ -369,6 +374,20 @@ def _with_media(preview, data):
 MAX_PREVIEW_MEDIA = 8 * 1024 * 1024
 
 
+def _with_avatar(preview, headers):
+    """Attach a Face: header image (a small poster avatar) when it decodes."""
+    face = (headers.get("Face") or "").strip()
+    if not face:
+        return preview
+    try:
+        avatar = base64.b64decode(face)
+    except (ValueError, binascii.Error):
+        return preview
+    if avatar and sniff_type(avatar) in IMAGE_LABELS:
+        preview["avatar_bytes"] = avatar
+    return preview
+
+
 def _mime_preview(headers, body):
     """Text and embedded media from a MIME multipart article, or None.
 
@@ -476,7 +495,7 @@ def preview_article(headers, body):
         body = quopri.decodestring(body)
     mime = _mime_preview(headers, body)
     if mime is not None:
-        return mime
+        return _with_avatar(mime, headers)
     charset = headers.get_content_charset() or "utf-8"
     try:
         text = body.decode(charset)
@@ -489,8 +508,9 @@ def preview_article(headers, body):
             text = body.decode("cp437")
         except UnicodeDecodeError:
             text = body.decode("utf-8", "replace")
-    return {"kind": "text", "text": text.replace("\r\n", "\n"),
-            **({"html": text} if (headers.get_content_type() or "").lower() == "text/html" else {})}
+    preview = {"kind": "text", "text": text.replace("\r\n", "\n"),
+               **({"html": text} if (headers.get_content_type() or "").lower() == "text/html" else {})}
+    return _with_avatar(preview, headers)
 
 
 _ALLOWED_TAGS = frozenset({

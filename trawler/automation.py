@@ -13,6 +13,19 @@ HEADER_FIELDS = (
 )
 
 
+def fresh_post_delay(timestamp, minutes, now=None):
+    """Seconds to wait so a post is at least ``minutes`` old (0 = no wait)."""
+    try:
+        timestamp = int(timestamp or 0)
+        minutes = int(minutes or 0)
+    except (TypeError, ValueError):
+        return 0
+    if timestamp <= 0 or minutes <= 0:
+        return 0
+    now = time.time() if now is None else now
+    return max(0, int(timestamp + minutes * 60 - now))
+
+
 def split_words(text):
     return [word for word in str(text or "").replace(",", " ").split() if word]
 
@@ -145,6 +158,7 @@ def scan_auto_downloads(config, key, limit=5000):
                         "name": file_node.name,
                         "parts": parts,
                         "expected_parts": file_node.expected_parts,
+                        "timestamp": file_node.newest,
                     })
                     queued.update(part["message_id"] for part in parts)
     return files

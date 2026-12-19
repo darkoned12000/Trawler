@@ -495,6 +495,41 @@ def purge_group_headers(key, group_name):
         return count
 
 
+def find_header_by_message_id(key, message_id):
+    """(group_name, article) of a cached header, or None."""
+    wanted = (message_id or "").strip().strip("<>")
+    if not wanted:
+        return None
+    with _connection() as con:
+        row = con.execute(
+            "SELECT group_name, article FROM headers "
+            "WHERE server = ? AND TRIM(message_id, '<>') = ? LIMIT 1",
+            (key, wanted),
+        ).fetchone()
+    return row
+
+
+def prune_old_headers(days):
+    """Delete cached headers older than ``days``, sparing marked posts.
+
+    Bookmarked posts and watched threads are kept. Returns the number of
+    deleted rows (0 when retention is off).
+    """
+    days = int(days or 0)
+    if days <= 0:
+        return 0
+    cutoff = int(time.time()) - days * 86400
+    with _connection() as con:
+        with con:
+            cursor = con.execute(
+                "DELETE FROM headers WHERE timestamp < ? AND bookmarked = 0 "
+                "AND message_id NOT IN (SELECT message_id FROM watched)",
+                (cutoff,),
+            )
+            removed = cursor.rowcount
+    return max(0, removed)
+
+
 def cached_header_counts(key):
     """[(group_name, cached_headers)] for one server, largest first."""
     with _connection() as con:

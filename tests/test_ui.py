@@ -393,7 +393,7 @@ class MainWindowTests(QtTestCase):
         self.win.queue_manager.set_config(self.win.config)
         self.win.queue_manager.pause_all()
         self.win._download_wishlist_item(items[0])
-        self.assertEqual(self.win.downloads_tab.queue_model.rowCount(), len(collection.children))
+        self.assertEqual(self.win.downloads_tab.queue_model.item_count(), len(collection.children))
 
     def test_import_failure_returns_minus_one_and_rss_stays_unseen(self):
         self.assertEqual(self.win.import_nzb(b"<nzb><file>", label="bad.nzb"), -1)
@@ -1252,11 +1252,37 @@ class MainWindowTests(QtTestCase):
         calls = []
         with patch.object(
             self.win.queue_manager, "enqueue",
-            side_effect=lambda files, group, directory: calls.append((files, group)) or 1,
+            side_effect=lambda files, group, directory, batch=None: calls.append((files, group)) or 1,
         ):
             self.win.downloads_tab._postprocess_finished("PAR2: repair failed – not enough recovery data")
         self.assertEqual(calls, [(held["files"], "alt.ui")])
         self.assertNotIn("batch1", self.win._recovery_holds)
+
+    def test_failed_repair_fetches_only_the_needed_recovery_volumes(self):
+        held = {
+            "files": [
+                {"name": "Show.vol00+100.par2", "parts": []},
+                {"name": "Show.vol100+5.par2", "parts": []},
+            ],
+            "group": "alt.ui",
+        }
+        self.win._recovery_holds["batch1"] = held
+        self.win.downloads_tab._postprocess_batch = "batch1"
+        calls = []
+        with patch.object(
+            self.win.queue_manager, "enqueue",
+            side_effect=lambda files, group, directory, batch=None: calls.append(files) or 1,
+        ):
+            self.win.downloads_tab._postprocess_finished(
+                "PAR2: repair failed – not enough recovery data; "
+                "10 more recovery block(s) needed"
+            )
+        self.assertEqual([file["name"] for file in calls[0]], ["Show.vol00+100.par2"])
+        # The unused volumes stay held for a second attempt.
+        remaining = next(iter(self.win._recovery_holds.values()))
+        self.assertEqual(
+            [file["name"] for file in remaining["files"]], ["Show.vol100+5.par2"]
+        )
 
     def test_successful_repair_drops_held_recovery_volumes(self):
         self.win._recovery_holds["batch1"] = {
@@ -1472,6 +1498,15 @@ class MainWindowTests(QtTestCase):
         dialog.when.setDateTime(QDateTime.fromSecsSinceEpoch(1_700_000_000))
         self.assertEqual(dialog.timestamp(), 1_700_000_000)
 
+    def test_message_id_jump_selects_a_cached_post(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        lone = next(node for node in self.win.post_model.roots() if node.kind == "file")
+        message_id = lone.parts[0]["message_id"]
+        self.win._open_message_id(message_id)
+        selected = self.win.post_tree.currentIndex().internalPointer()
+        self.assertEqual(selected.name, lone.name)
+
     def test_jump_to_next_unread(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
@@ -1496,6 +1531,28 @@ class MainWindowTests(QtTestCase):
              patch.object(ui.QMessageBox, "question", return_value=ui.QMessageBox.Yes):
             self.win.import_settings_backup()
         self.assertEqual(self.win.config["download_dir"], "")
+
+    def test_queue_pauses_after_repeated_dead_files(self):
+        manager = self.win.queue_manager
+        self.assertFalse(manager.is_paused())
+        for _ in range(manager.DEAD_FILES_PAUSE):
+            manager._note_dead_file()
+        self.assertTrue(manager.is_paused())
+
+    def test_queue_tree_groups_files_by_batch(self):
+        key = self.win.queue_manager.server
+        for number, name in enumerate(("a.bin", "b.bin"), 1):
+            db.queue_insert(
+                key, "g", name, "", "/tmp", 1, 10, 1, number - 1,
+                [(number, f"<{name}>", 1, 10)], batch="b1",
+            )
+        self.win.queue_manager.reload()
+        self.win.downloads_tab._refresh_queue_view()
+        model = self.win.downloads_tab.queue_model
+        self.assertEqual(model.rowCount(), 1)      # one release row
+        self.assertEqual(model.item_count(), 2)    # two files under it
+        self.assertEqual(model.rowCount(model.index(0, 0)), 2)
+        self.assertEqual(len(model.selected_items([model.index(0, 0)])), 2)
 
     def test_queue_multi_select_remove(self):
         key = self.win.queue_manager.server
@@ -1547,6 +1604,19 @@ class MainWindowTests(QtTestCase):
         with patch.object(ui.InfoViewerDialog, "exec") as run:
             self.win._open_info_viewer(str(path))
         run.assert_called_once()
+
+    def test_block_usage_is_deducted_from_the_balance(self):
+        self.win.config["servers"] = [{
+            "name": "Fill", "host": "f.example", "port": 563,
+            "block": True, "block_remaining_gb": 2.0,
+        }]
+        with patch.object(self.win, "_notify") as notify:
+            self.win._apply_block_usage({"Fill": 1024 ** 3})
+        self.assertEqual(self.win.config["servers"][0]["block_remaining_gb"], 1.0)
+        notify.assert_not_called()
+        with patch.object(self.win, "_notify") as notify:
+            self.win._apply_block_usage({"Fill": 900 * 1024 ** 2})
+        notify.assert_called_once()
 
     def test_marking_headers_is_logged(self):
         self.seed_sample()
@@ -1612,6 +1682,45 @@ class PostedArticlesDialogTests(QtTestCase):
         self.assertEqual(received, [("<old>", "Subject", "alt.test")])
 
 
+class IdentitiesTests(QtTestCase):
+    def test_composer_identity_fills_fields_and_signature(self):
+        composer = dialogs.PostComposer({
+            "posting_identities": [{
+                "name": "Alice", "email": "alice@example.com",
+                "groups": "comp.*", "signature": "Alice",
+            }],
+        })
+        composer.set_default_group("comp.lang.python")
+        self.assertEqual(composer.poster_name.text(), "Alice")
+        self.assertEqual(composer.poster_email.text(), "alice@example.com")
+        self.assertIn("-- \nAlice", composer.body.toPlainText())
+
+    def test_identities_dialog_edits(self):
+        dialog = dialogs.IdentitiesDialog([{"name": "A", "email": "a@b"}])
+        dialog.identity_list.setCurrentRow(0)
+        dialog.name.setText("B")
+        dialog._apply_identity()
+        self.assertEqual(dialog.identities()[0]["name"], "B")
+        dialog.groups.setText("comp.*")
+        dialog._add_identity()
+        self.assertEqual(len(dialog.identities()), 2)
+        dialog.identity_list.setCurrentRow(1)
+        dialog._remove_identity()
+        self.assertEqual(len(dialog.identities()), 1)
+
+    def test_identities_setting_roundtrip(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "posting_identities": [
+                {"name": "A", "email": "a@b", "groups": "", "signature": ""},
+            ],
+        }, "system")
+        self.assertEqual(dialog.get_config()["posting_identities"][0]["name"], "A")
+        dialog.posting_identities.append(
+            {"name": "B", "email": "b@c", "groups": "rec.*", "signature": "sig"}
+        )
+        self.assertEqual(len(dialog.get_config()["posting_identities"]), 2)
+
+
 class DraftsDialogTests(QtTestCase):
     def test_composer_saves_a_draft(self):
         composer = dialogs.PostComposer({})
@@ -1664,6 +1773,22 @@ class ServerSettingsDialogTests(QtTestCase):
         dialog.notifications_enabled.setChecked(True)
         saved = dialog.get_config()
         self.assertTrue(saved["notifications_enabled"])
+
+    def test_block_account_fields_roundtrip_and_warn(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "servers": [
+                {"name": "Main", "host": "a.example", "port": 563,
+                 "priority": 0, "backbone": "Omicron"},
+                {"name": "Fill", "host": "b.example", "port": 563,
+                 "priority": 1, "backbone": "Omicron", "block": True,
+                 "block_remaining_gb": 25.5},
+            ],
+        }, "system")
+        saved = dialog.get_config()["servers"]
+        fill = next(server for server in saved if server["name"] == "Fill")
+        self.assertTrue(fill["block"])
+        self.assertEqual(fill["block_remaining_gb"], 25.5)
+        self.assertIn("Omicron", dialog.server_warning.text())
 
     def test_plugin_enable_list_roundtrip(self):
         plugin_dir = Path(self._tmp.name) / "plugins"

@@ -892,6 +892,31 @@ class NNTPClient:
             body += line
         return bytes(body)
 
+    def body_many(self, message_ids):
+        """Pipelined BODY for several message-IDs: yields (id, body or None).
+
+        Every command is sent before any reply is read, which hides the round
+        trip on high-latency links. None marks an article the server no longer
+        has; a refused request raises NNTPError.
+        """
+        ids = [normalize_message_id(message_id) for message_id in message_ids]
+        if not ids:
+            return
+        self.sock.sendall(b"".join(f"BODY {message_id}\r\n".encode() for message_id in ids))
+        for message_id in ids:
+            code, text = self._response()
+            if code == 430:
+                yield message_id, None
+                continue
+            if code != 222:
+                raise NNTPError(f"The server refused the article request: {text}")
+            body = bytearray()
+            for line in self._raw_lines():
+                if body:
+                    body += b"\r\n"
+                body += line
+            yield message_id, bytes(body)
+
     def article(self, message_id):
         """Fetch one article. Returns (headers, decoded body text).
 

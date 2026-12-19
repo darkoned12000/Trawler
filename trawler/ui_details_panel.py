@@ -1,5 +1,6 @@
 """The Browse workspace: groups panel, posts tree, details panel, preview and posting."""
 import html
+import re
 
 from PySide6.QtCore import (
     QEvent,
@@ -11,12 +12,14 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QInputDialog,
+    QMenu,
     QPlainTextEdit,
     QTableWidgetItem,
 )
 
 from .db import (
     cache_article,
+    find_header_by_message_id,
     get_cached_article,
     set_headers_note,
     set_headers_tag,
@@ -34,6 +37,7 @@ from .parsing import (
 )
 from .ui_theme import article_stylesheet
 from .utils import (
+    collapse_quoted_lines,
     date_with_age,
     human_size,
     normalize_message_id,
@@ -147,7 +151,70 @@ class DetailsPanelMixin:
                 self._show_html_article(html)
                 return
             self.article_stack.setCurrentWidget(self.preview_page)
+            if self.config.get("collapse_quotes", False):
+                text = collapse_quoted_lines(text)
             self.article_preview.setPlainText(text)
+
+    def _preview_context_menu(self, pos):
+        """Offer to jump to a <message-id> under the cursor."""
+        cursor = self.article_preview.cursorForPosition(pos)
+        line = cursor.block().text()
+        column = cursor.positionInBlock()
+        message_id = ""
+        for match in re.finditer(r"<[^<>\s]+>", line):
+            if match.start() <= column <= match.end():
+                message_id = match.group(0)
+                break
+        if not message_id:
+            return
+        menu = QMenu(self)
+        action = menu.addAction(self.tr("Open {id}").format(id=message_id))
+        action.triggered.connect(lambda: self._open_message_id(message_id))
+        menu.exec(self.article_preview.viewport().mapToGlobal(pos))
+
+    def _open_message_id(self, message_id):
+        """Jump to a referenced post when it is in the local cache."""
+        target = normalize_message_id(message_id)
+        found = find_header_by_message_id(self._server_key(), target)
+        if found is None:
+            self._log(f"{target} is not in the cached headers.")
+            return
+        group = found[0]
+        if group and group != self.current_group:
+            self._show_group(group)
+        node = self._find_post_node(target)
+        if node is None:
+            self._log(f"{target} is cached but not shown (filters or the load limit).")
+            return
+        self._select_node(node)
+
+    def _find_post_node(self, message_id):
+        def walk(node):
+            if any(
+                normalize_message_id(part.get("message_id", "")) == message_id
+                for part in node.all_parts
+            ):
+                return node
+            for child in node.children:
+                found = walk(child)
+                if found is not None:
+                    return found
+            return None
+
+        for root in self.post_model.roots():
+            found = walk(root)
+            if found is not None:
+                return found
+        return None
+
+    def _set_collapse_quotes(self, enabled):
+        self.config["collapse_quotes"] = bool(enabled)
+        self._save_config()
+        message_id = self.preview_message_id
+        if message_id:
+            cached = self._cached_article_text(message_id)
+            if cached is not None:
+                self._show_preview_text(cached)
 
     # -- article preview display controls ---------------------------------
     PREVIEW_MIN_FONT = 7

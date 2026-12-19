@@ -28,6 +28,7 @@ class QueueManager(QObject):
     batch_finished = Signal(str)             # every item of this enqueue batch is done
     queue_idle = Signal()                    # nothing left to download
     server_activity = Signal(str, str)        # server label, status text
+    server_usage = Signal(dict)               # server label -> bytes of the last run
     log = Signal(str)
 
     def __init__(self, config, parent=None):
@@ -44,6 +45,7 @@ class QueueManager(QObject):
         self._paused_all = db.get_setting("queue_paused_all", "0") == "1"
         self._pending_parts = []
         self._consecutive_failures = 0
+        self._dead_files = 0
         self._job_wire_bytes = 0
         self._last_wire_sample = None
         self._last_progress = {}
@@ -191,7 +193,7 @@ class QueueManager(QObject):
         return self._paused_all
 
     # -- adding work -------------------------------------------------------
-    def enqueue(self, files, group_name="", download_dir=None, batch=None):
+    def enqueue(self, files, group_name="", download_dir=None, batch=None, start_after=0):
         final_dir = Path(download_dir) if download_dir else self._default_dir()
         position = max((item["position"] for item in self.items), default=-1) + 1
         batch = batch or uuid.uuid4().hex[:12]
@@ -205,13 +207,15 @@ class QueueManager(QObject):
                 continue
             name = safe_filename(file["name"])
             temp_path = final_dir / INCOMPLETE_FOLDER / uuid.uuid4().hex[:12] / name
-            db.queue_insert(
+            queue_id = db.queue_insert(
                 self.server, group_name, name, str(temp_path), str(final_dir),
                 max(file.get("expected_parts") or 0, len(parts)),
                 sum(part[3] for part in parts),
                 1, position, parts, batch=batch, password=file.get("password", ""),
                 category=file.get("category", ""),
             )
+            if start_after:
+                db.queue_update(queue_id, start_after=int(start_after))
             position += 1
             added += 1
         if added:
@@ -358,6 +362,7 @@ class QueueManager(QObject):
             job.bytes_progress.connect(self._on_bytes_progress)
             job.server_status.connect(self.server_activity)
             job.fill_report.connect(self._on_fill_report)
+            job.server_usage.connect(self.server_usage.emit)
             job.part_done.connect(self._on_part_done)
             job.part_missing.connect(self._on_part_missing)
             job.file_named.connect(self._on_file_named)
@@ -507,7 +512,23 @@ class QueueManager(QObject):
                 self._fail(item, "Some parts could not be downloaded; retry to fetch the missing ones.")
         else:
             self._complete(item)
+        if item["status"] == "failed" and not item["done_parts"]:
+            self._note_dead_file()
+        else:
+            self._dead_files = 0
         self._check_batch(item.get("batch") or "")
+
+    DEAD_FILES_PAUSE = 3
+
+    def _note_dead_file(self):
+        """Pause after several completely unavailable files in a row."""
+        self._dead_files += 1
+        if self._dead_files >= self.DEAD_FILES_PAUSE and not self._paused_all:
+            self.log.emit(
+                "Several files in a row were completely unavailable; "
+                "pausing the queue (check the server or the post, then resume)."
+            )
+            self.pause_all()
 
     def _on_failed(self, message):
         if self.sender() is not self.job:

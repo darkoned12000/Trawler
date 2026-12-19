@@ -323,5 +323,37 @@ class SfvTests(unittest.TestCase):
             self.assertIn("bad.bin", summary)
 
 
+class RecoverySelectionTests(unittest.TestCase):
+    def test_needed_recovery_blocks_reads_par2_output(self):
+        self.assertEqual(
+            postproc.needed_recovery_blocks("You need 14 more recovery blocks to be able to repair."),
+            14,
+        )
+        self.assertEqual(
+            postproc.needed_recovery_blocks("You need 1 more recovery block."), 1
+        )
+        self.assertEqual(postproc.needed_recovery_blocks("Repair is not possible."), 0)
+
+    def test_select_recovery_volumes_takes_the_smallest_covering_subset(self):
+        files = [
+            {"name": "set.vol00+50.par2"},
+            {"name": "set.vol50+10.par2"},
+            {"name": "set.vol60+1.par2"},
+            {"name": "set.vol61+40.par2"},
+        ]
+        chosen, remaining = postproc.select_recovery_volumes(files, 11)
+        self.assertEqual(
+            [entry["name"] for entry in chosen],
+            ["set.vol60+1.par2", "set.vol50+10.par2"],
+        )
+        self.assertEqual(len(remaining), 2)
+
+    def test_select_recovery_volumes_keeps_unparsed_files(self):
+        files = [{"name": "set.vol00+5.par2"}, {"name": "mystery.par2"}]
+        chosen, remaining = postproc.select_recovery_volumes(files, 3)
+        self.assertEqual([entry["name"] for entry in chosen], ["set.vol00+5.par2"])
+        self.assertEqual([entry["name"] for entry in remaining], ["mystery.par2"])
+
+
 if __name__ == "__main__":
     unittest.main()

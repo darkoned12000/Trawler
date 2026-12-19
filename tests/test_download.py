@@ -31,6 +31,12 @@ def article(message_id, body_bytes, subject="post", encoding="8bit"):
 
 
 class DownloadJobTests(QtTestCase):
+    def test_give_up_on_a_completely_missing_file(self):
+        give_up = jobs.DownloadJob._give_up_on_file
+        self.assertTrue(give_up(0, 8, 21))
+        self.assertFalse(give_up(10, 8, 21))  # something arrived
+        self.assertFalse(give_up(0, 7, 21))   # not enough yet
+        self.assertTrue(give_up(0, 3, 3))    # small file exhausted
     def config(self, server):
         return {
             "host": "127.0.0.1", "port": server.port, "ssl": False,

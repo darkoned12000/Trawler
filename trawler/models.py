@@ -2,6 +2,7 @@
 import re
 import time
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import (
     QAbstractItemModel,
@@ -14,7 +15,13 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont
 
 from .learning import help_text
-from .parsing import common_title, file_category, group_category, parse_subject
+from .parsing import (
+    collection_base,
+    common_title,
+    file_category,
+    group_category,
+    parse_subject,
+)
 from .utils import (
     date_with_age,
     display_header_date,
@@ -749,41 +756,122 @@ class PostTreeModel(QAbstractItemModel):
                 self._assign_rows(node.children)
 
 
-class QueueModel(QAbstractTableModel):
-    """Rows for the Downloads tab, backed by the queue manager's items."""
+class QueueNode:
+    """A row in the download queue tree: a batch (release) or one file."""
+    __slots__ = ("batch", "item", "children", "parent", "row")
+
+    def __init__(self, batch="", item=None):
+        self.batch = batch
+        self.item = item
+        self.children = []
+        self.parent = None
+        self.row = 0
+
+
+class QueueModel(QAbstractItemModel):
+    """Release/batch rows that expand into the queued files."""
+
     HEADERS = ["Name", "Size", "Progress", "Speed", "ETA", "Status", "Server"]
     MIME_TYPE = "application/x-trawler-queue-row"
-    rows_reordered = Signal(int, int)   # source row, target row
+    rows_reordered = Signal(int, int)   # source flat index, target flat index
 
     def __init__(self):
         super().__init__()
-        self._items = []
+        self._roots = []
+        self._items = []          # flat list, in queue order
+        self._postprocess_active = ""
 
+    # -- population --------------------------------------------------------
     def set_items(self, items):
         self.beginResetModel()
         self._items = list(items)
+        batches = {}
+        for position, item in enumerate(self._items):
+            key = item.get("batch") or f"item-{item.get('id', position)}"
+            root = batches.get(key)
+            if root is None:
+                root = QueueNode(batch=key)
+                batches[key] = root
+            child = QueueNode(item=item)
+            child.parent = root
+            root.children.append(child)
+        self._roots = list(batches.values())
+        for row, root in enumerate(self._roots):
+            root.row = row
+            for child_row, child in enumerate(root.children):
+                child.row = child_row
         self.endResetModel()
 
-    def refresh(self):
-        if self._items:
-            self.dataChanged.emit(
-                self.index(0, 0), self.index(len(self._items) - 1, len(self.HEADERS) - 1)
-            )
+    def set_postprocess_active(self, batch):
+        self._postprocess_active = batch or ""
+        self.refresh()
+
+    def item_count(self):
+        return len(self._items)
 
     def item_at(self, row):
         return self._items[row]
 
+    def node_at(self, index):
+        return index.internalPointer() if index.isValid() else None
+
+    def selected_items(self, indexes):
+        """Every item a selection covers (a batch row means all its files)."""
+        items, seen = [], set()
+        for index in indexes:
+            node = self.node_at(index)
+            if node is None:
+                continue
+            leaves = [node] if node.item is not None else node.children
+            for leaf in leaves:
+                if id(leaf.item) not in seen:
+                    seen.add(id(leaf.item))
+                    items.append(leaf.item)
+        return items
+
+    def refresh(self):
+        if self._roots:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self._roots) - 1, len(self.HEADERS) - 1),
+            )
+
+    # -- QAbstractItemModel ------------------------------------------------
     def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self._items)
+        if parent.column() > 0:
+            return 0
+        node = parent.internalPointer() if parent.isValid() else None
+        if node is None:
+            return len(self._roots)
+        return len(node.children)
 
     def columnCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.HEADERS)
+        return len(self.HEADERS)
+
+    def index(self, row, column, parent=QModelIndex()):
+        if not self.hasIndex(row, column, parent):
+            return QModelIndex()
+        parent_node = parent.internalPointer() if parent.isValid() else None
+        siblings = self._roots if parent_node is None else parent_node.children
+        return self.createIndex(row, column, siblings[row])
+
+    def parent(self, index):
+        if not index.isValid():
+            return QModelIndex()
+        root = index.internalPointer().parent
+        if root is None:
+            return QModelIndex()
+        return self.createIndex(root.row, 0, root)
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
             return None
-        item = self._items[index.row()]
-        column = index.column()
+        node = index.internalPointer()
+        if node.item is None:
+            return self._batch_data(node, index.column(), role)
+        return self._item_data(node.item, index.column(), role)
+
+    def _item_data(self, item, column, role):
         if role == Qt.DisplayRole:
             if column == 0:
                 return item["name"]
@@ -836,6 +924,73 @@ class QueueModel(QAbstractTableModel):
             return item.get("error") or item.get("temp_path") or item["name"]
         return None
 
+    def _batch_label(self, node):
+        first = node.children[0].item
+        folder = Path(first.get("final_dir") or "").name
+        label = folder or collection_base(first["name"]) or first["name"]
+        return f"{label}  ·  {len(node.children)} file(s)"
+
+    def _batch_status(self, node):
+        statuses = {child.item["status"] for child in node.children}
+        if node.batch == self._postprocess_active:
+            return "Post-processing"
+        if "downloading" in statuses:
+            return "Downloading"
+        if "queued" in statuses:
+            return "Queued"
+        if statuses == {"paused"}:
+            return "Paused"
+        if statuses <= {"completed"}:
+            return "Completed"
+        if statuses <= {"failed"}:
+            return "Failed"
+        return "Mixed"
+
+    def _batch_data(self, node, column, role):
+        items = [child.item for child in node.children]
+        total = sum(item["total_bytes"] for item in items)
+        done = sum(item.get("progress_bytes", item["done_bytes"]) for item in items)
+        parts = sum(item["done_parts"] for item in items)
+        expected = sum(item["expected_parts"] for item in items)
+        speed = sum(item.get("speed") or 0 for item in items)
+        if total:
+            percent = min(100, round(100 * done / total))
+        else:
+            percent = min(100, round(100 * parts / expected)) if expected else 0
+        status = self._batch_status(node)
+        if role == Qt.DisplayRole:
+            if column == 0:
+                return self._batch_label(node)
+            if column == 1:
+                return human_size(total)
+            if column == 2:
+                return f"{percent}% ({parts:,}/{expected:,})"
+            if column == 3:
+                return format_speed(speed) if speed else "—"
+            if column == 4:
+                return format_duration(int((total - done) / speed) if speed else 0)
+            if column == 5:
+                return status
+            if column == 6:
+                servers = {item["server"] for item in items}
+                return servers.pop() if len(servers) == 1 else f"{len(servers)} servers"
+        if role == Qt.TextAlignmentRole and column in (1, 2, 3, 4):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.FontRole and column == 0:
+            font = QFont()
+            font.setBold(True)
+            return font
+        if role == Qt.ForegroundRole and column == 5:
+            return {
+                "Downloading": QColor("#3f9b55"),
+                "Failed": QColor("#c0392b"),
+                "Paused": QColor("#8a8f98"),
+                "Completed": QColor("#2c7fb8"),
+            }.get(status)
+        if role == Qt.ToolTipRole:
+            return f"{len(items)} file(s) · {status}"
+        return None
+
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation != Qt.Horizontal:
             return None
@@ -846,11 +1001,22 @@ class QueueModel(QAbstractTableModel):
         return None
 
     # -- drag to reorder ---------------------------------------------------
+    def _flat_index(self, item):
+        for index, entry in enumerate(self._items):
+            if entry is item or (
+                item.get("id") is not None and entry.get("id") == item.get("id")
+            ):
+                return index
+        return -1
+
     def flags(self, index):
         base = super().flags(index)
-        if index.isValid():
-            return base | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
-        return base | Qt.ItemIsDropEnabled
+        if not index.isValid():
+            return base | Qt.ItemIsDropEnabled
+        node = index.internalPointer()
+        if node.item is None:
+            return base | Qt.ItemIsDropEnabled
+        return base | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
 
     def supportedDropActions(self):
         return Qt.MoveAction
@@ -860,7 +1026,10 @@ class QueueModel(QAbstractTableModel):
 
     def mimeData(self, indexes):
         mime = QMimeData()
-        rows = sorted({index.row() for index in indexes})
+        rows = sorted({
+            self._flat_index(index.internalPointer().item)
+            for index in indexes if index.internalPointer().item is not None
+        })
         if rows:
             mime.setData(self.MIME_TYPE, str(rows[0]).encode())
         return mime
@@ -871,7 +1040,13 @@ class QueueModel(QAbstractTableModel):
         if not data.hasFormat(self.MIME_TYPE):
             return False
         source = int(bytes(data.data(self.MIME_TYPE)).decode())
-        target = row if row != -1 else self.rowCount()
+        node = parent.internalPointer() if parent.isValid() else None
+        if node is not None and node.item is not None:
+            target = self._flat_index(node.item)
+        elif node is not None and node.children and row >= 0:
+            target = self._flat_index(node.children[min(row, len(node.children) - 1)].item)
+        else:
+            target = row if row >= 0 else len(self._items)
         if target > source:
             target -= 1
         self.rows_reordered.emit(source, target)

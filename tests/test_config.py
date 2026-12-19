@@ -69,6 +69,14 @@ class ConfigTests(DatabaseTestCase):
         self.assertEqual(backend.data, {})
 
 
+    def test_primary_server_skips_block_accounts(self):
+        cfg = {"servers": [
+            {"name": "Block", "host": "b", "priority": 0, "block": True},
+            {"name": "Main", "host": "m", "priority": 1},
+        ]}
+        self.assertEqual(config.primary_server(cfg)["name"], "Main")
+
+
 class LegacyMigrationTests(DatabaseTestCase):
     def test_nested_passwords_are_scrubbed(self):
         config.save_config({

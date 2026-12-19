@@ -40,6 +40,7 @@ from .db import (
     load_groups,
     load_server_stats,
     load_subscriptions,
+    prune_old_headers,
     search_index_needed,
     server_key,
     set_subscription,
@@ -192,6 +193,7 @@ class MainWindow(
         self.queue_manager.speeds_changed.connect(self._update_speed_display)
         self.downloads_tab.queue_changed.connect(self._refresh_queue_strip)
         self.downloads_tab.queue_activated.connect(self._show_queue_panel)
+        self.queue_manager.server_usage.connect(self._apply_block_usage)
         self.history_tab = HistoryView(
             self.config, self._server_key, self._setup_columns, self
         )
@@ -214,6 +216,7 @@ class MainWindow(
         self._bandwidth_timer.start()
         self._watch_timer.start()
         self._start_automation()
+        self._prune_cached_headers()
         if search_index_needed():
             self._start_search_index()
 
@@ -644,6 +647,48 @@ class MainWindow(
         self._bandwidth_tick()
         self._restart_automation()
         self._load_group_cache()
+
+    def _prune_cached_headers(self):
+        """Drop cached headers past the retention setting (bookmarks kept)."""
+        days = int(self.config.get("header_retention_days", 0) or 0)
+        if days <= 0:
+            return
+        self._run_background(
+            lambda: prune_old_headers(days),
+            lambda removed: self._headers_pruned(removed, days),
+            self._log,
+        )
+
+    def _headers_pruned(self, removed, days):
+        if not removed:
+            return
+        self._log(f"Pruned {removed:,} cached header(s) older than {days} day(s).")
+        if self.current_group:
+            self._reload_posts_async()
+
+    def _apply_block_usage(self, usage):
+        """Deduct fill-server traffic from the block account balances."""
+        servers = config.server_entries(self.config)
+        changed = False
+        for entry in servers:
+            if not entry.get("block"):
+                continue
+            used = usage.get(config.server_label(entry), 0)
+            if not used:
+                continue
+            remaining = max(
+                0.0, float(entry.get("block_remaining_gb") or 0) - used / 1024 ** 3
+            )
+            entry["block_remaining_gb"] = round(remaining, 2)
+            changed = True
+            if remaining <= 0.5:
+                self._notify(
+                    "Block account nearly empty",
+                    f"{config.server_label(entry)}: {remaining:.2f} GB left",
+                )
+        if changed:
+            self.config["servers"] = servers
+            self._save_config()
 
     def _load_group_cache(self):
         primary = config.primary_server(self.config)

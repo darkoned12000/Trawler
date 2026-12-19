@@ -35,6 +35,24 @@ class HeaderProtocolTests(unittest.TestCase):
             ("<msg2@example.com>", True),
         ])
 
+    def test_body_many_pipelines_requests(self):
+        articles = sample_articles(2)
+        with FakeNNTPServer(handler_for(articles)) as server:
+            client = self.connect(server)
+            try:
+                results = list(client.body_many([
+                    "<msg1@example.com>", "<gone@example.com>", "<msg2@example.com>",
+                ]))
+            finally:
+                client.quit()
+        self.assertEqual(
+            [message_id for message_id, _body in results],
+            ["<msg1@example.com>", "<gone@example.com>", "<msg2@example.com>"],
+        )
+        self.assertIn(b"Body of post 1.", results[0][1])
+        self.assertIsNone(results[1][1])
+        self.assertIn(b"Body of post 2.", results[2][1])
+
     def test_header_compression_deflate(self):
         with FakeNNTPServer(handler_for(sample_articles(5)), compress="deflate") as server:
             client = self.connect(server)

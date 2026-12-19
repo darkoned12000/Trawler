@@ -151,6 +151,32 @@ class HeaderCacheTests(DatabaseTestCase):
         self.assertEqual(header["group_name"], "alt.other")
         self.assertEqual((header["tag"], header["note"]), ("", ""))
 
+    def test_find_header_by_message_id(self):
+        db.save_header_chunk(self.key, "g", [
+            nntp.header_record(1, "S", "a@b", "Mon, 07 Dec 2026 10:00:00 +0000",
+                               "<m1@example.com>", "", 10, 1),
+        ], 1)
+        self.assertEqual(db.find_header_by_message_id(self.key, "<m1@example.com>"), ("g", 1))
+        self.assertEqual(db.find_header_by_message_id(self.key, "m1@example.com"), ("g", 1))
+        self.assertIsNone(db.find_header_by_message_id(self.key, "<nope>"))
+
+    def test_prune_old_headers_spares_marked_posts(self):
+        now = time.time()
+        old = format_datetime(datetime.fromtimestamp(now - 400 * 86400, timezone.utc))
+        fresh = format_datetime(datetime.fromtimestamp(now - 3600, timezone.utc))
+        db.save_header_chunk(self.key, "g", [
+            nntp.header_record(1, "Old plain", "a@b", old, "<old>", "", 10, 1),
+            nntp.header_record(2, "Old bookmarked", "a@b", old, "<marked>", "", 10, 1),
+            nntp.header_record(3, "Old watched", "a@b", old, "<watched>", "", 10, 1),
+            nntp.header_record(4, "Fresh", "a@b", fresh, "<fresh>", "", 10, 1),
+        ], 4)
+        db.set_headers_mark(self.key, "g", [2], "bookmarked", True)
+        db.set_watched(self.key, "g", "<watched>")
+        self.assertEqual(db.prune_old_headers(30), 1)
+        rows, _total = db.load_group_headers(self.key, "g", 10)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(db.prune_old_headers(0), 0)
+
     def setUp(self):
         super().setUp()
         db.save_groups(self.key, [("alt.test", 10, "", "y", 10, 1)])

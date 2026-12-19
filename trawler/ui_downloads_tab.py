@@ -24,10 +24,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
-    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
+    QTreeView,
     QVBoxLayout,
     QWidget,
 )
@@ -52,7 +52,11 @@ from .models import (
     QueueModel,
     download_rank,
 )
-from .postproc import PostProcessJob
+from .postproc import (
+    PostProcessJob,
+    needed_recovery_blocks,
+    select_recovery_volumes,
+)
 from .queue import PRIORITY_LEVELS
 from .ui_widgets import (
     ProgressDelegate,
@@ -142,7 +146,7 @@ class DownloadsView(QWidget):
             self._import_parsed(files, Path(path).name)
 
     def import_nzb(self, source, label=None, batch=None, extra_password="",
-                   category="", http_headers=None):
+                   category="", http_headers=None, start_after=0):
         """Queue the files described by an NZB (path, bytes, stream or nzblnk URI).
 
         Returns how many files were added, 0 when everything was a duplicate,
@@ -164,7 +168,9 @@ class DownloadsView(QWidget):
             for entry in files:
                 if not entry.get("password"):
                     entry["password"] = extra_password
-        return self._import_parsed(files, label, batch, category=category)
+        return self._import_parsed(
+            files, label, batch, category=category, start_after=start_after
+        )
 
     def open_nzblnk(self, uri):
         """Start a search for an nzblnk:// link (header, title, optional password)."""
@@ -192,7 +198,7 @@ class DownloadsView(QWidget):
         password, self._nzblnk_password = self._nzblnk_password, ""
         return password
 
-    def _import_parsed(self, files, label, batch=None, category=""):
+    def _import_parsed(self, files, label, batch=None, category="", start_after=0):
         if not files:
             self._log(f"NZB {label} contained no downloadable files.")
             return -1
@@ -251,7 +257,7 @@ class DownloadsView(QWidget):
                 "files": recovery, "group": group, "dir": target_dir,
             }
         added = self.queue_manager.enqueue(
-            essential, group, target_dir, batch=batch
+            essential, group, target_dir, batch=batch, start_after=start_after
         ) if essential else 0
         if not added:
             self._recovery_holds.pop(batch, None)
@@ -492,13 +498,26 @@ class DownloadsView(QWidget):
         )
         held = self._recovery_holds.pop(self._postprocess_batch, None)
         if held and repair_failed:
-            self._log(
-                "Repair needs more recovery data; downloading the remaining PAR2 volumes…"
-            )
-            self.queue_manager.enqueue(
-                held["files"], held["group"],
-                held.get("dir") or self._download_dir(held["group"]),
-            )
+            needed = needed_recovery_blocks(summary)
+            if needed:
+                chosen, remaining = select_recovery_volumes(held["files"], needed)
+            else:
+                chosen, remaining = held["files"], []
+            target = held.get("dir") or self._download_dir(held["group"])
+            if chosen:
+                self._log(
+                    f"Repair needs {needed or 'more'} recovery block(s); downloading "
+                    f"{len(chosen)} of {len(held['files'])} held PAR2 volume(s)…"
+                )
+                batch = uuid.uuid4().hex[:12]
+                added = self.queue_manager.enqueue(
+                    chosen, held["group"], target, batch=batch
+                )
+                if added and remaining:
+                    # Keep the rest for a second attempt if this is not enough.
+                    self._recovery_holds[batch] = {
+                        "files": remaining, "group": held["group"], "dir": target,
+                    }
         hints = []
         for line in summary.splitlines():
             self._log(f"Post-processing: {line}")
@@ -592,13 +611,16 @@ class DownloadsView(QWidget):
         layout.addLayout(limit_row)
 
         self.queue_model = QueueModel()
-        self.queue_table = QTableView()
+        self.queue_table = QTreeView()
         self.queue_table.setModel(self.queue_model)
-        self.queue_table.setSelectionBehavior(QTableView.SelectRows)
-        self.queue_table.setSelectionMode(QTableView.ExtendedSelection)
-        self.queue_table.setEditTriggers(QTableView.NoEditTriggers)
+        self.queue_table.setRootIsDecorated(True)
+        self.queue_table.setUniformRowHeights(True)
+        self.queue_table.setAllColumnsShowFocus(True)
+        self.queue_table.setSelectionBehavior(QTreeView.SelectRows)
+        self.queue_table.setSelectionMode(QTreeView.ExtendedSelection)
+        self.queue_table.setEditTriggers(QTreeView.NoEditTriggers)
         self.queue_table.setAlternatingRowColors(True)
-        self.queue_table.verticalHeader().hide()
+        self.queue_model.modelReset.connect(self.queue_table.expandAll)
         self.queue_table.setAccessibleName("Download queue")
         self.queue_table.setDragDropMode(QAbstractItemView.InternalMove)
         self.queue_table.setDragDropOverwriteMode(False)
@@ -732,7 +754,7 @@ class DownloadsView(QWidget):
 
     def _selected_queue_items(self):
         indexes = self.queue_table.selectionModel().selectedRows()
-        return [self.queue_model.item_at(index.row()) for index in indexes]
+        return self.queue_model.selected_items(indexes)
 
     def _selected_queue_item(self):
         items = self._selected_queue_items()
@@ -800,15 +822,14 @@ class DownloadsView(QWidget):
             self.queue_manager.move_item(item["id"], delta)
 
     def _toggle_selected_queue_item(self, _index):
-        item = self._selected_queue_item()
-        if item is None:
-            return
-        if item["status"] == "downloading":
-            self.queue_manager.pause_item(item["id"])
-        elif item["status"] == "paused":
-            self.queue_manager.resume_item(item["id"])
+        for item in self._selected_queue_items():
+            if item["status"] == "downloading":
+                self.queue_manager.pause_item(item["id"])
+            elif item["status"] == "paused":
+                self.queue_manager.resume_item(item["id"])
 
     def _refresh_queue_view(self):
+        self.queue_model.set_postprocess_active(getattr(self, "_postprocess_batch", ""))
         self.queue_model.set_items(self.queue_manager.items)
         self.queue_changed.emit()
         if hasattr(self, "server_table"):
