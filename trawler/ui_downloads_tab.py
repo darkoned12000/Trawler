@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import bandwidth, config, nzb
+from . import bandwidth, config, db, nzb
 from .db import (
     add_bandwidth_usage,
     load_bandwidth_usage,
@@ -54,6 +54,7 @@ from .dialogs import (
     StartAfterDialog,
 )
 from .jobs import (
+    AvailabilityJob,
     WebhookJob,
 )
 from .models import (
@@ -125,6 +126,10 @@ class DownloadsView(QWidget):
         self._quota_warned = set()
         self._quota_paused_month = ""
         self._watch_job = None
+        self._preflight_job = None
+        self._preflight_batch = ""
+        self._preflight_sizes = {}
+        self._preflight_recovery_bytes = 0
         self._sleep_inhibitor = SleepInhibitor(self)
         self._play_item = 0
         self._play_player = ""
@@ -272,9 +277,16 @@ class DownloadsView(QWidget):
             self._recovery_holds[batch] = {
                 "files": recovery, "group": group, "dir": target_dir,
             }
+        preflight = bool(self.config.get("nzb_preflight", True))
+        recovery_bytes = sum(
+            int(part.get("bytes") or 0) for file in recovery for part in file["parts"]
+        )
         added = self.queue_manager.enqueue(
-            essential, group, target_dir, batch=batch, start_after=start_after
+            essential, group, target_dir, batch=batch, start_after=start_after,
+            hold=preflight,
         ) if essential else 0
+        if added and preflight:
+            self._start_preflight(batch, recovery_bytes)
         if not added:
             self._recovery_holds.pop(batch, None)
         self._log(
@@ -325,6 +337,90 @@ class DownloadsView(QWidget):
             return entries
 
         self._watch_job = self._run_background(scan, self._watch_folder_ready)
+
+    PREFLIGHT_MAX = 5000
+
+    @staticmethod
+    def preflight_verdict(missing_count, missing_bytes, recovery_bytes):
+        """complete / repairable / risky, from what the check found."""
+        if not missing_count:
+            return "complete"
+        return "repairable" if recovery_bytes >= missing_bytes else "risky"
+
+    def _start_preflight(self, batch, recovery_bytes):
+        """Check a freshly imported batch before it starts downloading."""
+        if self._preflight_job is not None and self._preflight_job.isRunning():
+            self._resume_preflight(batch)
+            return
+        sizes = {}
+        for item in self.queue_manager.items:
+            if item.get("batch") != batch:
+                continue
+            for _article, message_id, _number, nbytes, _status in db.queue_parts(item["id"]):
+                sizes[message_id] = int(nbytes or 0)
+        if not sizes:
+            self._resume_preflight(batch)
+            return
+        ids = list(sizes)[:self.PREFLIGHT_MAX]
+        self._preflight_batch = batch
+        self._preflight_sizes = sizes
+        self._preflight_recovery_bytes = recovery_bytes
+        self._log(f"Pre-flight: checking {len(ids):,} part(s) before downloading…")
+        self._preflight_job = AvailabilityJob(dict(self.config), ids, self)
+        self._preflight_job.finished_ok.connect(self._preflight_done)
+        self._preflight_job.failed.connect(self._preflight_failed)
+        self._preflight_job.cancelled.connect(self._preflight_failed)
+        self._preflight_job.start()
+
+    def _preflight_done(self, available, checked, missing):
+        batch = self._preflight_batch
+        sizes = self._preflight_sizes
+        recovery = self._preflight_recovery_bytes
+        missing_bytes = sum(sizes.get(message_id, 0) for message_id in missing)
+        verdict = self.preflight_verdict(len(missing), missing_bytes, recovery)
+        if verdict == "complete":
+            self._log(f"Pre-flight: all {checked:,} checked part(s) are available.")
+            self._resume_preflight(batch)
+        elif verdict == "repairable":
+            self._log(
+                f"Pre-flight: {len(missing):,} part(s) missing ({human_size(missing_bytes)}), "
+                f"PAR2 recovery covers {human_size(recovery)} - repair should work."
+            )
+            self._resume_preflight(batch)
+        else:
+            answer = QMessageBox.question(
+                self, "Pre-flight check",
+                f"This release is missing {len(missing):,} of {checked:,} checked "
+                f"part(s) ({human_size(missing_bytes)}), but its PAR2 recovery covers "
+                f"only {human_size(recovery)}.\n\nDownload it anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer == QMessageBox.Yes:
+                self._resume_preflight(batch)
+            else:
+                self._drop_preflight(batch)
+
+    def _preflight_failed(self, message):
+        self._log(f"Pre-flight check failed: {message}")
+        self._resume_preflight(self._preflight_batch)
+
+    def _resume_preflight(self, batch):
+        for item in [
+            entry for entry in self.queue_manager.items
+            if entry.get("batch") == batch
+        ]:
+            if item["status"] == "paused" and item.get("pause_kind") == "preflight":
+                self.queue_manager.resume_item(item["id"])
+
+    def _drop_preflight(self, batch):
+        for item in [
+            entry for entry in self.queue_manager.items
+            if entry.get("batch") == batch
+        ]:
+            if item["status"] == "paused" and item.get("pause_kind") == "preflight":
+                self.queue_manager.remove_item(item["id"])
+        self._log("Pre-flight: dropped the release (missing parts exceed its recovery data).")
 
     def _watch_folder_ready(self, entries):
         folder = (self.config.get("nzb_watch_folder") or "").strip()

@@ -36,6 +36,7 @@ from .db import (
     watched_ids,
 )
 from .dialogs import (
+    FindAlternativeDialog,
     JunkRulesDialog,
     PosterDialog,
 )
@@ -708,6 +709,19 @@ class PostsPanelMixin:
         else:
             self._clear_preview("Multipart posts cannot be previewed as text.")
 
+    def _find_alternative(self, node):
+        """Search indexers for another copy and let the user check its health."""
+        metadata = release_metadata(node.name)
+        query = metadata.get("title") or node.name
+        if metadata.get("year"):
+            query += f" {metadata['year']}"
+        dialog = FindAlternativeDialog(self.config, query, self)
+        dialog.import_requested.connect(
+            lambda data, label: self.import_nzb(data, label=label)
+        )
+        dialog.exec()
+        dialog.deleteLater()
+
     def _show_poster_profile(self, node):
         parts = node.all_parts
         author = parts[0]["author"] if parts else node.author_label
@@ -800,6 +814,8 @@ class PostsPanelMixin:
         manage.triggered.connect(self._edit_junk_rules)
         poster = menu.addAction(self.tr("Poster profile…"))
         poster.triggered.connect(lambda: self._show_poster_profile(node))
+        alternative = menu.addAction(self.tr("Find alternative…"))
+        alternative.triggered.connect(lambda: self._find_alternative(node))
         copy_summary = menu.addAction(self.tr("Copy post summary"))
         copy_summary.triggered.connect(lambda: self._copy_summary(node))
         save_summary = menu.addAction(self.tr("Save summary as JSON…"))

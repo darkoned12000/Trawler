@@ -1,5 +1,6 @@
 """NNTP protocol handling for header retrieval."""
 import unittest
+from unittest.mock import patch
 
 from tests.nntp_server import (
     FakeNNTPServer,
@@ -52,6 +53,23 @@ class HeaderProtocolTests(unittest.TestCase):
         self.assertIn(b"Body of post 1.", results[0][1])
         self.assertIsNone(results[1][1])
         self.assertIn(b"Body of post 2.", results[2][1])
+
+    def test_stat_many_windows_large_request_sets(self):
+        articles = sample_articles(3)
+        with FakeNNTPServer(handler_for(articles)) as server:
+            client = self.connect(server)
+            try:
+                with patch.object(nntp, "STAT_WINDOW", 2):
+                    results = list(client.stat_many([
+                        "<msg1@example.com>", "<msg2@example.com>", "<msg3@example.com>",
+                    ]))
+            finally:
+                client.quit()
+        self.assertEqual(results, [
+            ("<msg1@example.com>", True),
+            ("<msg2@example.com>", True),
+            ("<msg3@example.com>", True),
+        ])
 
     def test_header_compression_deflate(self):
         with FakeNNTPServer(handler_for(sample_articles(5)), compress="deflate") as server:

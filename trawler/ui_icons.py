@@ -3,7 +3,7 @@
 Icons are cached per (name, colour), so models and delegates can ask for one
 on every paint without paying for the drawing again.
 """
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 
 
@@ -133,11 +133,19 @@ def _learn(painter, size):
     painter.drawLine(QPointF(size * 0.5, size * 0.25), QPointF(size * 0.5, size * 0.82))
 
 
+def _theme(painter, size):
+    rect = QRectF(size * 0.2, size * 0.2, size * 0.6, size * 0.6)
+    painter.drawEllipse(rect)
+    painter.setBrush(painter.pen().color())
+    painter.drawChord(rect, 90 * 16, -180 * 16)  # the right half is filled
+
+
 DRAWERS = {
     "play": _play, "pause": _pause, "retry": _retry, "remove": _remove,
     "schedule": _schedule, "folder": _folder, "video": _video, "audio": _audio,
     "archive": _archive, "image": _image, "text": _text, "par2": _par2,
     "browse": _browse, "downloads": _downloads, "history": _history, "learn": _learn,
+    "theme": _theme,
 }
 
 # File categories (parsing.file_category) to icon names.

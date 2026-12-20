@@ -9,7 +9,6 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
-    QFontDatabase,
     QGuiApplication,
     QKeySequence,
     QShortcut,
@@ -76,6 +75,7 @@ from .parsing import (
     collection_base,
     parse_subject,
 )
+from .ui_theme import mono_font
 from .ui_widgets import (
     EmptyStateCard,
     HealthDelegate,
@@ -212,9 +212,7 @@ class BrowseTabMixin:
         self.log_box.document().setMaximumBlockCount(500)
         self.log_box.setPlaceholderText(self.tr("Connection and download messages appear here."))
         self.log_box.setToolTip(self.tr("Select text and press Ctrl+C, or use 'Copy all'."))
-        log_font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-        log_font.setPointSize(9)
-        self.log_box.setFont(log_font)
+        self.log_box.setFont(mono_font(self.config, 9))
         # Show 15 lines without scrolling (the old 160 px cap showed ~9).
         self.log_box.setMinimumHeight(self.log_box.fontMetrics().lineSpacing() * 4 + 12)
         drawer_layout.addWidget(self.log_box)
@@ -297,6 +295,9 @@ class BrowseTabMixin:
         )
         self.queue_file_btn.clicked.connect(self._queue_manifest_file)
         self.check_availability_btn.clicked.connect(self._check_selected_availability)
+        self.check_all_availability_btn.clicked.connect(
+            lambda: self._check_selected_availability(full=True)
+        )
         self.post_send_btn.clicked.connect(self._send_post_from_tab)
         self.post_clear_btn.clicked.connect(self.post_composer.clear)
         self.post_history_btn.clicked.connect(self._open_posted_articles)
@@ -1022,6 +1023,11 @@ class BrowseTabMixin:
         availability_layout.addWidget(self.availability_body)
         self.check_availability_btn = QPushButton(self.tr("Check availability now"))
         availability_layout.addWidget(self.check_availability_btn)
+        self.check_all_availability_btn = QPushButton(self.tr("Check all parts"))
+        self.check_all_availability_btn.setToolTip(
+            self.tr("Check every part on the server, not just a sample")
+        )
+        availability_layout.addWidget(self.check_all_availability_btn)
         availability_layout.addStretch(1)
         self.detail_tabs.addTab(self.availability_page, self.tr("Availability"))
 

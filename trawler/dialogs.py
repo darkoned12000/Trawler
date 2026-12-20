@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFontComboBox,
     QFormLayout,
     QFrame,
     QGroupBox,
@@ -49,6 +50,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as app_config
+from . import ui_theme
 from .automation import WEEKDAYS
 from .db import (
     cached_header_counts,
@@ -68,12 +70,21 @@ from .db import (
 from .desktop import register as register_desktop_handler
 from .indexers import CATEGORIES as INDEXER_CATEGORIES
 from .indexers import NewznabClient
-from .jobs import AvailabilityJob, IndexerTestJob, PortScanJob, PostJob, ServerJob
+from .jobs import (
+    AvailabilityJob,
+    IndexerFetchJob,
+    IndexerSearchJob,
+    IndexerTestJob,
+    PortScanJob,
+    PostJob,
+    ServerJob,
+)
 from .models import FILE_TYPE_FILTERS, PosterModel
+from .nzb import parse_nzb
 from .parsing import group_category, group_type
 from .posting import build_cancel_article
 from .postproc import find_tool
-from .utils import format_speed, human_size, redact_secrets
+from .utils import date_with_age, format_speed, human_size, redact_secrets
 
 
 def _eye_icon(colour):
@@ -289,6 +300,23 @@ class ServerSettingsDialog(QDialog):
         self.inhibit_sleep = QCheckBox("Keep the computer awake while downloading")
         self.inhibit_sleep.setChecked(bool(self.config.get("inhibit_sleep", True)))
         downloads_form.addRow("", self.inhibit_sleep)
+        self.nzb_preflight = QCheckBox("Check NZB availability before downloading")
+        self.nzb_preflight.setToolTip(
+            "Hold an imported NZB until its parts were checked against the server"
+        )
+        self.nzb_preflight.setChecked(bool(self.config.get("nzb_preflight", True)))
+        downloads_form.addRow("", self.nzb_preflight)
+        self.auto_retry_minutes = QSpinBox()
+        self.auto_retry_minutes.setRange(0, 1440)
+        self.auto_retry_minutes.setSuffix(" min")
+        self.auto_retry_minutes.setSpecialValueText("No retry")
+        self.auto_retry_minutes.setValue(int(self.config.get("auto_retry_minutes", 10)))
+        downloads_form.addRow("Retry failed downloads after", self.auto_retry_minutes)
+        self.auto_retry_limit = QSpinBox()
+        self.auto_retry_limit.setRange(0, 20)
+        self.auto_retry_limit.setSuffix(" attempts")
+        self.auto_retry_limit.setValue(int(self.config.get("auto_retry_limit", 2)))
+        downloads_form.addRow("Retry limit", self.auto_retry_limit)
         self.min_post_age = QSpinBox()
         self.min_post_age.setRange(0, 24 * 60)
         self.min_post_age.setSuffix(" min")
@@ -376,6 +404,11 @@ class ServerSettingsDialog(QDialog):
         self.delete_after_extract = QCheckBox("Delete archives and PAR2 files after successful extraction")
         self.delete_after_extract.setChecked(bool(self.config.get("delete_after_extract", False)))
         post_form.addRow("", self.par2_verify)
+        self.rar_recovery = QCheckBox(
+            "Try the RAR recovery record when PAR2 cannot repair"
+        )
+        self.rar_recovery.setChecked(bool(self.config.get("rar_recovery", True)))
+        post_form.addRow("", self.rar_recovery)
         post_form.addRow("", self.auto_extract)
         post_form.addRow("", self.delete_after_extract)
 
@@ -464,12 +497,60 @@ class ServerSettingsDialog(QDialog):
         appearance_page = QWidget()
         appearance_form = QFormLayout(appearance_page)
         self.theme = QComboBox()
-        self.theme.addItem("Follow system", "system")
-        self.theme.addItem("Light", "light")
-        self.theme.addItem("Dark", "dark")
+        for name, spec in ui_theme.THEMES.items():
+            self.theme.addItem(spec["label"], name)
         idx = self.theme.findData(theme)
         self.theme.setCurrentIndex(max(0, idx))
         appearance_form.addRow("Appearance", self.theme)
+
+        font_row = QWidget()
+        font_layout = QHBoxLayout(font_row)
+        font_layout.setContentsMargins(0, 0, 0, 0)
+        self.ui_font = QFontComboBox()
+        self.ui_font.setCurrentFont(QGuiApplication.font())
+        self.ui_font.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.ui_font.setMinimumContentsLength(12)
+        self.ui_font_size = QSpinBox()
+        self.ui_font_size.setRange(0, 32)
+        self.ui_font_size.setSpecialValueText("Default size")
+        self.ui_font_size.setValue(int(self.config.get("ui_font_size") or 0))
+        self.ui_font_check = QCheckBox("Use the system font")
+        family = self.config.get("ui_font_family") or ""
+        if family:
+            self.ui_font.setCurrentFont(QFont(family))
+        self.ui_font_check.setChecked(not family)
+        self.ui_font.setEnabled(bool(family))
+        self.ui_font_check.toggled.connect(self.ui_font.setDisabled)
+        font_layout.addWidget(self.ui_font, 1)
+        font_layout.addWidget(self.ui_font_size)
+        appearance_form.addRow("UI font", font_row)
+        appearance_form.addRow("", self.ui_font_check)
+
+        mono_row = QWidget()
+        mono_layout = QHBoxLayout(mono_row)
+        mono_layout.setContentsMargins(0, 0, 0, 0)
+        self.mono_font = QFontComboBox()
+        self.mono_font.setFontFilters(QFontComboBox.MonospacedFonts)
+        self.mono_font.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.mono_font.setMinimumContentsLength(12)
+        mono_family = self.config.get("mono_font_family") or ""
+        if mono_family:
+            self.mono_font.setCurrentFont(QFont(mono_family))
+        self.mono_font_check = QCheckBox("Use the default monospace font")
+        self.mono_font_check.setChecked(not mono_family)
+        self.mono_font.setEnabled(bool(mono_family))
+        self.mono_font_check.toggled.connect(self.mono_font.setDisabled)
+        mono_layout.addWidget(self.mono_font, 1)
+        appearance_form.addRow("Monospace font", mono_row)
+        appearance_form.addRow("", self.mono_font_check)
+
+        self.reset_fonts_btn = QPushButton("Reset fonts to defaults")
+        self.reset_fonts_btn.clicked.connect(self._reset_fonts)
+        appearance_form.addRow("", self.reset_fonts_btn)
         self.identities_btn = QPushButton("Posting identities…")
         self.register_handler_btn = QPushButton("Register .nzb / nzblnk handler")
         self.register_handler_btn.setToolTip(
@@ -542,7 +623,7 @@ class ServerSettingsDialog(QDialog):
         plugins_note.setObjectName("mutedHint")
         plugins_layout.addWidget(plugins_note)
         appearance_form.addRow(plugins_box)
-        note = QLabel("Theme changes apply immediately when you save these settings.")
+        note = QLabel("Theme and font changes apply immediately when you save these settings.")
         note.setWordWrap(True)
         appearance_form.addRow(note)
         self._add_section(self.tr("RSS Feeds"), self._build_rss_page())
@@ -590,6 +671,12 @@ class ServerSettingsDialog(QDialog):
     def _update_language_note(self, *_):
         changed = (self.language.currentData() or "") != self._language_baseline
         self.language_note.setVisible(changed)
+
+    def _reset_fonts(self):
+        """Back to the system font and the default monospace family."""
+        self.ui_font_check.setChecked(True)
+        self.mono_font_check.setChecked(True)
+        self.ui_font_size.setValue(0)
 
     def _track_changes(self):
         """Re-evaluate the dirty state whenever any control changes."""
@@ -1368,9 +1455,13 @@ class ServerSettingsDialog(QDialog):
             "sequential_download": self.sequential_download.isChecked(),
             "pause_on_battery": self.pause_on_battery.isChecked(),
             "inhibit_sleep": self.inhibit_sleep.isChecked(),
+            "nzb_preflight": self.nzb_preflight.isChecked(),
             "min_post_age_minutes": self.min_post_age.value(),
+            "auto_retry_minutes": self.auto_retry_minutes.value(),
+            "auto_retry_limit": self.auto_retry_limit.value(),
             "header_retention_days": self.header_retention.value(),
             "par2_verify": self.par2_verify.isChecked(),
+            "rar_recovery": self.rar_recovery.isChecked(),
             "auto_extract": self.auto_extract.isChecked(),
             "delete_after_extract": self.delete_after_extract.isChecked(),
             "category_folder": self.category_folder.text().strip(),
@@ -1394,6 +1485,15 @@ class ServerSettingsDialog(QDialog):
             "api_enabled": self.api_enabled.isChecked(),
             "api_port": self.api_port.value(),
             "theme": self.theme.currentData() or "system",
+            "ui_font_family": (
+                "" if self.ui_font_check.isChecked()
+                else self.ui_font.currentFont().family()
+            ),
+            "ui_font_size": self.ui_font_size.value(),
+            "mono_font_family": (
+                "" if self.mono_font_check.isChecked()
+                else self.mono_font.currentFont().family()
+            ),
             "language": self.language.currentData() or "",
             "posting_identities": [dict(identity) for identity in self.posting_identities],
             "notifications_enabled": self.notifications_enabled.isChecked(),
@@ -2990,6 +3090,187 @@ class PostComposer(QWidget):
             self.part_size.setValue(max(100, int(draft[7]) // 1024))
         self.create_par2.setChecked(bool(draft[8]))
         self.status.setText(f"Loaded draft {draft[1]!r}.")
+
+
+class FindAlternativeDialog(QDialog):
+    """Search indexers for another copy of a release and check its health."""
+
+    import_requested = Signal(bytes, str)   # NZB data, label
+
+    HEALTH_SAMPLE = 50
+
+    def __init__(self, config_data, query, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Find an intact alternative")
+        self.resize(860, 520)
+        self.config = config_data
+        self._results = []
+        self._nzb_data = b""
+        self._nzb_label = ""
+        self._search_job = None
+        self._fetch_job = None
+        self._health_job = None
+        layout = QVBoxLayout(self)
+        query_row = QHBoxLayout()
+        self.query = QLineEdit(query)
+        self.search_btn = QPushButton("Search")
+        query_row.addWidget(self.query, 1)
+        query_row.addWidget(self.search_btn)
+        layout.addLayout(query_row)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Title", "Indexer", "Size", "Age", "Health"])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for column in (1, 2, 3, 4):
+            self.table.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeToContents
+            )
+        layout.addWidget(self.table, 1)
+        self.status = QLabel("")
+        self.status.setObjectName("mutedHint")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        actions = QHBoxLayout()
+        self.check_btn = QPushButton("Fetch && check health")
+        self.queue_btn = QPushButton("Queue this NZB")
+        self.queue_btn.setEnabled(False)
+        actions.addWidget(self.check_btn)
+        actions.addWidget(self.queue_btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.search_btn.clicked.connect(self._search)
+        self.query.returnPressed.connect(self._search)
+        self.check_btn.clicked.connect(self._check_health)
+        self.queue_btn.clicked.connect(self._queue_selected)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+
+    # -- searching ---------------------------------------------------------
+    def _search(self):
+        query = self.query.text().strip()
+        indexers = self.config.get("indexers") or []
+        if not query:
+            self.status.setText("Enter what to search for.")
+            return
+        if not indexers:
+            self.status.setText("No indexers are configured (Settings → Indexers).")
+            return
+        if self._search_job is not None and self._search_job.isRunning():
+            return
+        self.status.setText(f"Searching {len(indexers)} indexer(s) for {query!r}…")
+        self.table.setRowCount(0)
+        self._search_job = IndexerSearchJob(indexers, query, "", self)
+        self._search_job.log.connect(self.status.setText)
+        self._search_job.results.connect(self._results_ready)
+        self._search_job.start()
+
+    def _results_ready(self, results):
+        self._results = list(results)
+        self.table.setRowCount(len(self._results))
+        for row, result in enumerate(self._results):
+            values = (
+                result.get("title", ""),
+                result.get("indexer", ""),
+                human_size(result.get("size", 0)),
+                date_with_age(result.get("pubdate", ""), result.get("timestamp", 0)),
+                "",
+            )
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(str(value)))
+        self.status.setText(
+            f"{len(self._results):,} alternative(s) found."
+            if self._results else "No alternatives found."
+        )
+
+    # -- health check ------------------------------------------------------
+    def _selected_result(self):
+        row = self.table.currentRow()
+        return self._results[row] if 0 <= row < len(self._results) else None
+
+    def _selection_changed(self):
+        self.queue_btn.setEnabled(bool(self._nzb_data))
+        self.nzb_ready()
+
+    def nzb_ready(self):
+        self.queue_btn.setEnabled(bool(self._nzb_data))
+
+    def _indexer_config(self, name):
+        for entry in self.config.get("indexers") or []:
+            if entry.get("name") == name:
+                return entry
+        return None
+
+    def _check_health(self):
+        result = self._selected_result()
+        if result is None:
+            return
+        if self._fetch_job is not None and self._fetch_job.isRunning():
+            return
+        indexer = self._indexer_config(result.get("indexer", ""))
+        if indexer is None or not result.get("nzb_url"):
+            self.status.setText("That result has no usable NZB link.")
+            return
+        self._nzb_data = b""
+        self._nzb_label = result.get("title", "")
+        self.queue_btn.setEnabled(False)
+        self.status.setText(f"Fetching the NZB of {self._nzb_label}…")
+        client = NewznabClient(indexer.get("name", ""), indexer.get("url", ""), indexer.get("api_key", ""))
+        self._fetch_job = IndexerFetchJob(client, result["nzb_url"], self)
+        self._fetch_job.succeeded.connect(self._health_from_nzb)
+        self._fetch_job.failed.connect(self.status.setText)
+        self._fetch_job.start()
+
+    def _health_from_nzb(self, data):
+        try:
+            files = parse_nzb(data, label=self._nzb_label)
+        except Exception as exc:
+            self.status.setText(f"Could not read that NZB: {exc}")
+            return
+        message_ids = [
+            segment["message_id"]
+            for entry in files for segment in entry["segments"]
+            if segment.get("message_id")
+        ][:self.HEALTH_SAMPLE]
+        if not message_ids:
+            self.status.setText("That NZB contains no segments.")
+            return
+        self._nzb_data = data
+        self.status.setText(f"Checking {len(message_ids)} part(s)…")
+        self._health_job = AvailabilityJob(dict(self.config), message_ids, self)
+        self._health_job.finished_ok.connect(self._health_done)
+        self._health_job.failed.connect(self.status.setText)
+        self._health_job.start()
+
+    def _health_done(self, available, checked, missing):
+        row = self.table.currentRow()
+        percent = round(100 * available / checked) if checked else 0
+        if 0 <= row < self.table.rowCount():
+            self.table.setItem(row, 4, QTableWidgetItem(f"{percent}%"))
+        self.status.setText(
+            f"{available}/{checked} sampled part(s) available ({percent}%). "
+            + ("Queue it if you want it." if self._nzb_data else "")
+        )
+        self.queue_btn.setEnabled(bool(self._nzb_data))
+
+    def _queue_selected(self):
+        if not self._nzb_data:
+            return
+        self.import_requested.emit(self._nzb_data, self._nzb_label)
+        self.accept()
+
+    def reject(self):
+        for job in (self._search_job, self._fetch_job, self._health_job):
+            if job is not None and job.isRunning():
+                QMessageBox.information(
+                    self, "Request in progress", "Wait for the indexer request to finish."
+                )
+                return
+        super().reject()
 
 
 class StartAfterDialog(QDialog):

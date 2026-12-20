@@ -30,7 +30,7 @@ QUALITY_RE = re.compile(
     r"10bit|hdr10?|dv|remux|proper|repack|extended|dts(?:-hd)?|ddp?)\b",
     re.I,
 )
-from .ui_theme import STATUS_COLOURS
+from .ui_theme import status_colours
 from .utils import (
     date_with_age,
     display_header_date,
@@ -40,6 +40,13 @@ from .utils import (
     normalize_message_id,
     parse_references,
 )
+
+
+def _theme_colours():
+    """Semantic status colours for the active theme (light/dark aware)."""
+    app = QGuiApplication.instance()
+    return status_colours(app.palette() if app else QPalette())
+
 
 GROUP_HEADER_HELP = {
     "Articles": "group_articles",
@@ -142,10 +149,11 @@ class GroupModel(QAbstractTableModel):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and index.column() == 3:
             # Posting permission at a glance: green, amber, red.
+            colours = _theme_colours()
             return {
-                "Allowed": QColor("#3f9b55"),
-                "Moderated": QColor("#c77d2f"),
-                "Read-only": QColor("#c0392b"),
+                "Allowed": QColor(colours["ok"]),
+                "Moderated": QColor(colours["warn"]),
+                "Read-only": QColor(colours["error"]),
             }.get(row[3])
         return None
 
@@ -260,7 +268,7 @@ class SubscriptionModel(QAbstractTableModel):
         if role == Qt.TextAlignmentRole and column == 2:
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and column == 0 and row[4]:
-            return QColor("#e0a800")
+            return QColor(_theme_colours()["warn"])
         if role == Qt.ToolTipRole:
             if column == 2:
                 return "New articles since you last opened this group"
@@ -628,10 +636,11 @@ class PostTreeModel(QAbstractItemModel):
         if role == Qt.TextAlignmentRole and column in (2, 3, 4):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and column == 0:
+            colours = _theme_colours()
             if node.seen:
-                return QColor(STATUS_COLOURS["muted"])
+                return QColor(colours["muted"])
             if node.completion < 100:
-                return QColor(STATUS_COLOURS["warn"])
+                return QColor(colours["warn"])
             return None  # complete and unread: default text, bold below
         if role == Qt.FontRole and column == 0 and (node.bookmarked or not node.seen):
             font = QFont()
@@ -934,17 +943,19 @@ class QueueModel(QAbstractItemModel):
         if role == Qt.TextAlignmentRole and column in (1, 2, 3, 4):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and column == 5:
+            colours = _theme_colours()
             return {
-                "downloading": QColor(STATUS_COLOURS["ok"]),
-                "failed": QColor(STATUS_COLOURS["error"]),
-                "paused": QColor(STATUS_COLOURS["muted"]),
-                "completed": QColor(STATUS_COLOURS["info"]),
+                "downloading": QColor(colours["ok"]),
+                "failed": QColor(colours["error"]),
+                "paused": QColor(colours["muted"]),
+                "completed": QColor(colours["info"]),
             }.get(item["status"])
         if role == Qt.ToolTipRole:
             reason = {
                 "global": "Paused by Pause all",
                 "user": "Paused by you",
                 "schedule": "Waiting for the download window",
+                "preflight": "Waiting for the pre-flight availability check",
             }.get(item.get("pause_kind") or "")
             start_after = int(item.get("start_after") or 0)
             if reason:
@@ -1013,11 +1024,12 @@ class QueueModel(QAbstractItemModel):
             font.setBold(True)
             return font
         if role == Qt.ForegroundRole and column == 5:
+            colours = _theme_colours()
             return {
-                "Downloading": QColor(STATUS_COLOURS["ok"]),
-                "Failed": QColor(STATUS_COLOURS["error"]),
-                "Paused": QColor(STATUS_COLOURS["muted"]),
-                "Completed": QColor(STATUS_COLOURS["info"]),
+                "Downloading": QColor(colours["ok"]),
+                "Failed": QColor(colours["error"]),
+                "Paused": QColor(colours["muted"]),
+                "Completed": QColor(colours["info"]),
             }.get(status)
         if role == Qt.ToolTipRole:
             return f"{len(items)} file(s) · {status}"
@@ -1133,10 +1145,11 @@ class HistoryModel(QAbstractTableModel):
         if role == Qt.TextAlignmentRole and column == 2:
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and column == 3:
+            colours = _theme_colours()
             return {
-                "completed": QColor("#3f9b55"),
-                "failed": QColor("#c0392b"),
-                "deleted": QColor("#8a8f98"),
+                "completed": QColor(colours["ok"]),
+                "failed": QColor(colours["error"]),
+                "deleted": QColor(colours["muted"]),
             }.get(row[self.STATUS])
         if role == Qt.ToolTipRole:
             return row[self.ERROR] or row[self.PATH]

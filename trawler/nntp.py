@@ -11,6 +11,10 @@ from . import bandwidth
 from .records import HeaderRecord
 from .utils import normalize_message_id, parse_header_date
 
+# STAT commands in flight per batch: enough to hide the round trip without
+# filling the socket buffers of a huge article set.
+STAT_WINDOW = 500
+
 
 class NNTPError(Exception):
     """An error with a message that is safe to show to the user."""
@@ -837,19 +841,21 @@ class NNTPClient:
         round-trip per part during availability checks.
         """
         ids = [normalize_message_id(message_id) for message_id in message_ids]
-        for message_id in ids:
-            command = f"STAT {message_id}"
-            if any(char in command for char in ("\r", "\n", "\0")):
-                raise NNTPError("Refusing to send an invalid NNTP command.")
-            self.sock.sendall(command.encode("utf-8") + b"\r\n")
-        for message_id in ids:
-            code, text = self._response()
-            if code == 223:
-                yield message_id, True
-            elif code == 430:
-                yield message_id, False
-            else:
-                raise NNTPError(f"The server refused the article check: {text}")
+        for start in range(0, len(ids), STAT_WINDOW):
+            chunk = ids[start:start + STAT_WINDOW]
+            for message_id in chunk:
+                command = f"STAT {message_id}"
+                if any(char in command for char in ("\r", "\n", "\0")):
+                    raise NNTPError("Refusing to send an invalid NNTP command.")
+                self.sock.sendall(command.encode("utf-8") + b"\r\n")
+            for message_id in chunk:
+                code, text = self._response()
+                if code == 223:
+                    yield message_id, True
+                elif code == 430:
+                    yield message_id, False
+                else:
+                    raise NNTPError(f"The server refused the article check: {text}")
 
     def article_raw(self, message_id):
         """Fetch one article as (headers, raw body bytes).

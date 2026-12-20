@@ -629,6 +629,10 @@ class PostProcessJob(QThread):
         archives = sorted(
             path for path in folder.iterdir() if path.is_file() and is_archive(path)
         ) if folder.is_dir() else []
+        if not integrity_ok and archives and self.settings.get("rar_recovery", True):
+            message = self._rar_recovery_step(archives, folder)
+            if message:
+                notes.append(message)
         extracted, succeeded = [], []
         extraction_ok = True
         if self.settings.get("auto_extract", True) and archives:
@@ -834,6 +838,34 @@ class PostProcessJob(QThread):
             except OSError as exc:
                 failed.append(f"Could not rename {match.name} to {target.name}: {exc}")
         return renamed, failed
+
+    def _rar_recovery_step(self, archives, folder):
+        """Try the RAR recovery record when PAR2 could not fully repair."""
+        rar_sets = [
+            path for path in primary_archives(archives) if archive_kind(path) == "rar"
+        ]
+        if not rar_sets:
+            return ""
+        unrar = find_tool("unrar")
+        if unrar is None:
+            return (
+                "PAR2 left damage behind and unrar is not installed; "
+                "the RAR recovery record was not tried."
+            )
+        repaired, failed = [], []
+        for volume in rar_sets:
+            self.log.emit(f"Trying the RAR recovery record on {volume.name}…")
+            code, out, err = self._run([unrar, "r", "-y", str(volume)], cwd=str(folder))
+            if code == 0:
+                repaired.append(volume.name)
+            else:
+                failed.append(volume.name)
+                detail = (err or out or "").strip().splitlines()
+                if detail:
+                    self.log.emit(f"{volume.name}: {detail[-1]}")
+        if repaired:
+            return f"RAR recovery record rebuilt {', '.join(repaired)}."
+        return f"The RAR recovery record could not repair {', '.join(failed)}."
 
     def _extract_step(self, archives, folder):
         tools = {kind: find_tool(kind) for kind in ("7z", "unrar", "unzip")}

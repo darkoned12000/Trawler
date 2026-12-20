@@ -193,7 +193,8 @@ class QueueManager(QObject):
         return self._paused_all
 
     # -- adding work -------------------------------------------------------
-    def enqueue(self, files, group_name="", download_dir=None, batch=None, start_after=0):
+    def enqueue(self, files, group_name="", download_dir=None, batch=None, start_after=0,
+                hold=False):
         final_dir = Path(download_dir) if download_dir else self._default_dir()
         position = max((item["position"] for item in self.items), default=-1) + 1
         batch = batch or uuid.uuid4().hex[:12]
@@ -216,6 +217,8 @@ class QueueManager(QObject):
             )
             if start_after:
                 db.queue_update(queue_id, start_after=int(start_after))
+            if hold:
+                db.queue_update(queue_id, status="paused", pause_kind="preflight")
             position += 1
             added += 1
         if added:
@@ -509,7 +512,10 @@ class QueueManager(QObject):
             if temp.exists() and temp.stat().st_size:
                 self._keep_damaged(item, "Some parts are missing; PAR2 may repair the file.")
             else:
-                self._fail(item, "Some parts could not be downloaded; retry to fetch the missing ones.")
+                self._fail(
+                item, "Some parts could not be downloaded; retry to fetch the missing ones.",
+                retryable=True,
+            )
         else:
             self._complete(item)
         if item["status"] == "failed" and not item["done_parts"]:
@@ -535,7 +541,7 @@ class QueueManager(QObject):
             return
         for item in self._active_items():
             if item["status"] == "downloading":
-                self._fail(item, message)
+                self._fail(item, message, retryable=True)
         self._consecutive_failures += 1
         if self._consecutive_failures >= 3 and not self._paused_all:
             self.log.emit("Several downloads failed in a row; pausing the queue.")
@@ -611,7 +617,28 @@ class QueueManager(QObject):
         self.log.emit(f"Saved damaged file {destination}. {note}")
         self.items_changed.emit()
 
-    def _fail(self, item, message):
+    def _fail(self, item, message, retryable=False):
+        minutes = int(self.config.get("auto_retry_minutes", 0) or 0)
+        limit = int(self.config.get("auto_retry_limit", 0) or 0)
+        attempts = int(item.get("retry_count") or 0)
+        if retryable and minutes > 0 and attempts < limit and not self._paused_all:
+            retry_at = int(time.time()) + minutes * 60
+            db.queue_reset_parts(item["id"], "missing", "pending")
+            db.queue_update(
+                item["id"], status="queued", error=message,
+                start_after=retry_at, retry_count=attempts + 1,
+            )
+            item.update(
+                status="queued", error=message, start_after=retry_at,
+                retry_count=attempts + 1,
+            )
+            self.log.emit(
+                f"{item['name']}: retrying in {minutes} min "
+                f"(attempt {attempts + 2} of {limit + 1})."
+            )
+            self.items_changed.emit()
+            self._maybe_start()
+            return
         db.queue_update(item["id"], status="failed", error=message)
         db.add_history(self.server, item["name"], item.get("group_name", ""),
                        item["total_bytes"], "failed", item.get("final_path", ""), message)
@@ -752,13 +779,19 @@ class QueueManager(QObject):
                 # Keep the reference: the damaged file is still on disk.
                 kept_final = final
                 self.log.emit(f"Could not move {final} back for retry: {exc}")
-        db.queue_update(item_id, status="queued", error="", final_path=kept_final)
+        db.queue_update(
+            item_id, status="queued", error="", final_path=kept_final,
+            retry_count=0,  # a manual retry resets the automatic budget
+            start_after=0,
+        )
         self._finished_batches.discard(item.get("batch"))
         db.clear_batch_processed(self.server, item.get("batch"))
         item["status"] = "queued"
         item["error"] = ""
         item["final_path"] = kept_final
         item["missing_parts"] = 0
+        item["retry_count"] = 0
+        item["start_after"] = 0
         self.items_changed.emit()
         self._maybe_start()
 

@@ -7,7 +7,6 @@ from PySide6.QtCore import (
     Qt,
 )
 from PySide6.QtGui import (
-    QFontDatabase,
     QPixmap,
 )
 from PySide6.QtWidgets import (
@@ -35,7 +34,7 @@ from .models import (
 from .parsing import (
     release_metadata,
 )
-from .ui_theme import article_stylesheet
+from .ui_theme import article_stylesheet, mono_font
 from .utils import (
     collapse_quoted_lines,
     date_with_age,
@@ -75,6 +74,7 @@ class DetailsPanelMixin:
         self.queue_file_btn.setEnabled(False)
         self.availability_body.clear()
         self.check_availability_btn.setEnabled(False)
+        self.check_all_availability_btn.setEnabled(False)
         self.detail_node = None
         self.download_btn.setEnabled(False)
         self._set_detail_tabs()
@@ -229,9 +229,7 @@ class DetailsPanelMixin:
 
     def _apply_preview_style(self, *_):
         size = self._preview_font_size()
-        font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-        font.setPointSize(size)
-        self.article_preview.setFont(font)
+        self.article_preview.setFont(mono_font(self.config, size))
         self.preview_font_label.setText(self.tr("{size} pt").format(size=size))
         wrapped = bool(self.config.get("preview_wrap", True))
         self.preview_wrap_check.blockSignals(True)
@@ -573,6 +571,7 @@ class DetailsPanelMixin:
 
     def _update_availability_tab(self, node):
         self.check_availability_btn.setEnabled(bool(node.all_parts))
+        self.check_all_availability_btn.setEnabled(bool(node.all_parts))
         health = (
             f"{node.health}% ({self.tr('sampled')})" if node.health >= 0
             else self.tr("not checked yet")
@@ -590,9 +589,9 @@ class DetailsPanelMixin:
             f" · <a href=\"topic:glossary\">{self.tr('Glossary')}</a></p>"
         )
 
-    def _check_selected_availability(self):
+    def _check_selected_availability(self, full=False):
         if self.detail_node is not None:
-            self._check_availability(self.detail_node)
+            self._check_availability(self.detail_node, full=full)
 
     def _tag_node(self, node):
         value, ok = QInputDialog.getText(
@@ -673,7 +672,9 @@ class DetailsPanelMixin:
         step = len(message_ids) / count
         return [message_ids[int(index * step)] for index in range(count)]
 
-    def _check_availability(self, node):
+    AVAILABILITY_MAX = 5000
+
+    def _check_availability(self, node, full=False):
         if self.availability_job is not None and self.availability_job.isRunning():
             self._log("An availability check is already running.")
             return
@@ -684,8 +685,16 @@ class DetailsPanelMixin:
         if not message_ids:
             self._log("No message-IDs to check for this post.")
             return
-        sample = self._sample_parts(message_ids, 10)
-        self._log(f"Checking availability of {len(sample)} sampled part(s)…")
+        if full:
+            sample = message_ids[:self.AVAILABILITY_MAX]
+            if len(message_ids) > len(sample):
+                self._log(
+                    f"Checking the first {len(sample):,} of {len(message_ids):,} parts."
+                )
+            self._log(f"Checking availability of all {len(sample):,} part(s)…")
+        else:
+            sample = self._sample_parts(message_ids, 10)
+            self._log(f"Checking availability of {len(sample)} sampled part(s)…")
         self.availability_job = AvailabilityJob(dict(self.config), sample, self)
         self.availability_job.progress.connect(
             lambda done, total, message: self.status_label.setText(message)
@@ -699,7 +708,10 @@ class DetailsPanelMixin:
 
     def _availability_done(self, node, available, checked):
         percent = round(100 * available / checked) if checked else 0
-        self._log(f"Availability: {available}/{checked} sampled parts found ({percent}%).")
+        missing = checked - available
+        label = "all" if checked == len(node.all_parts) else "sampled"
+        self._log(f"Availability: {available}/{checked} {label} parts found ({percent}%)"
+                  + (f" · {missing} missing." if missing else "."))
         node.health_value = percent
         self.post_model.refresh_node(node)
         if self.detail_node is node:

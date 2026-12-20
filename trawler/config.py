@@ -13,6 +13,11 @@ from .records import ServerConfig
 APP_TITLE = "Trawler"
 LEGACY_APP_NAME = "usenet-groups"
 
+# Every theme the UI knows about, in menu order. The labels and colours live
+# in ui_theme.THEMES; keeping the names here lets the config validate a theme
+# without importing Qt.
+THEME_NAMES = ("system", "light", "dark", "cyberpunk", "matrix", "scifi", "amber")
+
 def _xdg_base(variable, fallback):
     """An XDG base directory: empty or relative values are ignored per the spec."""
     value = os.environ.get(variable, "")
@@ -55,6 +60,7 @@ DEFAULT_CONFIG = {
     "nzb_watch_folder": "",
     "nntp_compression": True,
     "par2_verify": True,
+    "rar_recovery": True,
     "auto_extract": True,
     "delete_after_extract": False,
     "category_folder": "",
@@ -79,6 +85,9 @@ DEFAULT_CONFIG = {
     "sequential_download": False,
     "browse_layout": "stacked",
     "theme": "system",
+    "ui_font_family": "",
+    "ui_font_size": 0,
+    "mono_font_family": "",
     "preview_font_size": 9,
     "preview_wrap": True,
     "collapse_quotes": False,
@@ -86,6 +95,9 @@ DEFAULT_CONFIG = {
     "hide_junk": True,
     "pause_on_battery": False,
     "inhibit_sleep": True,
+    "nzb_preflight": True,
+    "auto_retry_minutes": 10,
+    "auto_retry_limit": 2,
     "min_post_age_minutes": 0,
     "header_retention_days": 0,
     "posting_identities": [],
@@ -117,6 +129,10 @@ def _normalise(loaded):
     merged["header_retention_days"] = _as_int(
         merged.get("header_retention_days"), 0, 0, 3650
     )
+    merged["ui_font_size"] = _as_int(merged.get("ui_font_size"), 0, 0, 48)
+    for key in ("ui_font_family", "mono_font_family"):
+        if not isinstance(merged.get(key), str):
+            merged[key] = ""
     for key in ("rss_feeds", "auto_rules", "indexers", "download_days", "servers",
                 "junk_rules", "posting_identities"):
         if not isinstance(merged.get(key), list):
@@ -127,7 +143,7 @@ def _normalise(loaded):
     for entry in merged["servers"]:
         entry["port"] = _as_int(entry.get("port"), 563, 1, 65535)
         entry["connections"] = _as_int(entry.get("connections"), 4, 1, 64)
-    if merged.get("theme") not in ("system", "light", "dark"):
+    if merged.get("theme") not in THEME_NAMES:
         merged["theme"] = "system"
     for key in ("download_start", "download_end", "night_start", "night_end"):
         if not _valid_clock(merged.get(key)):

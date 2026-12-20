@@ -49,6 +49,8 @@ class MainWindowTests(QtTestCase):
         self.win = ui.MainWindow()
         self.win.config["host"] = "news.example.com"
         self.win.config["port"] = 563
+        self.win.config["nzb_preflight"] = False
+        self.win.config["auto_retry_minutes"] = 0
         self.win._load_group_cache()
         # Run background work inline so assertions stay deterministic; the real
         # thread wiring has its own test (test_async_post_reload_updates_the_model).
@@ -1517,6 +1519,17 @@ class MainWindowTests(QtTestCase):
         selected = self.win.post_tree.currentIndex().internalPointer()
         self.assertEqual(selected.name, lone.name)
 
+    def test_check_all_parts_checks_every_part(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        node = self.win.post_model.roots()[0]
+        with patch("trawler.ui_details_panel.AvailabilityJob") as job_class:
+            job_class.return_value.isRunning.return_value = False
+            self.win._check_availability(node, full=True)
+        checked = job_class.call_args.args[1]
+        expected = [part for part in node.all_parts if part.get("message_id")]
+        self.assertEqual(len(checked), len(expected))
+
     def test_jump_to_next_unread(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
@@ -1648,6 +1661,60 @@ class MainWindowTests(QtTestCase):
         self.assertIn("1080p", label)
         self.assertIn("2160p", label)
         self.assertEqual(len(self.win._download_files_for(roots[0])), 2)
+
+    def test_preflight_verdict(self):
+        view = self.win.downloads_tab
+        self.assertEqual(view.preflight_verdict(0, 0, 0), "complete")
+        self.assertEqual(view.preflight_verdict(2, 500, 800), "repairable")
+        self.assertEqual(view.preflight_verdict(2, 900, 800), "risky")
+
+    def test_preflight_holds_then_drops_a_risky_release(self):
+        self.win.config["nzb_preflight"] = True
+        files = [{
+            "subject": '"movie.bin" yEnc (1/2)',
+            "poster": "a@b", "date": 0, "groups": ["alt.ui"],
+            "segments": [
+                {"number": 1, "bytes": 100, "message_id": "<one@test>"},
+                {"number": 2, "bytes": 200, "message_id": "<two@test>"},
+            ],
+            "filename": "movie.bin", "password": "",
+        }]
+        path = Path(self._tmp.name) / "preflight.nzb"
+        path.write_bytes(nzb.build_nzb(files))
+        with patch("trawler.ui_downloads_tab.AvailabilityJob") as job_class:
+            job_class.return_value.isRunning.return_value = False
+            self.assertEqual(self.win.import_nzb(path), 1)
+            item = self.win.queue_manager.items[0]
+            self.assertEqual(item["status"], "paused")
+            self.assertEqual(item["pause_kind"], "preflight")
+            self.assertEqual(len(job_class.call_args.args[1]), 2)
+        view = self.win.downloads_tab
+        view._preflight_sizes = {"<one@test>": 100, "<two@test>": 200}
+        view._preflight_recovery_bytes = 50
+        with patch.object(
+            dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.No
+        ):
+            view._preflight_done(1, 2, ["<two@test>"])
+        self.assertEqual(self.win.queue_manager.items, [])
+
+    def test_retryable_failure_is_rescheduled(self):
+        manager = self.win.queue_manager
+        key = manager.server
+        db.queue_insert(key, "g", "a.bin", "", "/tmp", 1, 2, 1, 0,
+                        [(1, "<a>", 1, 1), (2, "<b>", 2, 1)])
+        db.queue_set_part(1, 2, "missing")
+        manager.reload()
+        manager.config["auto_retry_minutes"] = 5
+        manager.config["auto_retry_limit"] = 1
+        manager._fail(manager.items[0], "boom", retryable=True)
+        reloaded = db.queue_items(key)[0]
+        self.assertEqual(reloaded["status"], "queued")
+        self.assertEqual(reloaded["retry_count"], 1)
+        self.assertGreater(reloaded["start_after"], int(time.time()))
+        self.assertEqual([part[4] for part in db.queue_parts(1)], ["pending", "pending"])
+        # The next failure is final.
+        manager._fail(manager.items[0], "boom again", retryable=True)
+        self.assertEqual(db.queue_items(key)[0]["status"], "failed")
 
     def test_queue_tree_groups_files_by_batch(self):
         key = self.win.queue_manager.server
@@ -1790,6 +1857,31 @@ class PostedArticlesDialogTests(QtTestCase):
         dialog.table.selectRow(0)
         dialog._supersede_selected()
         self.assertEqual(received, [("<old>", "Subject", "alt.test")])
+
+
+class FindAlternativeDialogTests(QtTestCase):
+    def test_search_fills_the_table_and_queueing_emits(self):
+        dialog = dialogs.FindAlternativeDialog(
+            {"indexers": [{"name": "I", "url": "https://i", "api_key": "k"}]},
+            "Some Movie 2024",
+        )
+        received = []
+        dialog.import_requested.connect(
+            lambda data, label: received.append((data, label))
+        )
+        with patch("trawler.dialogs.IndexerSearchJob"):
+            dialog._search()
+        self.assertIn("Searching", dialog.status.text())
+        dialog._results_ready([{
+            "title": "Some.Movie.2024.1080p", "indexer": "I", "size": 1024,
+            "pubdate": "", "timestamp": 0, "nzb_url": "http://x/1.nzb",
+        }])
+        self.assertEqual(dialog.table.rowCount(), 1)
+        dialog.table.selectRow(0)
+        dialog._nzb_data = b"nzb"
+        dialog._nzb_label = "Some.Movie.2024.1080p"
+        dialog._queue_selected()
+        self.assertEqual(received, [(b"nzb", "Some.Movie.2024.1080p")])
 
 
 class IdentitiesTests(QtTestCase):

@@ -702,7 +702,7 @@ right-side post-details panel.
 - Default connection count and speed limits
 - Which external tools to require vs. make optional (`par2`, `unrar`, `7z`)
 - ✅ Credential storage: system keyring when available, plain-file fallback (0600)
-- License for the project (MIT, GPL-3.0, etc.)
+- ✅ License: GPL-3.0-or-later (see LICENSE)
 
 ---
 

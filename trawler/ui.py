@@ -139,6 +139,7 @@ class MainWindow(
         self.current_group = None
         self.updated = None
         self.config = self._load_config()
+        self._default_app_font = QApplication.instance().font()
         self.theme_name = self.config.get("theme", "system")
         self.queue_manager = QueueManager(self.config, self)
         self.dbus = DBusService(self)
@@ -568,20 +569,30 @@ class MainWindow(
         )
         self.theme_toggle = QToolButton(corner)
         self.theme_toggle.setObjectName("themeToggle")
-        self.theme_toggle.setText("🌙")
-        self.theme_toggle.setToolTip(self.tr("Switch between the light and dark theme"))
-        self.theme_toggle.clicked.connect(self._toggle_theme)
+        self.theme_toggle.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.theme_toggle.setPopupMode(QToolButton.InstantPopup)
+        self.theme_toggle.setToolTip(self.tr("Choose a theme"))
+        self.theme_menu = QMenu(self.theme_toggle)
+        self._theme_actions = {}
+        for name, spec in ui_theme.THEMES.items():
+            action = self.theme_menu.addAction(spec["label"])
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda checked=False, value=name: self._set_theme(value)
+            )
+            self._theme_actions[name] = action
+        self.theme_toggle.setMenu(self.theme_menu)
         corner_layout.addWidget(self.speed_pill)
         corner_layout.addWidget(self.theme_toggle)
         corner_layout.addWidget(settings_button)
         self.menuBar().setCornerWidget(corner, Qt.TopRightCorner)
 
-    def _toggle_theme(self):
-        dark = QApplication.instance().palette().color(QPalette.Window).lightness() < 128
-        self.theme_name = "light" if dark else "dark"
-        self.config["theme"] = self.theme_name
+    def _set_theme(self, name):
+        """Switch the theme live (the corner menu and tests both use this)."""
+        self.theme_name = name
+        self.config["theme"] = name
         self._save_config()
-        self._apply_theme(self.theme_name)
+        self._apply_theme(name)
 
     def _load_config(self):
         return config.load_config()
@@ -593,21 +604,20 @@ class MainWindow(
 
     def _apply_theme(self, theme):
         app = QApplication.instance()
+        theme = theme if theme in ui_theme.THEMES else "system"
+        ui_theme.set_active_theme(theme)
         palette = ui_theme.palette_for(app, theme)
         app.setPalette(palette)
         # Widgets cache their palette during a style polish, so re-applying the
         # stylesheet after the palette change is what makes every existing
         # widget repaint with the new colours (otherwise it lags one theme).
         app.setStyleSheet("")
-        app.setStyleSheet(ui_theme.build_stylesheet(palette))
+        app.setStyleSheet(ui_theme.build_stylesheet(palette, theme))
+        self._apply_fonts()
+        self.theme_name = theme
         self._log_dark = palette.color(QPalette.Window).lightness() < 128
-        if hasattr(self, "theme_toggle"):
-            dark = self._log_dark
-            self.theme_toggle.setText("☀️" if dark else "🌙")
-            self.theme_toggle.setToolTip(
-                self.tr("Switch to the light theme") if dark
-                else self.tr("Switch to the dark theme")
-            )
+        self._refresh_theme_controls(palette)
+        self._retint_tab_icons(palette)
         # The Learning Center HTML carries its own colours, so re-render it.
         if hasattr(self, "learning_tab"):
             self.learning_tab.rerender()
@@ -616,6 +626,38 @@ class MainWindow(
             cached_html = self.article_html_cache.get(self.preview_message_id or "")
             if cached_html:
                 self._show_html_article(cached_html)
+
+    def _apply_fonts(self):
+        """Apply the configured UI and monospace fonts to the whole app."""
+        app = QApplication.instance()
+        app.setFont(ui_theme.ui_font(self.config, self._default_app_font))
+        if hasattr(self, "log_box"):
+            self.log_box.setFont(ui_theme.mono_font(self.config, size=9))
+        if hasattr(self, "article_preview"):
+            self._apply_preview_style()
+
+    def _refresh_theme_controls(self, palette):
+        """Keep the corner button and its menu in sync with the live theme."""
+        if not hasattr(self, "theme_toggle"):
+            return
+        spec = ui_theme.THEMES.get(self.theme_name) or {}
+        self.theme_toggle.setIcon(
+            icon("theme", palette.color(QPalette.WindowText).name())
+        )
+        self.theme_toggle.setToolTip(
+            self.tr("Theme: {name}").format(name=spec.get("label", self.theme_name))
+        )
+        for name, action in getattr(self, "_theme_actions", {}).items():
+            action.setChecked(name == self.theme_name)
+
+    def _retint_tab_icons(self, palette):
+        """Redraw the top-level tab icons in the new theme's text colour."""
+        if not hasattr(self, "tabs"):
+            return
+        colour = palette.color(QPalette.Text).name()
+        for index, name in enumerate(("browse", "downloads", "history", "learn")):
+            if index < self.tabs.count():
+                self.tabs.setTabIcon(index, icon(name, colour))
 
     def open_settings(self, section=None):
         dialog = ServerSettingsDialog(self.config, self.theme_name, self)

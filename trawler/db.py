@@ -126,7 +126,8 @@ def _prepare_schema(con, schema_key):
     queue_columns = {row[1] for row in con.execute("PRAGMA table_info(queue)")}
     for column, decl in (("batch", "TEXT DEFAULT ''"), ("final_path", "TEXT DEFAULT ''"),
                          ("password", "TEXT DEFAULT ''"), ("pause_kind", "TEXT DEFAULT ''"),
-                         ("category", "TEXT DEFAULT ''"), ("start_after", "INTEGER DEFAULT 0")):
+                         ("category", "TEXT DEFAULT ''"), ("start_after", "INTEGER DEFAULT 0"),
+                         ("retry_count", "INTEGER DEFAULT 0")):
         if column not in queue_columns:
             _add_column(con, "queue", column, decl)
     con.execute(
@@ -649,7 +650,7 @@ def watched_ids(key, group_name):
 QUEUE_FIELDS = {
     "name", "temp_path", "final_dir", "expected_parts", "total_bytes",
     "priority", "position", "status", "error", "batch", "final_path",
-    "pause_kind", "category", "start_after",
+    "pause_kind", "category", "start_after", "retry_count",
 }
 
 
