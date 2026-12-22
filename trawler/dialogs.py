@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QTextCursor,
 )
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -74,6 +75,7 @@ from .indexers import CATEGORIES as INDEXER_CATEGORIES
 from .indexers import NewznabClient
 from .jobs import (
     AvailabilityJob,
+    BackgroundTask,
     IndexerFetchJob,
     IndexerSearchJob,
     IndexerTestJob,
@@ -742,8 +744,19 @@ class ServerSettingsDialog(QDialog):
                     continue
 
     def _snapshot(self):
-        """The current settings, as a comparable string."""
-        return json.dumps(self.get_config(), sort_keys=True, default=str)
+        """The current settings, as a comparable string, without side effects.
+
+        get_config() commits the open forms into the entry lists; the snapshot
+        does that on copies so merely typing never mutates the dialog state.
+        """
+        saved = (self.server_entries, self.rss_entries, self.auto_entries)
+        try:
+            self.server_entries = [dict(entry) for entry in saved[0]]
+            self.rss_entries = [dict(entry) for entry in saved[1]]
+            self.auto_entries = [dict(entry) for entry in saved[2]]
+            return json.dumps(self.get_config(), sort_keys=True, default=str)
+        finally:
+            self.server_entries, self.rss_entries, self.auto_entries = saved
 
     def _mark_dirty(self, *_args):
         self._set_dirty(self._snapshot() != self._baseline)
@@ -959,17 +972,30 @@ class ServerSettingsDialog(QDialog):
         self.auto_rule_list.setCurrentRow(0)
         return page
 
+    @staticmethod
+    def _rss_row_label(entry):
+        label = entry.get("name") or entry.get("url") or "New feed"
+        if not entry.get("enabled", True):
+            label += " (disabled)"
+        return label
+
     def _refresh_rss_list(self):
         self.rss_list.blockSignals(True)
         self.rss_list.clear()
         for entry in self.rss_entries:
-            label = entry.get("name") or entry.get("url") or "New feed"
-            if not entry.get("enabled", True):
-                label += " (disabled)"
-            self.rss_list.addItem(label)
+            self.rss_list.addItem(self._rss_row_label(entry))
         self.rss_list.blockSignals(False)
 
     def _show_rss_entry(self, row):
+        # Switching rows must not lose edits that were not applied yet.
+        previous = getattr(self, "_shown_rss_row", -1)
+        if 0 <= previous < len(self.rss_entries) and previous != row:
+            self._commit_rss_entry(previous)
+            if previous < self.rss_list.count():
+                self.rss_list.item(previous).setText(
+                    self._rss_row_label(self.rss_entries[previous])
+                )
+        self._shown_rss_row = row
         if row < 0 or row >= len(self.rss_entries):
             return
         entry = self.rss_entries[row]
@@ -990,8 +1016,8 @@ class ServerSettingsDialog(QDialog):
         for widget in widgets:
             widget.blockSignals(False)
 
-    def _commit_rss_entry(self):
-        row = self.rss_list.currentRow()
+    def _commit_rss_entry(self, row=None):
+        row = self.rss_list.currentRow() if row is None else row
         if row < 0 or row >= len(self.rss_entries):
             return
         self.rss_entries[row].update({
@@ -1015,6 +1041,7 @@ class ServerSettingsDialog(QDialog):
             "name": "New feed", "url": "", "include": [], "exclude": [],
             "min_size_mb": 0, "max_size_mb": 0, "category": "", "enabled": True,
         })
+        self._shown_rss_row = -1  # the rows moved: never commit a stale one
         self._refresh_rss_list()
         self.rss_list.setCurrentRow(len(self.rss_entries) - 1)
 
@@ -1023,6 +1050,7 @@ class ServerSettingsDialog(QDialog):
         if row < 0:
             return
         del self.rss_entries[row]
+        self._shown_rss_row = -1
         self._refresh_rss_list()
         if self.rss_entries:
             self.rss_list.setCurrentRow(min(row, len(self.rss_entries) - 1))
@@ -1034,17 +1062,30 @@ class ServerSettingsDialog(QDialog):
             self.rss_category.setCurrentIndex(0)
             self.rss_enabled.setChecked(True)
 
+    @staticmethod
+    def _auto_rule_label(rule):
+        label = f"{rule.get('group_pattern') or '*'} · {rule.get('file_type') or 'any type'}"
+        if not rule.get("enabled", True):
+            label += " (disabled)"
+        return label
+
     def _refresh_auto_rules(self):
         self.auto_rule_list.blockSignals(True)
         self.auto_rule_list.clear()
         for rule in self.auto_entries:
-            label = f"{rule.get('group_pattern') or '*'} · {rule.get('file_type') or 'any type'}"
-            if not rule.get("enabled", True):
-                label += " (disabled)"
-            self.auto_rule_list.addItem(label)
+            self.auto_rule_list.addItem(self._auto_rule_label(rule))
         self.auto_rule_list.blockSignals(False)
 
     def _show_auto_rule(self, row):
+        # Switching rows must not lose edits that were not applied yet.
+        previous = getattr(self, "_shown_auto_rule", -1)
+        if 0 <= previous < len(self.auto_entries) and previous != row:
+            self._commit_auto_rule(previous)
+            if previous < self.auto_rule_list.count():
+                self.auto_rule_list.item(previous).setText(
+                    self._auto_rule_label(self.auto_entries[previous])
+                )
+        self._shown_auto_rule = row
         if row < 0 or row >= len(self.auto_entries):
             return
         rule = self.auto_entries[row]
@@ -1065,8 +1106,8 @@ class ServerSettingsDialog(QDialog):
         for widget in widgets:
             widget.blockSignals(False)
 
-    def _commit_auto_rule(self):
-        row = self.auto_rule_list.currentRow()
+    def _commit_auto_rule(self, row=None):
+        row = self.auto_rule_list.currentRow() if row is None else row
         if row < 0 or row >= len(self.auto_entries):
             return
         self.auto_entries[row].update({
@@ -1089,6 +1130,7 @@ class ServerSettingsDialog(QDialog):
             "group_pattern": "*", "file_type": "", "min_size_mb": 0,
             "max_size_mb": 0, "max_age_days": 0, "min_completion": 0, "enabled": True,
         })
+        self._shown_auto_rule = -1  # the rows moved: never commit a stale one
         self._refresh_auto_rules()
         self.auto_rule_list.setCurrentRow(len(self.auto_entries) - 1)
 
@@ -1097,6 +1139,7 @@ class ServerSettingsDialog(QDialog):
         if row < 0 or len(self.auto_entries) <= 1:
             return
         del self.auto_entries[row]
+        self._shown_auto_rule = -1
         self._refresh_auto_rules()
         self.auto_rule_list.setCurrentRow(min(row, len(self.auto_entries) - 1))
 
@@ -1470,6 +1513,8 @@ class ServerSettingsDialog(QDialog):
 
     def get_config(self):
         self._commit_server()
+        self._commit_rss_entry()
+        self._commit_auto_rule()
         servers = [dict(entry) for entry in self.server_entries]
         enabled = [
             entry for entry in servers if entry.get("enabled", True) and entry.get("host")
@@ -1666,6 +1711,9 @@ class ServerSettingsDialog(QDialog):
     def reject(self):
         if self.job and self.job.isRunning():
             QMessageBox.information(self, "Request in progress", "Wait for the server request to finish before closing Settings.")
+            return
+        if self.port_job is not None and self.port_job.isRunning():
+            self.server_status.setText("Wait for the port scan to finish.")
             return
         if self.indexer_job is not None and self.indexer_job.isRunning():
             self.indexer_status.setText("Wait for the indexer test to finish.")
@@ -2066,11 +2114,16 @@ class JunkRulesDialog(QDialog):
         if row < 0 or row >= len(self.rule_data):
             return
         rule = self.rule_data[row]
+        widgets = (self.kind, self.pattern, self.score, self.enabled)
+        for widget in widgets:
+            widget.blockSignals(True)
         index = self.kind.findData(rule.get("kind", "author"))
         self.kind.setCurrentIndex(max(0, index))
         self.pattern.setText(rule.get("pattern", ""))
         self.score.setValue(int(rule.get("score", 0) or 0))
         self.enabled.setChecked(bool(rule.get("enabled", True)))
+        for widget in widgets:
+            widget.blockSignals(False)
 
     def _form_rule(self):
         return {
@@ -2116,6 +2169,7 @@ class DatabaseMaintenanceDialog(QDialog):
         self.setWindowTitle("Database maintenance")
         self.resize(560, 420)
         self.key = key
+        self.job = None
         layout = QVBoxLayout(self)
         note = QLabel(
             "Cached headers make browsing fast but the database grows with every "
@@ -2165,8 +2219,35 @@ class DatabaseMaintenanceDialog(QDialog):
         self.refresh_btn.clicked.connect(self._refresh)
         self._refresh()
 
+    def _run(self, message, function, on_success):
+        """Run a database call off the UI thread; on_success gets its result."""
+        self.status.setText(message)
+        for button in (self.purge_btn, self.prune_btn, self.vacuum_btn, self.refresh_btn):
+            button.setEnabled(False)
+        job = BackgroundTask(function, self)
+        self.job = job
+        job.succeeded.connect(on_success)
+        job.failed.connect(lambda error: self.status.setText(f"Database error: {error}"))
+        job.finished.connect(self._task_finished)
+        job.start()
+
+    def _task_finished(self):
+        job = self.sender()
+        if job is self.job:
+            self.job = None
+            for button in (self.purge_btn, self.prune_btn, self.vacuum_btn, self.refresh_btn):
+                button.setEnabled(True)
+        if job is not None:
+            job.deleteLater()
+
     def _refresh(self):
-        rows = cached_header_counts(self.key)
+        self._run(
+            "Reading the cached headers…",
+            lambda: cached_header_counts(self.key),
+            self._show_counts,
+        )
+
+    def _show_counts(self, rows):
         self.table.setRowCount(len(rows))
         for row, (group, count) in enumerate(rows):
             self.table.setItem(row, 0, QTableWidgetItem(group))
@@ -2194,25 +2275,48 @@ class DatabaseMaintenanceDialog(QDialog):
         )
         if answer != QMessageBox.Yes:
             return
-        removed = sum(purge_group_headers(self.key, group) for group in sorted(groups))
-        self._refresh()
+        ordered = sorted(groups)
+        self._run(
+            f"Purging {len(ordered)} group(s)…",
+            lambda: sum(purge_group_headers(self.key, group) for group in ordered),
+            self._purged,
+        )
+
+    def _purged(self, removed):
         self.status.setText(
             f"Purged {removed:,} header(s) - use Compact database to reclaim the space."
         )
+        self._refresh()
 
     def _prune_old(self):
         days = self.retention.value()
         if days <= 0:
             QMessageBox.information(self, "Prune headers", "Choose how many days to keep first.")
             return
-        removed = prune_old_headers(days)
+        self._run(
+            f"Pruning headers older than {days} day(s)…",
+            lambda: prune_old_headers(days),
+            self._pruned,
+        )
+
+    def _pruned(self, removed):
+        self.status.setText(
+            f"Pruned {removed:,} header(s) older than {self.retention.value()} day(s)."
+        )
         self._refresh()
-        self.status.setText(f"Pruned {removed:,} header(s) older than {days} day(s).")
 
     def _vacuum(self):
-        vacuum()
-        self._refresh()
+        self._run("Compacting the database…", vacuum, self._vacuumed)
+
+    def _vacuumed(self, _result):
         self.status.setText("Database compacted.")
+        self._refresh()
+
+    def reject(self):
+        if self.job is not None and self.job.isRunning():
+            self.status.setText("Wait for the database task to finish.")
+            return
+        super().reject()
 
 
 PROVIDER_PRESETS = [
@@ -2747,6 +2851,9 @@ class WishlistDialog(QDialog):
         self.config = dict(config_data or {})
         self.server = server
         self.availability_job = None
+        self._newer = {}        # item id -> newer header row (or None)
+        self._newer_job = None
+        self._newer_scanned = False
         layout = QVBoxLayout(self)
         intro = QLabel(
             "Posts and collections kept for later. Download them when you are ready, "
@@ -2792,7 +2899,7 @@ class WishlistDialog(QDialog):
     def _fill(self):
         self.table.setRowCount(len(self.items))
         for row, item in enumerate(self.items):
-            newer = find_newer_header(self.server, item["name"], item.get("newest", 0))
+            newer = self._newer.get(item["id"])
             health = f"{item['health']}%" if item.get("health", -1) >= 0 else "—"
             values = [
                 item["name"],
@@ -2819,6 +2926,45 @@ class WishlistDialog(QDialog):
         rows = self.table.selectionModel().selectedRows()
         return self.items[rows[0].row()] if rows else None
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._newer_scanned:
+            self._newer_scanned = True
+            self._load_newer()
+
+    def _load_newer(self):
+        """Look for newer copies of every saved item off the UI thread."""
+        if self._newer_job is not None or not self.items:
+            return
+        server = self.server
+        entries = [
+            (item["id"], item["name"], item.get("newest", 0)) for item in self.items
+        ]
+
+        def scan():
+            return {
+                entry_id: find_newer_header(server, name, newest)
+                for entry_id, name, newest in entries
+            }
+
+        job = BackgroundTask(scan, self)
+        self._newer_job = job
+        job.succeeded.connect(self._newer_ready)
+        job.failed.connect(lambda _message: None)
+        job.finished.connect(self._newer_finished)
+        job.start()
+
+    def _newer_ready(self, found):
+        self._newer.update(found)
+        self._fill()
+
+    def _newer_finished(self):
+        job = self.sender()
+        if job is self._newer_job:
+            self._newer_job = None
+        if job is not None:
+            job.deleteLater()
+
     def _download(self):
         item = self._selected_item()
         if item is not None:
@@ -2830,6 +2976,7 @@ class WishlistDialog(QDialog):
             return
         delete_wishlist_item(item["id"])
         self.items = [entry for entry in self.items if entry["id"] != item["id"]]
+        self._newer.pop(item["id"], None)
         self._fill()
 
     def _check(self):
@@ -2886,6 +3033,8 @@ class WishlistDialog(QDialog):
         if self.availability_job is not None and self.availability_job.isRunning():
             self.availability_job.cancel()
             self.availability_job.wait(3000)
+        if self._newer_job is not None and self._newer_job.isRunning():
+            self._newer_job.wait(3000)
         super().closeEvent(event)
 
 
@@ -2957,10 +3106,15 @@ class IdentitiesDialog(QDialog):
         if row < 0 or row >= len(self.identity_data):
             return
         identity = self.identity_data[row]
+        widgets = (self.name, self.email, self.groups, self.signature)
+        for widget in widgets:
+            widget.blockSignals(True)
         self.name.setText(identity.get("name", ""))
         self.email.setText(identity.get("email", ""))
         self.groups.setText(identity.get("groups", ""))
         self.signature.setPlainText(identity.get("signature", ""))
+        for widget in widgets:
+            widget.blockSignals(False)
 
     def _form_identity(self):
         return {
@@ -3002,7 +3156,6 @@ class PostComposer(QWidget):
         self.reply_references = ""
         self.supersedes = ""
         self.identities = []
-        self._applied_signature = ""
         identity = config_data.get("posting_identity") or {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -3101,6 +3254,8 @@ class PostComposer(QWidget):
         if self.identities:
             self.identity_combo.setCurrentIndex(1)
 
+    SIGNATURE_MARKER = "\n\n-- \n"
+
     def _identity_changed(self, *_):
         index = self.identity_combo.currentData()
         if index is None or index < 0 or index >= len(self.identities):
@@ -3108,18 +3263,29 @@ class PostComposer(QWidget):
         identity = self.identities[index]
         self.poster_name.setText(identity.get("name", ""))
         self.poster_email.setText(identity.get("email", ""))
-        signature = identity.get("signature") or ""
+        signature = (identity.get("signature") or "").strip()
         body = self.body.toPlainText()
-        if self._applied_signature:
-            block = "\n\n-- \n" + self._applied_signature
-            if block in body:
-                body = body.replace(block, "")
+        # Drop whatever signature is there now - even one the user edited -
+        # and add this identity's. Editing through a cursor keeps undo alive.
+        marker = body.find(self.SIGNATURE_MARKER)
+        if marker >= 0:
+            body = body[:marker]
         if signature:
-            body = (body.rstrip() + "\n\n-- \n" + signature).lstrip("\n")
-            self._applied_signature = signature
-        else:
-            self._applied_signature = ""
-        self.body.setPlainText(body)
+            body = body.rstrip() + self.SIGNATURE_MARKER + signature
+        self._replace_body(body)
+
+    def _replace_body(self, text):
+        """Replace the editor text as one undoable edit, keeping the cursor."""
+        if self.body.toPlainText() == text:
+            return
+        cursor = self.body.textCursor()
+        position = cursor.position()
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.Document)
+        cursor.insertText(text)
+        cursor.endEditBlock()
+        cursor.setPosition(min(position, len(text)))
+        self.body.setTextCursor(cursor)
 
     def _kind_changed(self, *_):
         is_file = self.kind.currentData() == "file"
@@ -3164,7 +3330,6 @@ class PostComposer(QWidget):
         return "", post
 
     def clear(self):
-        self._applied_signature = ""
         self.subject.clear()
         self.body.clear()
         self.file_path.clear()
@@ -3219,6 +3384,7 @@ class FindAlternativeDialog(QDialog):
         self._results = []
         self._nzb_data = b""
         self._nzb_label = ""
+        self._nzb_row = -1
         self._search_job = None
         self._fetch_job = None
         self._health_job = None
@@ -3305,11 +3471,10 @@ class FindAlternativeDialog(QDialog):
         return self._results[row] if 0 <= row < len(self._results) else None
 
     def _selection_changed(self):
-        self.queue_btn.setEnabled(bool(self._nzb_data))
-        self.nzb_ready()
-
-    def nzb_ready(self):
-        self.queue_btn.setEnabled(bool(self._nzb_data))
+        # The fetched NZB belongs to one row: never queue it for another.
+        self.queue_btn.setEnabled(
+            bool(self._nzb_data) and self.table.currentRow() == self._nzb_row
+        )
 
     def _indexer_config(self, name):
         for entry in self.config.get("indexers") or []:
@@ -3329,6 +3494,7 @@ class FindAlternativeDialog(QDialog):
             return
         self._nzb_data = b""
         self._nzb_label = result.get("title", "")
+        self._nzb_row = self.table.currentRow()
         self.queue_btn.setEnabled(False)
         self.status.setText(f"Fetching the NZB of {self._nzb_label}…")
         client = NewznabClient(indexer.get("name", ""), indexer.get("url", ""), indexer.get("api_key", ""))
@@ -3359,7 +3525,7 @@ class FindAlternativeDialog(QDialog):
         self._health_job.start()
 
     def _health_done(self, available, checked, missing):
-        row = self.table.currentRow()
+        row = self._nzb_row  # the row that was checked, not the current one
         percent = round(100 * available / checked) if checked else 0
         if 0 <= row < self.table.rowCount():
             self.table.setItem(row, 4, QTableWidgetItem(f"{percent}%"))
@@ -3367,10 +3533,12 @@ class FindAlternativeDialog(QDialog):
             f"{available}/{checked} sampled part(s) available ({percent}%). "
             + ("Queue it if you want it." if self._nzb_data else "")
         )
-        self.queue_btn.setEnabled(bool(self._nzb_data))
+        self.queue_btn.setEnabled(
+            bool(self._nzb_data) and self.table.currentRow() == self._nzb_row
+        )
 
     def _queue_selected(self):
-        if not self._nzb_data:
+        if not self._nzb_data or self.table.currentRow() != self._nzb_row:
             return
         self.import_requested.emit(self._nzb_data, self._nzb_label)
         self.accept()

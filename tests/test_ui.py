@@ -422,6 +422,19 @@ class MainWindowTests(QtTestCase):
         self.assertEqual(received[0]["name"], "X.bin")
         dialog.deleteLater()
 
+    def test_wishlist_newer_scan_runs_in_the_background(self):
+        item = {
+            "id": 7, "name": "X.bin", "group_name": "alt.x", "size": 10,
+            "parts_cached": 1, "parts_expected": 2, "files": [],
+            "notes": "", "category": "", "health": -1, "newest": 0,
+            "created": "now",
+        }
+        dialog = dialogs.WishlistDialog([item], {}, self.key)
+        dialog.show()
+        self.assertTrue(process_until(self.app, lambda: dialog._newer_job is None))
+        self.assertIn(7, dialog._newer)
+        dialog.close()
+
     def test_multi_selection_queues_every_selected_post(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
@@ -1400,12 +1413,14 @@ class MainWindowTests(QtTestCase):
         self.seed_sample()
         self.win._show_group("alt.ui")
         dialog = dialogs.DatabaseMaintenanceDialog(self.key)
+        self.assertTrue(process_until(self.app, lambda: dialog.job is None))
         self.assertGreater(dialog.table.rowCount(), 0)
         dialog.table.selectRow(0)
         with patch.object(
             dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.Yes
         ):
             dialog._purge_selected()
+        self.assertTrue(process_until(self.app, lambda: dialog.job is None))
         self.assertEqual(db.cached_header_counts(self.key), [])
 
     def test_posts_are_queued_while_one_runs(self):
@@ -1955,8 +1970,32 @@ class FindAlternativeDialogTests(QtTestCase):
         dialog.table.selectRow(0)
         dialog._nzb_data = b"nzb"
         dialog._nzb_label = "Some.Movie.2024.1080p"
+        dialog._nzb_row = 0
         dialog._queue_selected()
         self.assertEqual(received, [(b"nzb", "Some.Movie.2024.1080p")])
+
+    def test_queueing_is_tied_to_the_checked_row(self):
+        dialog = dialogs.FindAlternativeDialog({}, "Some Movie")
+        received = []
+        dialog.import_requested.connect(
+            lambda data, label: received.append((data, label))
+        )
+        dialog._results_ready([
+            {"title": "one", "indexer": "I", "size": 1, "pubdate": "", "timestamp": 0},
+            {"title": "two", "indexer": "I", "size": 1, "pubdate": "", "timestamp": 0},
+        ])
+        dialog.table.selectRow(0)
+        dialog._nzb_data = b"first"
+        dialog._nzb_label = "one"
+        dialog._nzb_row = 0
+        dialog.table.selectRow(1)
+        self.assertFalse(dialog.queue_btn.isEnabled())
+        dialog._queue_selected()
+        self.assertEqual(received, [])
+        dialog.table.selectRow(0)
+        self.assertTrue(dialog.queue_btn.isEnabled())
+        dialog._queue_selected()
+        self.assertEqual(received, [(b"first", "one")])
 
 
 class IdentitiesTests(QtTestCase):
@@ -1971,6 +2010,23 @@ class IdentitiesTests(QtTestCase):
         self.assertEqual(composer.poster_name.text(), "Alice")
         self.assertEqual(composer.poster_email.text(), "alice@example.com")
         self.assertIn("-- \nAlice", composer.body.toPlainText())
+
+    def test_composer_signature_switch_replaces_and_keeps_undo(self):
+        composer = dialogs.PostComposer({
+            "posting_identities": [
+                {"name": "Alice", "email": "a@b", "signature": "Alice"},
+                {"name": "Bob", "email": "b@c", "signature": "Bob"},
+            ],
+        })
+        composer.set_default_group("comp.lang.python")
+        composer.body.setPlainText("hello\n\n-- \nAlice edited by hand")
+        composer.identity_combo.setCurrentIndex(2)  # Bob
+        text = composer.body.toPlainText()
+        self.assertEqual(text.count("-- \n"), 1)
+        self.assertIn("-- \nBob", text)
+        self.assertNotIn("Alice", text)
+        composer.body.undo()
+        self.assertIn("Alice edited by hand", composer.body.toPlainText())
 
     def test_identities_dialog_edits(self):
         dialog = dialogs.IdentitiesDialog([{"name": "A", "email": "a@b"}])
@@ -2114,6 +2170,57 @@ class ServerSettingsDialogTests(QtTestCase):
         dialog = dialogs.ServerSettingsDialog({"connections": 7}, "system")
         self.assertEqual(dialog.connections.value(), 7)
         self.assertEqual(dialog.get_config()["connections"], 7)
+
+    def test_rss_edit_is_committed_on_save(self):
+        dialog = dialogs.ServerSettingsDialog(
+            {"rss_feeds": [{"name": "Old", "url": "https://x/rss"}]}, "system"
+        )
+        dialog.rss_list.setCurrentRow(0)
+        dialog.rss_name.setText("Renamed")
+        self.assertEqual(dialog.get_config()["rss_feeds"][0]["name"], "Renamed")
+
+    def test_switching_rss_rows_keeps_the_edit(self):
+        dialog = dialogs.ServerSettingsDialog(
+            {"rss_feeds": [{"name": "One"}, {"name": "Two"}]}, "system"
+        )
+        dialog.rss_list.setCurrentRow(0)
+        dialog.rss_name.setText("One edited")
+        dialog.rss_list.setCurrentRow(1)
+        self.assertEqual(dialog.rss_entries[0]["name"], "One edited")
+        self.assertEqual(dialog.rss_list.item(0).text(), "One edited")
+
+    def test_auto_rule_edit_is_committed_on_save(self):
+        dialog = dialogs.ServerSettingsDialog(
+            {"auto_rules": [{"group_pattern": "*"}]}, "system"
+        )
+        dialog.auto_rule_list.setCurrentRow(0)
+        dialog.auto_rule_group.setText("alt.binaries.*")
+        self.assertEqual(
+            dialog.get_config()["auto_rules"][0]["group_pattern"], "alt.binaries.*"
+        )
+
+    def test_snapshot_does_not_mutate_the_entries(self):
+        dialog = dialogs.ServerSettingsDialog({"host": "h"}, "system")
+        before = [dict(entry) for entry in dialog.server_entries]
+        dialog.host.setText("other.example")
+        dialog._snapshot()
+        self.assertEqual(dialog.server_entries, before)
+        self.assertEqual(dialog.get_config()["host"], "other.example")
+
+    def test_reject_waits_for_the_port_scan(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        dialog.show()
+
+        class Running:
+            def isRunning(self):
+                return True
+
+        dialog.port_job = Running()
+        dialog.reject()
+        self.assertTrue(dialog.isVisible())
+        dialog.port_job = None
+        dialog.reject()
+        self.assertFalse(dialog.isVisible())
 
     def test_postprocessing_settings(self):
         dialog = dialogs.ServerSettingsDialog({
