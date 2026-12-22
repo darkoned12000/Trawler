@@ -54,6 +54,17 @@ class HealthDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+def contrast_text(colour):
+    """Black or white, whichever reads better on the given colour."""
+    value = QColor(colour)
+    channels = []
+    for channel in (value.red(), value.green(), value.blue()):
+        part = channel / 255
+        channels.append(part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4)
+    luminance = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+    return QColor("#101418") if luminance > 0.179 else QColor("#ffffff")
+
+
 class ProgressDelegate(QStyledItemDelegate):
     """Paints a rounded progress bar behind the queue's progress text."""
 
@@ -84,12 +95,25 @@ class ProgressDelegate(QStyledItemDelegate):
         painter.setBrush(colour)
         painter.drawRoundedRect(filled, 3, 3)
         selected = bool(option.state & QStyle.State_Selected)
-        painter.setPen(
-            option.palette.color(
-                QPalette.HighlightedText if selected else QPalette.Text
-            )
+        outside = option.palette.color(
+            QPalette.HighlightedText if selected else QPalette.Text
         )
+        # Clip the centred text: it must contrast with the fill where the bar
+        # is, and with the row elsewhere (a light theme's dark text over a
+        # coloured bar is unreadable).
+        painter.save()
+        painter.setClipRect(filled)
+        painter.setPen(contrast_text(colour))
         painter.drawText(option.rect, Qt.AlignCenter, text)
+        painter.restore()
+        painter.save()
+        painter.setClipRect(QRect(
+            filled.right() + 1, option.rect.top(),
+            option.rect.right() - filled.right(), option.rect.height(),
+        ))
+        painter.setPen(outside)
+        painter.drawText(option.rect, Qt.AlignCenter, text)
+        painter.restore()
         painter.restore()
 
 

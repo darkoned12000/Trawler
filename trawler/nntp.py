@@ -291,6 +291,10 @@ class NNTPClient:
         if code == 381:
             code, text = self.command(f"AUTHINFO PASS {password}")
         if code != 281:
+            if is_too_many_connections_text(text):
+                raise TooManyConnections(
+                    f"The server refused the connection: {text}"
+                )
             raise AuthenticationError(
                 f"Login failed ({text}). Check your Usenet username and password - "
                 "these can differ from your provider's website login."
@@ -905,14 +909,15 @@ class NNTPClient:
         trip on high-latency links. None marks an article the server no longer
         has; a refused request raises NNTPError.
         """
-        ids = [normalize_message_id(message_id) for message_id in message_ids]
+        originals = list(message_ids)
+        ids = [normalize_message_id(message_id) for message_id in originals]
         if not ids:
             return
         self.sock.sendall(b"".join(f"BODY {message_id}\r\n".encode() for message_id in ids))
-        for message_id in ids:
+        for original, message_id in zip(originals, ids):
             code, text = self._response()
             if code == 430:
-                yield message_id, None
+                yield original, None
                 continue
             if code != 222:
                 raise NNTPError(f"The server refused the article request: {text}")
@@ -921,7 +926,7 @@ class NNTPClient:
                 if body:
                     body += b"\r\n"
                 body += line
-            yield message_id, bytes(body)
+            yield original, bytes(body)
 
     def article(self, message_id):
         """Fetch one article. Returns (headers, decoded body text).

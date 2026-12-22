@@ -169,12 +169,15 @@ class HeaderCacheTests(DatabaseTestCase):
             nntp.header_record(2, "Old bookmarked", "a@b", old, "<marked>", "", 10, 1),
             nntp.header_record(3, "Old watched", "a@b", old, "<watched>", "", 10, 1),
             nntp.header_record(4, "Fresh", "a@b", fresh, "<fresh>", "", 10, 1),
-        ], 4)
+            nntp.header_record(5, "Old tagged", "a@b", old, "<tagged>", "", 10, 1),
+            nntp.header_record(6, "Old reply", "a@b", old, "<reply>", "<watched>", 10, 1),
+        ], 6)
         db.set_headers_mark(self.key, "g", [2], "bookmarked", True)
         db.set_watched(self.key, "g", "<watched>")
+        db.set_headers_tag(self.key, "g", [5], "keep")
         self.assertEqual(db.prune_old_headers(30), 1)
         rows, _total = db.load_group_headers(self.key, "g", 10)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 5)
         self.assertEqual(db.prune_old_headers(0), 0)
 
     def setUp(self):
@@ -460,6 +463,14 @@ class PostingStorageTests(DatabaseTestCase):
         self.assertEqual(db.watched_ids(self.key, "alt.test"), {"<a>"})
         db.set_watched(self.key, "alt.test", "<a>", False)
         self.assertEqual(db.watched_ids(self.key, "alt.test"), set())
+
+
+class HistorySearchTests(DatabaseTestCase):
+    def test_search_finds_names_with_underscores(self):
+        db.add_history(self.key, "my_file.bin", "g", 10, "completed")
+        db.add_history(self.key, "other.bin", "g", 10, "completed")
+        rows = db.load_history(self.key, "my_file")
+        self.assertEqual([row[1] for row in rows], ["my_file.bin"])
 
 
 if __name__ == "__main__":

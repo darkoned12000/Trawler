@@ -1530,6 +1530,45 @@ class MainWindowTests(QtTestCase):
         expected = [part for part in node.all_parts if part.get("message_id")]
         self.assertEqual(len(checked), len(expected))
 
+    def test_discover_buttons_follow_the_subscription(self):
+        self.seed_sample()
+        db.save_groups(self.key, [
+            ("alt.ui", 2, "", "y", 2, 1), ("alt.other", 1, "", "y", 1, 1),
+        ])
+        db.set_subscription(self.key, "alt.ui", True)
+        self.win._load_group_cache()
+        model = self.win.all_groups_model
+        row = next(i for i in range(model.rowCount()) if model.name_at(i) == "alt.ui")
+        self.assertIn("✓ alt.ui", model.data(model.index(row, 0)))
+        self.win.group_tabs.setCurrentIndex(0)
+        self.win.all_groups_table.selectRow(row)
+        self.app.processEvents()
+        self.assertFalse(self.win.subscribe_btn.isEnabled())
+        self.assertTrue(self.win.unsubscribe_btn.isEnabled())
+        other = next(i for i in range(model.rowCount()) if model.name_at(i) != 'alt.ui')
+        self.win.all_groups_table.selectRow(other)
+        self.app.processEvents()
+        self.assertTrue(self.win.subscribe_btn.isEnabled())
+        self.assertFalse(self.win.unsubscribe_btn.isEnabled())
+
+    def test_probe_saves_discovery_and_regroups(self):
+        self.seed_sample()
+        self.win._show_group("alt.ui")
+        node = next(n for n in self.win.post_model.roots() if n.kind == "file")
+        part = node.parts[0]
+        self.win._probe_done(node, {
+            "par2_index": "",
+            "files": [],
+            "parts": {part["message_id"]: {
+                "name": "Real.Name.mkv", "size": 100, "part": 1,
+                "total": 1, "begin": 1, "end": 100,
+            }},
+        })
+        renamed = next(
+            n for n in self.win.post_model.roots() if n.name == "Real.Name.mkv"
+        )
+        self.assertEqual(renamed.kind, "file")
+
     def test_jump_to_next_unread(self):
         self.seed_sample()
         self.win._show_group("alt.ui")
@@ -1611,7 +1650,7 @@ class MainWindowTests(QtTestCase):
             view._play_while_downloading(item)
             view._poll_playback()
             popen.assert_not_called()
-            path.write_bytes(b"x" * (6 * 1024 * 1024))
+            item["done_bytes"] = 6 * 1024 * 1024
             view._poll_playback()
         popen.assert_called_once()
         self.assertIn("mpv", popen.call_args.args[0][0])
@@ -1715,6 +1754,42 @@ class MainWindowTests(QtTestCase):
         # The next failure is final.
         manager._fail(manager.items[0], "boom again", retryable=True)
         self.assertEqual(db.queue_items(key)[0]["status"], "failed")
+
+    def test_open_postprocess_folder_uses_desktop_services(self):
+        view = self.win.downloads_tab
+        view._last_postprocess_folder = self._tmp.name
+        with patch("trawler.ui_downloads_tab.QDesktopServices.openUrl") as open_url:
+            view._open_postprocess_folder()
+        open_url.assert_called_once()
+
+    def test_contrast_text_picks_readable_colours(self):
+        from trawler.ui_widgets import contrast_text
+        self.assertEqual(contrast_text("#3f9b55").name(), "#101418")  # green
+        self.assertEqual(contrast_text("#c0392b").name(), "#ffffff")  # red
+
+    def test_queue_selection_survives_a_refresh(self):
+        key = self.win.queue_manager.server
+        for number, name in enumerate(("a.bin", "b.bin"), 1):
+            db.queue_insert(
+                key, "g", name, "", "/tmp", 1, 10, 1, number - 1,
+                [(number, f"<{name}>", 1, 10)], batch="b1",
+            )
+        self.win.queue_manager.reload()
+        view = self.win.downloads_tab
+        view._refresh_queue_view()
+        table, model = view.queue_table, view.queue_model
+        selection = table.selectionModel()
+        for row in (0, 1):
+            selection.select(
+                model.index(row, 0, model.index(0, 0)),
+                QItemSelectionModel.Select | QItemSelectionModel.Rows,
+            )
+        self.assertEqual(len(view._selected_queue_items()), 2)
+        table.collapse(model.index(0, 0))
+        self.assertIn("b1", view._collapsed_batches)
+        view._refresh_queue_view()
+        self.assertEqual(len(view._selected_queue_items()), 2)
+        self.assertFalse(table.isExpanded(model.index(0, 0)))
 
     def test_queue_tree_groups_files_by_batch(self):
         key = self.win.queue_manager.server
@@ -1992,6 +2067,31 @@ class ServerSettingsDialogTests(QtTestCase):
         self.assertEqual(fill["block_remaining_gb"], 25.5)
         self.assertIn("Omicron", dialog.server_warning.text())
 
+    def test_server_status_messages_are_coloured(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        dialog._server_progress("Connecting to news.example.com:563...")
+        status = dialog.server_status.text()
+        self.assertIn("Connecting to: ", status)
+        self.assertIn("news.example.com:563", status)
+        self.assertIn("<span style=", status)
+        dialog._server_progress("Logging in...")
+        self.assertIn("Logging in", dialog.server_status.text())
+        segments = dialog._test_result_segments("Connected as bob.\nServer says: 200 ready")
+        self.assertEqual(segments[0], ("Connected as: ", "strong"))
+        self.assertEqual(segments[1], ("bob", "value"))
+        self.assertIn(("200", "info"), segments)
+        with patch.object(dialogs.QMessageBox, "information") as popup:
+            dialog._job_done("test", "Connected as bob.\nServer says: 200 ready")
+        popup.assert_not_called()
+
+    def test_port_scan_status_is_coloured(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        dialog._ports_scanned([563, 443])
+        status = dialog.server_status.text()
+        self.assertIn("Open ports: ", status)
+        self.assertIn("563, 443", status)
+        self.assertIn("<b style=", status)
+
     def test_plugin_enable_list_roundtrip(self):
         plugin_dir = Path(self._tmp.name) / "plugins"
         plugin_dir.mkdir()
@@ -2093,7 +2193,7 @@ class ServerSettingsDialogTests(QtTestCase):
         dialog.server_list.setCurrentRow(1)
         dialog.host.setText("two.example")
         dialog.port.setValue(119)
-        dialog._apply_server()
+        dialog._commit_server()
         servers = dialog.get_config()["servers"]
         self.assertEqual(len(servers), 2)
         self.assertEqual(servers[1]["host"], "two.example")
@@ -2101,7 +2201,7 @@ class ServerSettingsDialogTests(QtTestCase):
         dialog.server_list.setCurrentRow(0)
         self.assertEqual(dialog.get_config()["host"], "one.example")
         dialog.priority.setValue(5)
-        dialog._apply_server()
+        dialog._commit_server()
         self.assertEqual(dialog.get_config()["host"], "two.example")
         dialog._remove_server()
         self.assertEqual(len(dialog.get_config()["servers"]), 1)

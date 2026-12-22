@@ -159,6 +159,19 @@ class PreviewTests(unittest.TestCase):
         self.assertIn("Binary post (yEnc)", summary)
         self.assertIn("RAR archive", summary)
 
+    def test_archive_contents_are_listed_in_the_preview(self):
+        from tests.test_peek import rar4
+        payload = rar4()
+        body = yenc_encode(
+            payload, name="thing.part01.rar", size=5000, part=1, total=3,
+            begin=1, end=len(payload),
+        )
+        preview = codec.preview_article(message_from_bytes(b"\r\n"), body)
+        self.assertEqual(preview["archive"]["entries"][0]["name"], "inside.mkv")
+        summary = codec.format_preview(preview)
+        self.assertIn("Archive contents", summary)
+        self.assertIn("inside.mkv", summary)
+
     def test_sniff_type_webkit_images_and_bad_pe_offset(self):
         self.assertEqual(codec.sniff_type(b"RIFF\x24\x00\x00\x00WEBPVP8 "), "WebP image")
         self.assertEqual(codec.sniff_type(b"\x00\x00\x00\x20ftypavif...."), "AVIF image")
@@ -167,6 +180,42 @@ class PreviewTests(unittest.TestCase):
             codec.sniff_type(b"MZ" + b"\x00" * 0x3A + b"\xff\xff\xff\x7f"),
             "unknown binary data",
         )
+
+    def test_uu_part_without_a_begin_line_decodes(self):
+        data = b"Hello, uuencoded world!\n" * 3
+        encoded = uu_encode(data, "hello.txt")
+        lines = encoded.split(b"\n")
+        middle = b"\n".join(lines[1:-3])  # a later part of a set
+        decoded = codec.decode_article(message_from_bytes(b"\r\n"), middle)
+        self.assertEqual(decoded["encoding"], "uu")
+        self.assertTrue(decoded["data"])
+
+    def test_uu_filename_keeps_its_spaces(self):
+        decoded = codec.decode_article(
+            message_from_bytes(b"\r\n"), uu_encode(b"hi", "My File.bin")
+        )
+        self.assertEqual(decoded["name"], "My File.bin")
+
+    def test_invalid_base64_is_not_counted_as_success(self):
+        headers = message_from_bytes(b"Content-Transfer-Encoding: base64\r\n\r\n")
+        decoded = codec.decode_article(headers, b"!!! not base64 !!!")
+        self.assertFalse(decoded.get("complete", True))
+
+    def test_base64_text_post_previews_as_text(self):
+        headers = message_from_bytes(b"Content-Transfer-Encoding: base64\r\n\r\n")
+        body = base64.encodebytes(b"Hello text post\r\nsecond line")
+        preview = codec.preview_article(headers, body)
+        self.assertEqual(preview["kind"], "text")
+        self.assertIn("Hello text post", preview["text"])
+        binary = codec.preview_article(
+            headers, base64.encodebytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02")
+        )
+        self.assertEqual(binary["kind"], "binary")
+
+    def test_void_and_self_closing_tags_do_not_swallow_text(self):
+        cleaned = codec.sanitize_html('<embed src="x"><iframe/> after <b>bold</b>')
+        self.assertIn("after", cleaned)
+        self.assertIn("<b>bold</b>", cleaned)
 
     def test_preview_text_article(self):
         preview = codec.preview_article(

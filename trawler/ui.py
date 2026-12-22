@@ -3,12 +3,15 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QByteArray,
+    QPoint,
     Qt,
     QTimer,
+    QUrl,
 )
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
+    QDesktopServices,
     QIcon,
     QPalette,
 )
@@ -71,7 +74,7 @@ from .ui_icons import icon
 from .ui_learning_tab import LearningView
 from .ui_posting import PostingMixin
 from .ui_posts_panel import PostsPanelMixin
-from .utils import format_duration, format_speed
+from .utils import format_duration, format_speed, safe_filename
 from .viewers import InfoViewerDialog
 
 
@@ -103,6 +106,7 @@ class MainWindow(
         self.indexer_job = None
         self.indexer_fetch_job = None
         self.availability_job = None
+        self.probe_job = None
         self.indexer_results = []
         self.indexer_results_query = ""
         self.api_server = None
@@ -534,7 +538,6 @@ class MainWindow(
 
         settings_button = QToolButton(corner)
         settings_button.setText(self.tr("Settings"))
-        settings_button.setPopupMode(QToolButton.InstantPopup)
         settings_menu = QMenu(settings_button)
         server_action = QAction("Preferences…", self)
         server_action.setShortcut("Ctrl+,")
@@ -558,14 +561,23 @@ class MainWindow(
         import_backup_action = QAction("Import settings…", self)
         import_backup_action.triggered.connect(self.import_settings_backup)
         settings_menu.addAction(import_backup_action)
-        settings_button.setMenu(settings_menu)
+        # Open right-aligned under the button: a popup anchored at the
+        # button's left edge would spill past the window onto another screen.
+        settings_button.clicked.connect(
+            lambda _checked=False: settings_menu.exec(
+                settings_button.mapToGlobal(QPoint(
+                    settings_button.width() - settings_menu.sizeHint().width(),
+                    settings_button.height(),
+                ))
+            )
+        )
 
         self.speed_pill = QToolButton(corner)
         self.speed_pill.setObjectName("speedPill")
         self.speed_pill.setText(self.tr("Idle"))
         self.speed_pill.setToolTip(self.tr("Open the Downloads tab"))
         self.speed_pill.clicked.connect(
-            lambda: self.tabs.setCurrentWidget(self.downloads_page)
+            lambda: self.tabs.setCurrentWidget(self.downloads_tab)
         )
         self.theme_toggle = QToolButton(corner)
         self.theme_toggle.setObjectName("themeToggle")
@@ -829,7 +841,7 @@ class MainWindow(
         elif link.startswith("action:"):
             self._run_learning_action(link.split(":", 1)[1])
         elif link.startswith(("http://", "https://")):
-            QGuiApplication.openUrl(QUrl(link))
+            QDesktopServices.openUrl(QUrl(link))
 
     def _focus_search(self):
         self.global_search.setFocus()
@@ -1215,7 +1227,7 @@ class MainWindow(
         """Cancel everything first, then wait once. True when nothing runs."""
         for job in (self.header_job, self.article_job, self.availability_job,
                     self.search_index_job, self.post_job, self.postprocess_job,
-                    self.indexer_job, self.indexer_fetch_job):
+                    self.indexer_job, self.indexer_fetch_job, self.probe_job):
             if job and job.isRunning() and hasattr(job, "cancel"):
                 job.cancel()
         self.queue_manager.shutdown()
@@ -1223,7 +1235,8 @@ class MainWindow(
             job for job in (
                 self.header_job, self.article_job, self.availability_job,
                 self.search_index_job, self.indexer_job, self.indexer_fetch_job,
-                self.postprocess_job, self.post_job, self.queue_manager.job,
+                self.postprocess_job, self.post_job, self.probe_job,
+                self.queue_manager.job,
                 self._rss_job, self._rss_fetch_job, *self._sab_jobs,
                 *self._background_jobs,
             )

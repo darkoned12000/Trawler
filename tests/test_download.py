@@ -37,6 +37,7 @@ class DownloadJobTests(QtTestCase):
         self.assertFalse(give_up(10, 8, 21))  # something arrived
         self.assertFalse(give_up(0, 7, 21))   # not enough yet
         self.assertTrue(give_up(0, 3, 3))    # small file exhausted
+        self.assertFalse(give_up(0, 8, 100, already=99))  # resumed file with data
     def config(self, server):
         return {
             "host": "127.0.0.1", "port": server.port, "ssl": False,
@@ -100,6 +101,30 @@ class DownloadJobTests(QtTestCase):
         self.assertIn("ok", result, result)
         self.assertEqual((Path(self._tmp.name) / "dup.bin").read_bytes(), data)
         self.assertIn("duplicate", result["ok"])
+
+    def test_offset_less_parts_are_reordered_by_yenc_part_number(self):
+        data = bytes(range(200)) * 4
+        articles, parts = self.make_multipart(data, chunk=150)
+        for entry in articles.values():
+            entry["body_bytes"] = b"\r\n".join(
+                line for line in entry["body_bytes"].split(b"\r\n")
+                if not line.startswith(b"=ypart")
+            )
+        # No part numbers in the subjects and the articles arrive in reverse
+        # order: only the =ybegin part= inside each body says what is what.
+        shuffled = [
+            {**part, "number": 0, "article": position}
+            for position, part in enumerate(reversed(parts), 1)
+        ]
+        with FakeNNTPServer(handler_for(articles)) as server:
+            job = jobs.DownloadJob(
+                self.config(server),
+                [{"name": "order.bin", "parts": shuffled, "expected_parts": len(parts)}],
+                self._tmp.name,
+            )
+            result = self.run_job(job)
+        self.assertIn("ok", result, result)
+        self.assertEqual((Path(self._tmp.name) / "order.bin").read_bytes(), data)
 
     def test_missing_part_does_not_abort_the_file(self):
         data = b"x" * 600

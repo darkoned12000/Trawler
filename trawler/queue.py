@@ -471,7 +471,7 @@ class QueueManager(QObject):
         if self.sender() is not self.job:
             return
         if not self.config.get("pause_encrypted_archives", True):
-            self.log.emit(f"{name}: the archive has encrypted headers.")
+            self.log.emit(f"{name}: encrypted headers detected - password required.")
             return
         configured = bool((self.config.get("archive_passwords") or "").strip())
         if not configured:
@@ -481,13 +481,15 @@ class QueueManager(QObject):
                 configured = False
         if configured:
             self.log.emit(
-                f"{name}: encrypted archive headers detected; the configured "
+                f"{name}: encrypted headers detected; the configured "
                 "passwords will be tried after the download."
             )
             return
         self._pause_active(
-            f"{name}: the archive has encrypted headers and no password is set. "
-            "Add it in Settings → Post-processing, then resume the queue.",
+            f"{name}: encrypted headers detected - password required. "
+            "Add it in Settings → Post-processing, then resume the queue. "
+            "If the post's names are scrambled too, the password can only "
+            "come from the indexer or NZB that linked it.",
         )
 
     def _on_succeeded(self, summary):

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from . import codec
+from . import codec, peek
 from .parsing import collection_base
 from .utils import unique_path
 
@@ -101,16 +101,13 @@ def par2_index(paths):
     return None
 
 
-def par2_embedded_files(index_path):
-    """[(filename, size, md5_of_first_16k)] stored in a PAR2 index.
+def par2_descriptors(data):
+    """[{name, size, md5, md5_16k, file_id}] from PAR2 index bytes.
 
-    The 16 KiB hash lets obfuscated files be matched even when several
-    volumes share the same size.
+    The FileId groups files of one recovery set; the full MD5 verifies a
+    complete file and the 16 KiB hash matches obfuscated part-1 articles even
+    when several volumes share the same size.
     """
-    try:
-        data = Path(index_path).read_bytes()
-    except OSError:
-        return []
     files = []
     position = 0
     while True:
@@ -122,13 +119,40 @@ def par2_embedded_files(index_path):
             break
         packet = data[position:position + length]
         if packet[48:64] == PAR2_FILE_DESC and len(packet) >= 120:
-            hash_16k = packet[96:112]
-            size = struct.unpack("<Q", packet[112:120])[0]
             name = packet[120:].rstrip(b"\x00").decode("utf-8", "replace")
             if name:
-                files.append((name, size, hash_16k))
+                files.append({
+                    "name": name,
+                    "size": struct.unpack("<Q", packet[112:120])[0],
+                    "file_id": packet[64:80],
+                    "md5": packet[80:96],
+                    "md5_16k": packet[96:112],
+                })
         position += length
     return files
+
+
+def par2_file_descriptors(index_path):
+    """[{name, size, md5, md5_16k, file_id}] stored in a PAR2 index."""
+    try:
+        data = Path(index_path).read_bytes()
+    except OSError:
+        return []
+    return par2_descriptors(data)
+
+
+def par2_embedded_files(*index_paths):
+    """Descriptor dicts from PAR2 files, one per FileId.
+
+    The FileId identifies a file across the index and the recovery volumes, so
+    passing several PAR2 files groups their descriptors into one recovery set
+    even when the posted names are completely unrelated.
+    """
+    files = {}
+    for index_path in index_paths:
+        for entry in par2_file_descriptors(index_path):
+            files.setdefault(entry["file_id"], entry)
+    return list(files.values())
 
 
 def md5_prefix(path, length=16384):
@@ -136,6 +160,15 @@ def md5_prefix(path, length=16384):
     digest = hashlib.md5()
     with open(path, "rb") as handle:
         digest.update(handle.read(length))
+    return digest.digest()
+
+
+def file_md5(path):
+    """MD5 of a whole file: verifies a complete match, not just its head."""
+    digest = hashlib.md5()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
     return digest.digest()
 
 
@@ -242,12 +275,21 @@ def is_encrypted_rar_header(head_bytes):
 
 
 def archive_header_encrypted(path):
-    """Whether a RAR archive has an encrypted header (password before listing)."""
+    """Whether an archive has an encrypted header (password before listing)."""
     try:
         with open(path, "rb") as handle:
-            return is_encrypted_rar_header(handle.read(64))
-    except OSError:
+            head = handle.read(64)
+            if is_encrypted_rar_header(head):
+                return True
+            if head.startswith(peek.SEVENZIP_MAGIC) and len(head) >= 32:
+                next_offset, next_size = struct.unpack_from("<QQ", head, 12)
+                # The 7z header lives at the end: read just that region.
+                if 0 < next_size <= 16 * 1024 * 1024:
+                    handle.seek(32 + next_offset)
+                    return peek.sevenzip_header_encrypted(handle.read(next_size))
+    except (OSError, struct.error):
         return False
+    return False
 
 
 def _smallest_listed_entry(listing):
@@ -377,6 +419,36 @@ def _is_sparse(stat):
     return stat.st_size > 0 and blocks * 512 < stat.st_size // 2
 
 
+def _has_holes(path):
+    """True when the file has unwritten holes.
+
+    Uses SEEK_DATA/SEEK_HOLE rather than st_blocks: a file that is 60%
+    written still has holes, while st_blocks would call it non-sparse and
+    drop it from the merge.
+    """
+    try:
+        with open(path, "rb") as handle:
+            descriptor = handle.fileno()
+            if not hasattr(os, "SEEK_DATA") or not hasattr(os, "SEEK_HOLE"):
+                return _is_sparse(os.fstat(descriptor))
+            size = os.fstat(descriptor).st_size
+            position = 0
+            while position < size:
+                try:
+                    data = os.lseek(descriptor, position, os.SEEK_DATA)
+                except OSError:
+                    return True  # only holes left
+                if data > position:
+                    return True  # a hole before this data
+                hole = os.lseek(descriptor, data, os.SEEK_HOLE)
+                if hole <= data:
+                    return False
+                position = hole
+            return False
+    except OSError:
+        return False
+
+
 def assemble_parts(folder):
     """Merge sparse per-part files that belong to one yEnc file.
 
@@ -394,11 +466,7 @@ def assemble_parts(folder):
     for candidate in folder.iterdir():
         if not candidate.is_file():
             continue
-        try:
-            stat = candidate.stat()
-        except OSError:
-            continue
-        if not _is_sparse(stat):
+        if not _has_holes(candidate):
             continue
         groups.setdefault(strip_unique_suffix(candidate.name), []).append(candidate)
     merged, notes = [], []
@@ -801,10 +869,7 @@ class PostProcessJob(QThread):
         return f"SFV: all {len(entries)} file(s) match {sfv_path.name}.", True
 
     def _deobfuscate(self, par2_files, folder):
-        index = par2_index(par2_files)
-        if index is None:
-            return 0, []
-        wanted = par2_embedded_files(index)
+        wanted = par2_embedded_files(*par2_files)
         if not wanted:
             return 0, []
         candidates = []
@@ -815,22 +880,25 @@ class PostProcessJob(QThread):
                 except OSError:
                     continue
         renamed, failed, used = 0, [], set()
-        for name, size, hash_16k in wanted:
-            target = folder / Path(name).name
+        for entry in wanted:
+            target = folder / Path(entry["name"]).name
             if not target.name or target.name in (".", "..") or target.exists():
                 continue
-            match = None
+            matches = []
             for path, path_size in candidates:
-                if path in used or path_size != size:
+                if path in used or path_size != entry["size"]:
                     continue
                 try:
-                    if md5_prefix(path) == hash_16k:
-                        match = path
-                        break
+                    if md5_prefix(path) == entry["md5_16k"]:
+                        matches.append(path)
                 except OSError:
                     continue
-            if match is None:
+            if len(matches) > 1 and entry["md5"]:
+                # Same size and head: the full MD5 names the right file.
+                matches = [path for path in matches if file_md5(path) == entry["md5"]]
+            if not matches:
                 continue
+            match = matches[0]
             try:
                 match.rename(target)
                 used.add(match)

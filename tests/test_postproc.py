@@ -47,6 +47,22 @@ class HelperTests(unittest.TestCase):
         rar5_open = b"Rar!\x1a\x07\x01\x00" + b"\x00" * 4 + b"\x10" + b"\x01" + b"\x00" * 2
         self.assertFalse(postproc.is_encrypted_rar_header(rar5_open))
 
+    def test_archive_header_encrypted_detects_7z(self):
+        from tests.test_peek import (
+            sevenzip_encrypted_encoded_header,
+            sevenzip_file,
+            sevenzip_header,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            locked = Path(tmp) / "locked.7z"
+            locked.write_bytes(
+                sevenzip_file(sevenzip_encrypted_encoded_header(), b"x" * 10)
+            )
+            self.assertTrue(postproc.archive_header_encrypted(locked))
+            open_archive = Path(tmp) / "open.7z"
+            open_archive.write_bytes(sevenzip_file(sevenzip_header(["a.txt"])))
+            self.assertFalse(postproc.archive_header_encrypted(open_archive))
+
     def test_restore_missing_extensions_uses_magic_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -321,6 +337,57 @@ class SfvTests(unittest.TestCase):
             summary = job._process()
             self.assertIn("SFV: 1 file(s) failed", summary)
             self.assertIn("bad.bin", summary)
+
+
+class AssemblePartsTests(unittest.TestCase):
+    def test_a_lopsided_split_is_fully_merged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            size = 1_000_000
+            first, second = folder / "movie.bin", folder / "movie (1).bin"
+            for path in (first, second):
+                with open(path, "wb") as handle:
+                    handle.truncate(size)
+            split = 4096 * 150  # block-aligned boundary
+            with open(first, "r+b") as handle:   # the larger 60% part
+                handle.write(b"A" * split)
+            with open(second, "r+b") as handle:  # the smaller 40% part
+                handle.seek(split)
+                handle.write(b"B" * (size - split))
+            merged, _notes = postproc.assemble_parts(folder)
+            self.assertEqual(len(merged), 1)
+            content = merged[0].read_bytes()
+            self.assertEqual(content[:split], b"A" * split)
+            self.assertEqual(content[split:], b"B" * (size - split))
+
+
+class Par2DescriptorTests(unittest.TestCase):
+    def test_descriptors_carry_ids_and_hashes(self):
+        index = (
+            Path(__file__).resolve().parent.parent
+            / "examples" / "par2-demo" / "hello.par2"
+        )
+        entries = postproc.par2_file_descriptors(index)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["name"], "hello.txt")
+        self.assertGreater(entry["size"], 0)
+        self.assertEqual(len(entry["file_id"]), 16)
+        self.assertEqual(len(entry["md5"]), 16)
+        self.assertEqual(entry["md5_16k"], postproc.md5_prefix(index.parent / "hello.txt"))
+        self.assertEqual(postproc.par2_embedded_files(index), [entry])
+
+    def test_embedded_files_group_by_file_id_across_par2_files(self):
+        index = (
+            Path(__file__).resolve().parent.parent
+            / "examples" / "par2-demo" / "hello.par2"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "unrelated-name.par2"
+            copy.write_bytes(index.read_bytes())
+            entries = postproc.par2_embedded_files(index, copy)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["name"], "hello.txt")
 
 
 class RecoverySelectionTests(unittest.TestCase):

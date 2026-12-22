@@ -147,6 +147,7 @@ class GroupsPanelMixin:
 
     def _refresh_group_models(self):
         self.all_groups_model.set_data(self.cached_groups)
+        self.all_groups_model.set_subscribed(row[0] for row in self.subscribed_groups)
         self.subscribed_groups_model.set_data(
             self.subscribed_groups, group_activity(self._server_key())
         )
@@ -189,11 +190,12 @@ class GroupsPanelMixin:
         self._update_group_buttons()
 
     def _update_group_buttons(self, *_):
-        on_all = self.group_tabs.currentIndex() == 0
-        view = self.all_groups_table if on_all else self.subscribed_groups_table
-        has_selection = view.currentIndex().isValid()
-        self.subscribe_btn.setEnabled(on_all and has_selection)
-        self.unsubscribe_btn.setEnabled(not on_all and has_selection)
+        name = self._current_group_selection()
+        subscribed = bool(name) and name in {
+            row[0] for row in self.subscribed_groups
+        }
+        self.subscribe_btn.setEnabled(bool(name) and not subscribed)
+        self.unsubscribe_btn.setEnabled(bool(name) and subscribed)
 
     def _update_group_count(self, *_):
         if not hasattr(self, "group_tabs"):
@@ -480,6 +482,7 @@ class GroupsPanelMixin:
         self.subscribe_btn = QPushButton(self.tr("Subscribe"))
         self.subscribe_btn.setObjectName("primaryBtn")
         self.unsubscribe_btn = QPushButton(self.tr("Unsubscribe"))
+        self.unsubscribe_btn.setObjectName("dangerBtn")
         self.subscribe_btn.setEnabled(False)
         self.unsubscribe_btn.setEnabled(False)
         group_actions.addWidget(self.subscribe_btn)

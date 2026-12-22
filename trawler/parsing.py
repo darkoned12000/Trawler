@@ -51,6 +51,27 @@ def collection_base(name):
     value = re.sub(r"[\W_]+", ".", value).strip(".")
     return value
 
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9]+$")
+_HEX_TOKEN_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+def scrambled_name(name):
+    """True for a high-entropy token with no words, extension or part tag.
+
+    Fully obfuscated posts use subjects like "a1b2c3d4e5f6" (or longer mixed
+    tokens) that carry no filename information, so they need structural
+    grouping instead of subject parsing.
+    """
+    text = (name or "").strip().strip('"').strip()
+    if len(text) < 8 or "." in text or not _TOKEN_RE.match(text):
+        return False
+    has_digit = any(ch.isdigit() for ch in text)
+    has_alpha = any(ch.isalpha() for ch in text)
+    if not has_alpha:
+        return False
+    if _HEX_TOKEN_RE.match(text):
+        return True
+    return has_digit and len(text) >= 12
+
 def file_category(name):
     lower = (name or "").lower()
     extension = lower.rsplit(".", 1)[-1] if "." in lower else ""

@@ -77,6 +77,12 @@ def _prepare_schema(con, schema_key):
     for column in ("tag", "note"):
         if column not in header_columns:
             _add_column(con, "headers", column, "TEXT DEFAULT ''")
+    # What probing learned about an article (yEnc name/size/offset).
+    if "yenc_name" not in header_columns:
+        _add_column(con, "headers", "yenc_name", "TEXT DEFAULT ''")
+    for column in ("yenc_size", "yenc_begin"):
+        if column not in header_columns:
+            _add_column(con, "headers", column, "INTEGER DEFAULT 0")
     # The composite primary key (server, group_name, article) already covers
     # this index, so a separate one only slows inserts down.
     con.execute("DROP INDEX IF EXISTS idx_headers_group_article")
@@ -428,6 +434,10 @@ def header_dict(row, group_name="", search=False) -> HeaderRecord:
         header["group_name"] = group_name
         header["tag"] = row[11] if len(row) > 11 else ""
         header["note"] = row[12] if len(row) > 12 else ""
+    if len(row) > 13:  # group rows carry the probe's discovery columns
+        header["yenc_name"] = row[13] or ""
+        header["yenc_size"] = int(row[14] or 0)
+        header["yenc_begin"] = int(row[15] or 0)
     return header
 
 
@@ -459,12 +469,24 @@ def load_group_headers(key, group_name, limit, search_text="", min_size=0, max_s
     clause = " AND ".join(where)
     with _connection() as con:
         rows = con.execute(
-            "SELECT article, subject, author, date, timestamp, bytes, message_id, lines, seen, bookmarked, refs, tag, note "
+            "SELECT article, subject, author, date, timestamp, bytes, message_id, lines, seen, bookmarked, refs, tag, note, "
+            "yenc_name, yenc_size, yenc_begin "
             f"FROM headers WHERE {clause} ORDER BY article DESC LIMIT ?",
             args + [limit],
         ).fetchall()
         total = con.execute(f"SELECT COUNT(*) FROM headers WHERE {clause}", args).fetchone()[0]
         return rows, total
+
+def set_header_discovery(key, group_name, article, name="", size=0, begin=0):
+    """Store what a probe learned about one cached article."""
+    with _connection() as con:
+        with con:
+            con.execute(
+                "UPDATE headers SET yenc_name = ?, yenc_size = ?, yenc_begin = ? "
+                "WHERE server = ? AND group_name = ? AND article = ?",
+                (name or "", int(size or 0), int(begin or 0), key, group_name, article),
+            )
+
 
 def set_headers_mark(key, group_name, articles, field, value):
     """Set 'seen' or 'bookmarked' on a list of article numbers."""
@@ -513,8 +535,9 @@ def find_header_by_message_id(key, message_id):
 def prune_old_headers(days):
     """Delete cached headers older than ``days``, sparing marked posts.
 
-    Bookmarked posts and watched threads are kept. Returns the number of
-    deleted rows (0 when retention is off).
+    Bookmarked, tagged and noted posts are kept, as are watched threads,
+    their replies (matched through References) and undated posts. Returns
+    the number of deleted rows (0 when retention is off).
     """
     days = int(days or 0)
     if days <= 0:
@@ -523,8 +546,12 @@ def prune_old_headers(days):
     with _connection() as con:
         with con:
             cursor = con.execute(
-                "DELETE FROM headers WHERE timestamp < ? AND bookmarked = 0 "
-                "AND message_id NOT IN (SELECT message_id FROM watched)",
+                "DELETE FROM headers WHERE timestamp > 0 AND timestamp < ? "
+                "AND bookmarked = 0 AND COALESCE(tag, '') = '' "
+                "AND COALESCE(note, '') = '' "
+                "AND message_id NOT IN (SELECT message_id FROM watched) "
+                "AND NOT EXISTS (SELECT 1 FROM watched w "
+                "WHERE instr(headers.refs, w.message_id) > 0)",
                 (cutoff,),
             )
             removed = cursor.rowcount
@@ -650,7 +677,7 @@ def watched_ids(key, group_name):
 QUEUE_FIELDS = {
     "name", "temp_path", "final_dir", "expected_parts", "total_bytes",
     "priority", "position", "status", "error", "batch", "final_path",
-    "pause_kind", "category", "start_after", "retry_count",
+    "pause_kind", "category", "start_after", "retry_count", "password",
 }
 
 
@@ -1218,8 +1245,8 @@ def load_history(server, search="", limit=2000):
     args = [server]
     for term in terms:
         where.append(
-            "(LOWER(name) LIKE ? OR LOWER(group_name) LIKE ? OR LOWER(path) LIKE ? "
-            "OR LOWER(status) LIKE ?)"
+            "(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(group_name) LIKE ? ESCAPE '\\' "
+            "OR LOWER(path) LIKE ? ESCAPE '\\' OR LOWER(status) LIKE ? ESCAPE '\\')"
         )
         pattern = like_pattern(term)
         args.extend([pattern] * 4)

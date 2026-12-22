@@ -21,6 +21,7 @@ from .parsing import (
     file_category,
     group_category,
     parse_subject,
+    scrambled_name,
 )
 from .ui_icons import category_icon, icon
 
@@ -77,6 +78,7 @@ class GroupModel(QAbstractTableModel):
         # (name, article_count, description, posting_status, search_key)
         self._all = []
         self._rows = []
+        self._subscribed = set()
         self._sort = (0, Qt.AscendingOrder)
 
     @property
@@ -113,6 +115,14 @@ class GroupModel(QAbstractTableModel):
                              group_category(name, description)))
         self._all = prepared
 
+    def set_subscribed(self, names):
+        """Mark already-subscribed groups in the master list."""
+        self._subscribed = set(names)
+        if self._rows:
+            self.dataChanged.emit(
+                self.index(0, 0), self.index(len(self._rows) - 1, 0)
+            )
+
     def apply_filter(self, text="", hide_empty=False, category=""):
         terms = text.lower().split()
         self.beginResetModel()
@@ -144,7 +154,11 @@ class GroupModel(QAbstractTableModel):
             return None
         row = self._rows[index.row()]
         if role == Qt.DisplayRole:
+            if index.column() == 0 and row[0] in self._subscribed:
+                return f"✓ {row[0]}"
             return f"{row[1]:,}" if index.column() == 1 else row[index.column()]
+        if role == Qt.ForegroundRole and index.column() == 0 and row[0] in self._subscribed:
+            return QColor(_theme_colours()["ok"])
         if role == Qt.TextAlignmentRole and index.column() == 1:
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ForegroundRole and index.column() == 3:
@@ -312,6 +326,18 @@ FILE_TYPE_FILTERS = [
 ]
 
 
+def walk_nodes(node):
+    """Every node of a subtree, depth first, without recursion.
+
+    Deep reply chains must not hit Python's recursion limit.
+    """
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        stack.extend(current.children)
+
+
 class PostNode:
     """A row in the posts tree: a file, a collection, or a threaded text post."""
     __slots__ = (
@@ -338,15 +364,26 @@ class PostNode:
 
     @property
     def cached_parts(self):
-        return len(self.parts) + sum(child.cached_parts for child in self.children)
+        return sum(len(node.parts) for node in walk_nodes(self))
 
     @property
     def expected_parts(self):
         if self.kind == "thread":
             return self.cached_parts
-        if self.kind == "collection":
-            return sum(child.expected_parts for child in self.children)
-        return max(self.declared_total, self.cached_parts, 1)
+        # Bottom-up over the subtree: children before parents, no recursion.
+        expected = {}
+        for node in reversed(list(walk_nodes(self))):
+            if node.kind == "thread":
+                expected[id(node)] = node.cached_parts
+            elif node.kind in ("collection", "release"):
+                expected[id(node)] = sum(
+                    expected[id(child)] for child in node.children
+                )
+            else:
+                expected[id(node)] = max(
+                    node.declared_total, len(node.parts), 1
+                )
+        return expected[id(self)]
 
     @property
     def completion(self):
@@ -355,15 +392,15 @@ class PostNode:
 
     @property
     def size(self):
-        return sum(part["bytes"] for part in self.parts) + sum(child.size for child in self.children)
+        return sum(part["bytes"] for node in walk_nodes(self) for part in node.parts)
 
     @property
     def newest_pair(self):
         """(raw date, epoch) of the newest part in this subtree."""
-        pairs = [child.newest_pair for child in self.children]
-        if self.parts:
-            part = max(self.parts, key=lambda item: item["timestamp"])
-            pairs.append((part["date"], part["timestamp"]))
+        pairs = [
+            (part["date"], part["timestamp"])
+            for node in walk_nodes(self) for part in node.parts
+        ]
         return max(pairs, key=lambda pair: pair[1], default=("", 0))
 
     @property
@@ -380,38 +417,32 @@ class PostNode:
     @property
     def seen(self):
         if self.kind == "thread":
-            return (
-                all(part["seen"] for part in self.parts)
-                and all(child.seen for child in self.children)
+            return all(
+                part["seen"] for node in walk_nodes(self) for part in node.parts
             )
-        if self.kind == "collection":
+        if self.kind in ("collection", "release"):
             return all(child.seen for child in self.children)
         return bool(self.parts) and all(part["seen"] for part in self.parts)
 
     @property
     def bookmarked(self):
-        return (
-            any(part["bookmarked"] for part in self.parts)
-            or any(child.bookmarked for child in self.children)
+        return any(
+            part["bookmarked"] for node in walk_nodes(self) for part in node.parts
         )
 
     @property
     def articles(self):
-        articles = [part["article"] for part in self.parts]
-        for child in self.children:
-            articles.extend(child.articles)
-        return articles
+        return [
+            part["article"] for node in walk_nodes(self) for part in node.parts
+        ]
 
     @property
     def all_parts(self):
-        parts = list(self.parts)
-        for child in self.children:
-            parts.extend(child.all_parts)
-        return parts
+        return [part for node in walk_nodes(self) for part in node.parts]
 
     @property
     def reply_count(self):
-        return sum(1 + child.reply_count for child in self.children)
+        return sum(1 for node in walk_nodes(self) if node is not self)
 
     @property
     def tag(self):
@@ -427,25 +458,124 @@ class PostNode:
     @property
     def health(self):
         """Sampled availability (0-100), averaged over a collection's files."""
-        if self.kind == "collection":
+        if self.kind in ("collection", "release"):
             values = [child.health for child in self.children if child.health >= 0]
             return round(sum(values) / len(values)) if values else -1
         return self.health_value
 
+SCRAMBLED_GAP = 30  # seconds between parts of one scrambled upload
+SCRAMBLED_PREFIX = "scrambled:"
+
+
+def _merge_named_clusters(rows, keys):
+    """Union scrambled clusters that share a discovered yEnc name and size."""
+    parent = {}
+
+    def find(key):
+        root = key
+        while parent.get(root, root) != root:
+            root = parent[root]
+        while parent.get(key, key) != key:
+            parent[key], key = root, parent[key]
+        return root
+
+    named = {}
+    for header, _parsed, group in rows:
+        key = keys.get(id(header))
+        name = (header.get("yenc_name") or "").strip().lower()
+        if key is None or not name:
+            continue
+        named.setdefault(
+            (group, header["author"], name, int(header.get("yenc_size") or 0)), []
+        ).append(key)
+    for members in named.values():
+        for key in members[1:]:
+            root, other = find(members[0]), find(key)
+            if root != other:
+                parent[other] = root
+    for header_id, key in keys.items():
+        keys[header_id] = find(key)
+
+
+def _collection_keys(rows):
+    """The collection key of every header, clustering fully scrambled posts.
+
+    Random subjects give every article its own base, so they would scatter
+    into one row each. They are clustered by what the OVER headers still say:
+    same poster and group, a tight posting window, and a uniform segment-size
+    profile (only the final part is smaller). Clusters that a probe has named
+    are merged by yEnc name and size.
+    """
+    keys = {}
+    buckets = {}
+    for header, parsed, group in rows:
+        if not parsed["total"] and scrambled_name(parsed["name"]):
+            buckets.setdefault((group, header["author"]), []).append((header, parsed))
+        else:
+            keys[id(header)] = (
+                group, header["author"], parsed["base"], parsed["collection_total"],
+            )
+    for (group, author), members in buckets.items():
+        members.sort(key=lambda pair: (
+            pair[0].get("timestamp") or 0, pair[0].get("article") or 0,
+        ))
+        cluster = 0
+        last_stamp = last_size = None
+        smaller_seen = False
+        started = False
+        for header, parsed in members:
+            stamp = header.get("timestamp") or 0
+            size = header.get("bytes") or 0
+            split = started and (
+                (last_stamp and stamp and stamp - last_stamp > SCRAMBLED_GAP)
+                or (last_size and size > last_size and smaller_seen)
+            )
+            if split:
+                cluster += 1
+                smaller_seen = False
+                last_size = None
+            keys[id(header)] = (
+                group, author, f"{SCRAMBLED_PREFIX}{cluster}",
+                parsed["collection_total"],
+            )
+            started = True
+            if last_size and size and size < last_size:
+                smaller_seen = True
+            if size:
+                last_size = size
+            if stamp:
+                last_stamp = stamp
+    _merge_named_clusters(rows, keys)
+    return keys
+
+
 def build_post_nodes(headers, group_name=""):
     """Turn flat header dicts into collection/file nodes."""
-    files = {}
+    rows = []
     for header in headers:
         parsed = parse_subject(header["subject"])
         group = header.get("group_name") or group_name
-        collection_key = (group, header["author"], parsed["base"], parsed["collection_total"])
+        rows.append((header, parsed, group))
+    collection_keys = _collection_keys(rows)
+    files = {}
+    for header, parsed, group in rows:
+        collection_key = collection_keys[id(header)]
+        yenc_name = (header.get("yenc_name") or "").strip()
         if parsed["total"]:
             file_key = (collection_key, parsed["name"].lower(), parsed["total"])
+        elif yenc_name:
+            # A probe learned the real yEnc name: join the parts by it.
+            file_key = (
+                collection_key, yenc_name.lower(),
+                int(header.get("yenc_size") or 0), "yenc",
+            )
         else:
             file_key = (collection_key, parsed["name"].lower(), 0, header["article"])
         node = files.get(file_key)
         if node is None:
-            node = PostNode("file", parsed["name"], header["author"], group)
+            node = PostNode(
+                "file", yenc_name or parsed["name"], header["author"], group
+            )
             node.collection_key = collection_key
             files[file_key] = node
         node.parts.append(header)
@@ -463,8 +593,11 @@ def build_post_nodes(headers, group_name=""):
             roots.append(children[0])
             continue
         tag_total = key[3]
-        root = PostNode("collection", common_title([child.name for child in children]),
-                        children[0].author, children[0].group)
+        if key[2].startswith(SCRAMBLED_PREFIX):
+            title = f"Scrambled upload ({len(children)} file(s))"
+        else:
+            title = common_title([child.name for child in children])
+        root = PostNode("collection", title, children[0].author, children[0].group)
         root.collection_key = key
         root.collection_total = tag_total
         root.children = children
@@ -549,14 +682,21 @@ def build_thread_nodes(headers, group_name=""):
     return roots
 
 def filter_thread_nodes(nodes, hide_seen=False):
-    """Recursively drop fully-seen threads when 'hide seen' is on."""
-    kept = []
-    for node in nodes:
-        node.children = filter_thread_nodes(node.children, hide_seen)
-        if hide_seen and node.seen:
-            continue
-        kept.append(node)
-    return kept
+    """Drop fully-seen threads when 'hide seen' is on (iterative)."""
+    if not hide_seen:
+        return nodes
+    order = []
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        order.append(node)
+        stack.extend(node.children)
+    keep = set()
+    for node in reversed(order):  # children before parents
+        node.children = [child for child in node.children if child in keep]
+        if not node.seen:
+            keep.add(node)
+    return [node for node in nodes if node in keep]
 
 class PostTreeModel(QAbstractItemModel):
     """Tree of upload collections/files, or threaded text posts."""
@@ -821,6 +961,7 @@ class QueueModel(QAbstractItemModel):
         self._roots = []
         self._items = []          # flat list, in queue order
         self._postprocess_active = ""
+        self._sort = None
 
     # -- population --------------------------------------------------------
     def set_items(self, items):
@@ -837,11 +978,15 @@ class QueueModel(QAbstractItemModel):
             child.parent = root
             root.children.append(child)
         self._roots = list(batches.values())
+        self._index_nodes()
+        self._sort_nodes()
+        self.endResetModel()
+
+    def _index_nodes(self):
         for row, root in enumerate(self._roots):
             root.row = row
             for child_row, child in enumerate(root.children):
                 child.row = child_row
-        self.endResetModel()
 
     def set_postprocess_active(self, batch):
         self._postprocess_active = batch or ""
@@ -869,6 +1014,75 @@ class QueueModel(QAbstractItemModel):
                     seen.add(id(leaf.item))
                     items.append(leaf.item)
         return items
+
+    def _node_values(self, node):
+        """(name, bytes, percent, speed, eta, status, server) for sorting."""
+        if node.item is not None:
+            item = node.item
+            total = item["total_bytes"]
+            expected = max(1, item["expected_parts"])
+            if total:
+                progress = item.get("progress_bytes", item["done_bytes"])
+                percent = min(100, round(100 * progress / total))
+            else:
+                percent = min(100, round(100 * item["done_parts"] / expected))
+            return (
+                item["name"].casefold(), total, percent,
+                float(item.get("speed") or 0), int(item.get("eta") or 0),
+                item["status"], item["server"],
+            )
+        items = [child.item for child in node.children]
+        total = sum(item["total_bytes"] for item in items)
+        done = sum(item.get("progress_bytes", item["done_bytes"]) for item in items)
+        parts = sum(item["done_parts"] for item in items)
+        expected = sum(item["expected_parts"] for item in items)
+        percent = (
+            min(100, round(100 * done / total)) if total
+            else min(100, round(100 * parts / expected)) if expected else 0
+        )
+        speed = float(sum(item.get("speed") or 0 for item in items))
+        eta = int((total - done) / speed) if speed and total > done else 0
+        return (
+            self._batch_label(node).casefold(), total, percent, speed, eta,
+            self._batch_status(node),
+            ",".join(sorted({item["server"] for item in items})),
+        )
+
+    def _index_for_node(self, node, column=0):
+        if node.parent is None:
+            return self.createIndex(node.row, column, node)
+        parent = self.createIndex(node.parent.row, 0, node.parent)
+        return self.createIndex(node.row, column, node)
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        if column < 0:
+            return
+        self.layoutAboutToBeChanged.emit()
+        old_indexes = self.persistentIndexList()
+        old_nodes = [
+            (index.internalPointer(), index.column()) for index in old_indexes
+        ]
+        self._sort = (column, order)
+        self._sort_nodes()
+        new_indexes = [
+            self._index_for_node(node, column) for node, column in old_nodes
+        ]
+        self.changePersistentIndexList(old_indexes, new_indexes)
+        self.layoutChanged.emit()
+
+    def _sort_nodes(self):
+        if self._sort is None:
+            return
+        column, order = self._sort
+        reverse = order == Qt.DescendingOrder
+        for root in self._roots:
+            root.children.sort(
+                key=lambda child: self._node_values(child)[column], reverse=reverse
+            )
+        self._roots.sort(
+            key=lambda root: self._node_values(root)[column], reverse=reverse
+        )
+        self._index_nodes()
 
     def refresh(self):
         if self._roots:
@@ -1060,6 +1274,9 @@ class QueueModel(QAbstractItemModel):
         node = index.internalPointer()
         if node.item is None:
             return base | Qt.ItemIsDropEnabled
+        if self._sort is not None:
+            # The visual order no longer matches the queue order.
+            return base | Qt.ItemIsDropEnabled
         return base | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
 
     def supportedDropActions(self):
@@ -1085,12 +1302,25 @@ class QueueModel(QAbstractItemModel):
             return False
         source = int(bytes(data.data(self.MIME_TYPE)).decode())
         node = parent.internalPointer() if parent.isValid() else None
-        if node is not None and node.item is not None:
-            target = self._flat_index(node.item)
-        elif node is not None and node.children and row >= 0:
-            target = self._flat_index(node.children[min(row, len(node.children) - 1)].item)
-        else:
-            target = row if row >= 0 else len(self._items)
+        target = len(self._items)
+        if node is not None:
+            if node.item is not None:
+                target = self._flat_index(node.item)
+            elif node.children:
+                if 0 <= row < len(node.children):
+                    target = self._flat_index(node.children[row].item)
+                elif row >= len(node.children):
+                    target = self._flat_index(node.children[-1].item) + 1
+                else:
+                    # Dropped on the release header: before its first file.
+                    target = self._flat_index(node.children[0].item)
+        elif 0 <= row < len(self._roots):
+            # Dropped between releases: before that release's first file.
+            first = self._roots[row].children
+            if first:
+                target = self._flat_index(first[0].item)
+        if target < 0:
+            return False
         if target > source:
             target -= 1
         self.rows_reordered.emit(source, target)
@@ -1109,11 +1339,48 @@ class HistoryModel(QAbstractTableModel):
     def __init__(self):
         super().__init__()
         self._rows = []
+        self._sort = None
 
     def set_rows(self, rows):
         self.beginResetModel()
         self._rows = list(rows)
+        self._apply_sort()
         self.endResetModel()
+
+    def _sort_key(self, row, column):
+        return {
+            0: (row[self.NAME] or "").casefold(),
+            1: (row[self.GROUP] or "").casefold(),
+            2: int(row[self.SIZE] or 0),
+            3: (row[self.STATUS] or "").casefold(),
+            4: row[self.CREATED] or "",
+            5: (row[self.PATH] or "").casefold(),
+        }.get(column, "")
+
+    def _apply_sort(self):
+        if self._sort is None:
+            return
+        column, order = self._sort
+        self._rows.sort(
+            key=lambda row: self._sort_key(row, column),
+            reverse=order == Qt.DescendingOrder,
+        )
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        if column < 0:
+            return
+        self.layoutAboutToBeChanged.emit()
+        old_indexes = self.persistentIndexList()
+        old_rows = [self._rows[index.row()] for index in old_indexes]
+        self._sort = (column, order)
+        self._apply_sort()
+        positions = {id(row): number for number, row in enumerate(self._rows)}
+        new_indexes = [
+            self.index(positions[id(row)], index.column())
+            for row, index in zip(old_rows, old_indexes)
+        ]
+        self.changePersistentIndexList(old_indexes, new_indexes)
+        self.layoutChanged.emit()
 
     def row_at(self, row):
         return self._rows[row]

@@ -12,6 +12,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QInputDialog,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QTableWidgetItem,
 )
@@ -20,20 +21,25 @@ from .db import (
     cache_article,
     find_header_by_message_id,
     get_cached_article,
+    set_header_discovery,
     set_headers_note,
     set_headers_tag,
 )
 from .jobs import (
     ArticleFetchJob,
     AvailabilityJob,
+    ProbeJob,
 )
 from .models import (
     analyze_collection,
     file_role,
+    walk_nodes,
 )
 from .parsing import (
+    parse_subject,
     release_metadata,
 )
+from .probe import MAX_PROBES, is_par2_index
 from .ui_theme import article_stylesheet, mono_font
 from .utils import (
     collapse_quoted_lines,
@@ -189,22 +195,13 @@ class DetailsPanelMixin:
         self._select_node(node)
 
     def _find_post_node(self, message_id):
-        def walk(node):
-            if any(
-                normalize_message_id(part.get("message_id", "")) == message_id
-                for part in node.all_parts
-            ):
-                return node
-            for child in node.children:
-                found = walk(child)
-                if found is not None:
-                    return found
-            return None
-
         for root in self.post_model.roots():
-            found = walk(root)
-            if found is not None:
-                return found
+            for node in walk_nodes(root):
+                if any(
+                    normalize_message_id(part.get("message_id", "")) == message_id
+                    for part in node.parts
+                ):
+                    return node
         return None
 
     def _set_collapse_quotes(self, enabled):
@@ -705,6 +702,103 @@ class DetailsPanelMixin:
         self.availability_job.failed.connect(self._log)
         self.availability_job.cancelled.connect(self._log)
         self.availability_job.start()
+
+    PROBE_ALL_MAX = 100
+
+    def _probe_post(self, node, max_articles=MAX_PROBES):
+        """Fetch a few articles to learn the real names before downloading."""
+        if self.probe_job is not None and self.probe_job.isRunning():
+            self._log("A probe is already running.")
+            return
+        parts = [
+            {
+                "message_id": normalize_message_id(part["message_id"]),
+                "name": part.get("subject", ""),
+                "article": part.get("article") or 0,
+            }
+            for part in node.all_parts if part.get("message_id")
+        ]
+        if not parts:
+            self._log("This post has no message-IDs to probe.")
+            return
+        parts.sort(key=self._probe_rank)
+        limit = min(len(parts), max_articles)
+        if max_articles > MAX_PROBES:
+            answer = QMessageBox.question(
+                self, "Probe all parts",
+                f"Download up to {limit} article(s) to discover every name? "
+                "That fetches their content.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+        self.probe_job = ProbeJob(dict(self.config), parts, max_articles, self)
+        self.probe_job.progress.connect(self._log)
+        self.probe_job.discovered.connect(
+            lambda result, target=node: self._probe_done(target, result)
+        )
+        self.probe_job.failed.connect(self._log)
+        self.probe_job.start()
+        self._log(f"Probing {limit} article(s) for real names…")
+
+    @staticmethod
+    def _probe_rank(part):
+        """PAR2 index first, then part 1, then the last part, then article order."""
+        parsed = parse_subject(part.get("name", ""))
+        last = bool(parsed["total"]) and parsed["part"] == parsed["total"]
+        return (
+            not is_par2_index(part.get("name", "")),
+            parsed["part"] != 1,
+            not last,
+            parsed["part"] or 0,
+            part.get("article") or 0,
+        )
+
+    def _probe_done(self, node, result):
+        files = result.get("files") or []
+        heads = result.get("parts") or {}
+        for entry in files[:8]:
+            self._log(f"PAR2: {entry['name']} ({human_size(entry['size'])})")
+        for metadata in list(heads.values())[:8]:
+            label = metadata.get("match") or metadata["name"] or "unnamed"
+            self._log(
+                f"yEnc: {label} ({human_size(metadata['size'])}, "
+                f"part {metadata['part']}/{metadata['total']})"
+            )
+        for listing in (result.get("archives") or {}).values():
+            if listing.get("encrypted_headers"):
+                self._log(f"{listing['kind']}: encrypted headers - password required.")
+            for entry in listing["entries"][:8]:
+                size = f" ({human_size(entry['size'])})" if entry["size"] else ""
+                self._log(f"{listing['kind']}: {entry['name']}{size}")
+        names = {entry["name"] for entry in files} or {
+            metadata.get("match") or metadata["name"]
+            for metadata in heads.values()
+            if metadata.get("match") or metadata["name"]
+        }
+        if not names:
+            self._log("The probe found no usable names.")
+            return
+        group = node.group or self.current_group or ""
+        articles = {
+            normalize_message_id(part["message_id"]): part["article"]
+            for part in node.all_parts if part.get("message_id")
+        }
+        saved = 0
+        for message_id, metadata in heads.items():
+            article = articles.get(normalize_message_id(message_id))
+            if article is None:
+                continue
+            set_header_discovery(
+                self._server_key(), group, article,
+                name=metadata.get("match") or metadata["name"],
+                size=metadata["size"], begin=metadata["begin"],
+            )
+            saved += 1
+        if saved:
+            self._log(f"Saved discovery for {saved} article(s); regrouping…")
+            self._reload_posts_async()
 
     def _availability_done(self, node, available, checked):
         percent = round(100 * available / checked) if checked else 0

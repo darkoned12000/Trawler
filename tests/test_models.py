@@ -1,20 +1,23 @@
 """Qt item models: group lists, subscription sidebar and the posts tree."""
 import unittest
 
-from PySide6.QtCore import QModelIndex, Qt
+from PySide6.QtCore import QModelIndex, QPersistentModelIndex, Qt
 from PySide6.QtGui import QColor, QFont
 
 from tests.base import QtTestCase
 from trawler import models
 
 
-def header(article, subject, author="alice", ts=1_800_000_000, size=100, seen=0, bookmarked=0):
-    return {
+def header(article, subject, author="alice", ts=1_800_000_000, size=100, seen=0, bookmarked=0,
+           **extra):
+    row = {
         "article": article, "subject": subject, "author": author,
         "date": "Mon, 07 Dec 2026 10:00:00 +0000", "timestamp": ts,
         "bytes": size, "message_id": f"<m{article}>", "lines": 5,
         "seen": seen, "bookmarked": bookmarked,
     }
+    row.update(extra)
+    return row
 
 
 class GroupModelTests(QtTestCase):
@@ -154,6 +157,53 @@ class PostTreeModelTests(QtTestCase):
         roots = models.build_post_nodes([header(1, '"file.rar" yEnc (1/4)')], "alt.test")
         self.assertEqual(roots[0].completion, 25)
 
+    def test_scrambled_names_are_detected(self):
+        self.assertTrue(models.scrambled_name("a1b2c3d4e5f6"))
+        self.assertTrue(models.scrambled_name("x7k2m9q4z8p1"))
+        self.assertFalse(models.scrambled_name("movie.mkv"))
+        self.assertFalse(models.scrambled_name("Some Release Name"))
+        self.assertFalse(models.scrambled_name("12345678"))
+        self.assertFalse(models.scrambled_name("abc123"))
+
+    def test_scrambled_posts_cluster_by_poster_time_and_size(self):
+        roots = models.build_post_nodes([
+            header(1, "a1b2c3d4e5f6", ts=1000, size=750),
+            header(2, "0f1e2d3c4b5a", ts=1010, size=750),
+            header(3, "deadbeefcafe", ts=1020, size=400),
+        ], "alt.test")
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0].kind, "collection")
+        self.assertEqual(len(roots[0].children), 3)
+
+    def test_scrambled_posts_split_across_a_time_gap(self):
+        roots = models.build_post_nodes([
+            header(1, "a1b2c3d4e5f6", ts=1000, size=750),
+            header(2, "0f1e2d3c4b5a", ts=1000 + models.SCRAMBLED_GAP + 60, size=750),
+        ], "alt.test")
+        self.assertEqual(len(roots), 2)
+
+    def test_scrambled_posts_split_when_segment_sizes_restart(self):
+        # First upload: 750, 750, 400 (small final part); then a new upload.
+        roots = models.build_post_nodes([
+            header(1, "a1b2c3d4e5f6", ts=1000, size=750),
+            header(2, "0f1e2d3c4b5a", ts=1001, size=750),
+            header(3, "deadbeefcafe", ts=1002, size=400),
+            header(4, "cafebabe1234", ts=1003, size=750),
+        ], "alt.test")
+        self.assertEqual(len(roots), 2)
+
+    def test_scrambled_clusters_merge_on_a_common_yenc_name(self):
+        roots = models.build_post_nodes([
+            header(1, "a1b2c3d4e5f6", ts=1000, size=750,
+                   yenc_name="Real.Movie.mkv", yenc_size=1500),
+            header(2, "0f1e2d3c4b5a", ts=2000, size=750,
+                   yenc_name="Real.Movie.mkv", yenc_size=1500),
+        ], "alt.test")
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0].kind, "file")
+        self.assertEqual(roots[0].name, "Real.Movie.mkv")
+        self.assertEqual(len(roots[0].parts), 2)
+
 
 class QueueModelTests(QtTestCase):
     def item(self, name, **overrides):
@@ -202,6 +252,66 @@ class QueueModelTests(QtTestCase):
             model.data(model.index(0, 0), Qt.DecorationRole).isNull()
         )
 
+    def test_sorting_reorders_and_survives_a_rebuild(self):
+        model = models.QueueModel()
+        items = [
+            self.item("small.bin", total_bytes=100, done_bytes=100, progress_bytes=100),
+            self.item("big.bin", total_bytes=900, done_bytes=100, progress_bytes=100),
+            self.item("mid.bin", total_bytes=500, done_bytes=100, progress_bytes=100),
+        ]
+        model.set_items(items)
+        model.sort(1, Qt.DescendingOrder)  # size, biggest first
+        names = [
+            model.node_at(model.index(row, 0)).children[0].item["name"]
+            for row in range(model.rowCount())
+        ]
+        self.assertEqual(names, ["big.bin", "mid.bin", "small.bin"])
+        model.set_items(items)  # a rebuild keeps the sort
+        names = [
+            model.node_at(model.index(row, 0)).children[0].item["name"]
+            for row in range(model.rowCount())
+        ]
+        self.assertEqual(names, ["big.bin", "mid.bin", "small.bin"])
+
+    def test_sorting_keeps_persistent_indexes(self):
+        model = models.QueueModel()
+        model.set_items([
+            self.item("small.bin", total_bytes=100),
+            self.item("big.bin", total_bytes=900),
+        ])
+        target = model.index(0, 0)
+        node = target.internalPointer()
+        persistent = QPersistentModelIndex(target)
+        model.sort(1, Qt.DescendingOrder)
+        self.assertIs(persistent.internalPointer(), node)
+        self.assertEqual(persistent.row(), 1)
+
+    def test_drop_maps_to_the_release_under_the_cursor(self):
+        model = models.QueueModel()
+        items = [
+            self.item("a1", batch="a"), self.item("a2", batch="a"),
+            self.item("b1", batch="b"), self.item("b2", batch="b"),
+        ]
+        model.set_items(items)
+        received = []
+        model.rows_reordered.connect(lambda s, t: received.append((s, t)))
+        # Drag b1 onto the first release's header: it goes before that release.
+        mime = model.mimeData([model.index(0, 0, model.index(1, 0))])
+        self.assertTrue(model.dropMimeData(mime, Qt.MoveAction, -1, 0, model.index(0, 0)))
+        self.assertEqual(received.pop(), (2, 0))
+        # Dropping between releases targets that release's first file.
+        mime = model.mimeData([model.index(0, 0, model.index(0, 0))])
+        self.assertTrue(model.dropMimeData(mime, Qt.MoveAction, 1, 0, QModelIndex()))
+        self.assertEqual(received.pop(), (0, 1))
+
+    def test_sorting_disables_dragging(self):
+        model = models.QueueModel()
+        model.set_items([self.item("a"), self.item("b")])
+        index = model.index(0, 0, model.index(0, 0))
+        self.assertTrue(model.flags(index) & Qt.ItemIsDragEnabled)
+        model.sort(0, Qt.AscendingOrder)
+        self.assertFalse(model.flags(model.index(0, 0, model.index(0, 0))) & Qt.ItemIsDragEnabled)
+
     def test_health_column(self):
         roots = models.build_post_nodes([header(1, "Post")], "alt.test")
         model = models.PostTreeModel()
@@ -209,6 +319,65 @@ class QueueModelTests(QtTestCase):
         self.assertEqual(model.data(model.index(0, 1)), "")
         roots[0].health_value = 80
         self.assertEqual(model.data(model.index(0, 1)), "80%")
+
+
+class HistoryModelTests(QtTestCase):
+    def test_sorting_by_size_survives_a_reload(self):
+        model = models.HistoryModel()
+        rows = [
+            (1, "b", "g", 500, "completed", "/p", "", "2026-01-01"),
+            (2, "a", "g", 100, "completed", "/p", "", "2026-01-02"),
+            (3, "c", "g", 900, "completed", "/p", "", "2026-01-03"),
+        ]
+        model.set_rows(rows)
+        model.sort(2, Qt.AscendingOrder)
+        self.assertEqual([model.row_at(r)[1] for r in range(3)], ["a", "b", "c"])
+        model.set_rows(list(reversed(rows)))
+        self.assertEqual([model.row_at(r)[1] for r in range(3)], ["a", "b", "c"])
+
+
+class HistorySortPersistentTests(QtTestCase):
+    def test_sorting_keeps_persistent_indexes(self):
+        model = models.HistoryModel()
+        model.set_rows([
+            (1, "b", "g", 1, "completed", "/p", "", "2026-01-01"),
+            (2, "a", "g", 2, "completed", "/p", "", "2026-01-02"),
+        ])
+        persistent = QPersistentModelIndex(model.index(0, 0))
+        model.sort(0, Qt.AscendingOrder)
+        self.assertEqual(persistent.row(), 1)
+        self.assertEqual(persistent.data(), "b")
+
+
+class DeepChainTests(QtTestCase):
+    @staticmethod
+    def part(article):
+        return {
+            "article": article, "message_id": f"<d{article}>",
+            "date": "Mon, 07 Dec 2026 10:00:00 +0000", "timestamp": 1,
+            "bytes": 10, "seen": 0, "bookmarked": 0,
+        }
+
+    def test_deep_reply_chains_do_not_recurse(self):
+        root = models.PostNode("thread", "root")
+        root.parts.append(self.part(1))
+        node = root
+        for number in range(1500):
+            child = models.PostNode("thread", f"reply {number}")
+            child.parts.append(self.part(number + 2))
+            child.parent = node
+            node.children.append(child)
+            node = child
+        # Every one of these used to raise RecursionError.
+        self.assertEqual(root.cached_parts, 1501)
+        self.assertFalse(root.seen)
+        self.assertEqual(root.reply_count, 1500)
+        self.assertEqual(len(root.all_parts), 1501)
+        self.assertEqual(len(root.articles), 1501)
+        self.assertEqual(root.size, 15010)
+        self.assertFalse(root.bookmarked)
+        self.assertEqual(root.newest_pair[1], 1)
+        self.assertEqual(models.filter_thread_nodes([root], hide_seen=True), [root])
 
 
 class SummaryTests(QtTestCase):

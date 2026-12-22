@@ -2,7 +2,7 @@
 import html
 
 from PySide6.QtCore import QLocale, Qt, Signal
-from PySide6.QtGui import QGuiApplication, QPalette
+from PySide6.QtGui import QDesktopServices, QPalette
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -127,4 +127,4 @@ class LearningView(QWidget):
         elif scheme == "action":
             self.action_requested.emit(target)
         else:
-            QGuiApplication.openUrl(url)
+            QDesktopServices.openUrl(url)

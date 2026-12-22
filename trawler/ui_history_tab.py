@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -52,6 +52,8 @@ class HistoryView(QWidget):
         self.table.setSelectionMode(QTableView.SingleSelection)
         self.table.setEditTriggers(QTableView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
+        self.table.setSortingEnabled(True)
         self.table.verticalHeader().hide()
         self._setup_columns(self.table, "history", [300, 180, 90, 80, 140, 260])
         layout.addWidget(self.table, 1)
@@ -111,4 +113,4 @@ class HistoryView(QWidget):
         if target.is_file():
             target = target.parent
         if target.exists():
-            QGuiApplication.openUrl(QUrl.fromLocalFile(str(target)))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))

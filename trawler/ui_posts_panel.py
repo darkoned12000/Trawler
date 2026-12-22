@@ -54,6 +54,7 @@ from .models import (
     filter_thread_nodes,
     format_summary,
     post_summary,
+    walk_nodes,
 )
 from .parsing import (
     parse_natural_query,
@@ -823,6 +824,12 @@ class PostsPanelMixin:
         if any(part.get("message_id") for part in node.all_parts):
             check = menu.addAction(self.tr("Check availability (sample)"))
             check.triggered.connect(lambda: self._check_availability(node))
+            probe_action = menu.addAction(self.tr("Probe real names…"))
+            probe_action.triggered.connect(lambda: self._probe_post(node))
+            probe_all = menu.addAction(self.tr("Probe all parts…"))
+            probe_all.triggered.connect(
+                lambda: self._probe_post(node, self.PROBE_ALL_MAX)
+            )
         menu.addSeparator()
         expand = menu.addAction(self.tr("Expand all"))
         expand.triggered.connect(self.post_tree.expandAll)
@@ -836,15 +843,11 @@ class PostsPanelMixin:
 
     def _mark_watched(self, roots, watched):
         """Flag watched nodes; returns how many watched roots have unread posts."""
-        def mark(node):
-            if node.parts:
-                message_id = normalize_message_id(node.parts[0].get("message_id", ""))
-                node.watched = message_id in watched
-            for child in node.children:
-                mark(child)
-
         for root in roots:
-            mark(root)
+            for node in walk_nodes(root):
+                if node.parts:
+                    message_id = normalize_message_id(node.parts[0].get("message_id", ""))
+                    node.watched = message_id in watched
         return sum(1 for root in roots if root.watched and not root.seen)
 
     def _toggle_watch(self, node):
@@ -858,15 +861,9 @@ class PostsPanelMixin:
         self._reload_posts_async()
 
     def _jump_to_next_unread(self):
-        nodes = []
-
-        def walk(node):
-            nodes.append(node)
-            for child in node.children:
-                walk(child)
-
-        for root in self.post_model.roots():
-            walk(root)
+        nodes = [
+            node for root in self.post_model.roots() for node in walk_nodes(root)
+        ]
         if not nodes:
             return
         current = (

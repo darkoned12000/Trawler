@@ -26,6 +26,23 @@ STATUS_COLOURS_DARK = {
     "muted": "#8a8f98", "info": "#6aa9e9", "accent": "#6aa9e9",
 }
 
+# Colours for status lines (the Servers page progress): a label, its
+# value and informational text.
+STATUS_TEXT_COLOURS = {
+    "label": "#9a6700", "value": "#2e7d32", "info": "#1565c0",
+    "error": "#a93226",
+}
+STATUS_TEXT_COLOURS_DARK = {
+    "label": "#e5c07b", "value": "#98c379", "info": "#61afef",
+    "error": "#ef6b5e",
+}
+
+
+def status_text_colours(palette):
+    """Colours for status lines, matching the palette's theme."""
+    dark = palette.color(QPalette.Window).lightness() < 128
+    return STATUS_TEXT_COLOURS_DARK if dark else STATUS_TEXT_COLOURS
+
 # --------------------------------------------------------------------------
 # Per-theme effects: a small extra stylesheet appended after the base rules
 # (so it wins the cascade). Each function gets the palette-derived colours and
@@ -565,6 +582,7 @@ def build_stylesheet(palette, theme=None):
     muted = palette.color(QPalette.PlaceholderText).name()
     surface = palette.color(QPalette.Base).name()
     border = palette.color(QPalette.Mid).name()
+    status = status_colours(palette)
     header_bg = palette.color(QPalette.AlternateBase).name()
     button_bg = palette.color(QPalette.Button).name()
     hover_bg = palette.color(QPalette.Midlight).name()
@@ -599,7 +617,8 @@ def build_stylesheet(palette, theme=None):
         QTabBar::tab:selected {{ color: {accent}; border-bottom: 2px solid {accent}; }}
         QTabBar::tab:hover:!selected {{ background: {hover_bg}; }}
 
-        QLineEdit, QComboBox, QSpinBox, QTimeEdit {{
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit,
+        QDateTimeEdit, QListWidget, QPlainTextEdit, QTextEdit, QTextBrowser {{
             min-height: 26px;
             padding: 1px 8px;
             border: 1px solid {border};
@@ -609,9 +628,25 @@ def build_stylesheet(palette, theme=None):
             selection-background-color: {accent};
             selection-color: {selection_text};
         }}
-        QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTimeEdit:focus {{
+        QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+        QTimeEdit:focus, QDateTimeEdit:focus, QListWidget:focus {{
             border: 1px solid {accent};
         }}
+        QCheckBox::indicator, QRadioButton::indicator {{
+            width: 14px;
+            height: 14px;
+            border: 1px solid {border};
+            border-radius: 3px;
+            background: {surface};
+        }}
+        QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
+            border-color: {accent};
+        }}
+        QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
+            background: {accent};
+            border-color: {accent};
+        }}
+        QRadioButton::indicator {{ border-radius: 7px; }}
 
         QPushButton, QToolButton {{
             min-height: 26px;
@@ -631,6 +666,7 @@ def build_stylesheet(palette, theme=None):
             padding: 3px 14px;
         }}
         QPushButton#primaryBtn:hover {{ background: {accent_hover}; }}
+        QPushButton#dangerBtn:enabled {{ color: {status["error"]}; }}
         QPushButton#primaryBtn:disabled {{ background: {disabled_bg}; color: {muted}; }}
         QPushButton#quickAction {{
             min-height: 30px;

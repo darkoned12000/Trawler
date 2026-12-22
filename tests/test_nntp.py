@@ -42,17 +42,27 @@ class HeaderProtocolTests(unittest.TestCase):
             client = self.connect(server)
             try:
                 results = list(client.body_many([
-                    "<msg1@example.com>", "<gone@example.com>", "<msg2@example.com>",
+                    "<msg1@example.com>", "<gone@example.com>", "msg2@example.com",
                 ]))
             finally:
                 client.quit()
+        # The caller's own IDs come back, bare or bracketed.
         self.assertEqual(
             [message_id for message_id, _body in results],
-            ["<msg1@example.com>", "<gone@example.com>", "<msg2@example.com>"],
+            ["<msg1@example.com>", "<gone@example.com>", "msg2@example.com"],
         )
         self.assertIn(b"Body of post 1.", results[0][1])
         self.assertIsNone(results[1][1])
         self.assertIn(b"Body of post 2.", results[2][1])
+
+    def test_login_connection_limit_is_not_an_auth_failure(self):
+        client = nntp.NNTPClient("127.0.0.1", 119, False)
+        with patch.object(client, "command", return_value=(502, "too many connections")):
+            with self.assertRaises(nntp.TooManyConnections):
+                client.login("user", "pass")
+        with patch.object(client, "command", return_value=(481, "authentication failed")):
+            with self.assertRaises(nntp.AuthenticationError):
+                client.login("user", "pass")
 
     def test_stat_many_windows_large_request_sets(self):
         articles = sample_articles(3)

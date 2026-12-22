@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QItemSelectionModel,
     Qt,
     QTimer,
     QUrl,
@@ -15,7 +16,6 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
-    QGuiApplication,
     QPalette,
 )
 from PySide6.QtWidgets import (
@@ -130,6 +130,10 @@ class DownloadsView(QWidget):
         self._preflight_batch = ""
         self._preflight_sizes = {}
         self._preflight_recovery_bytes = 0
+        self._preflight_pending = []
+        self._preflight_truncated = False
+        self._last_postprocess_passwords = []
+        self._last_postprocess_batch = None
         self._sleep_inhibitor = SleepInhibitor(self)
         self._play_item = 0
         self._play_player = ""
@@ -350,7 +354,7 @@ class DownloadsView(QWidget):
     def _start_preflight(self, batch, recovery_bytes):
         """Check a freshly imported batch before it starts downloading."""
         if self._preflight_job is not None and self._preflight_job.isRunning():
-            self._resume_preflight(batch)
+            self._preflight_pending.append((batch, recovery_bytes))
             return
         sizes = {}
         for item in self.queue_manager.items:
@@ -362,6 +366,7 @@ class DownloadsView(QWidget):
             self._resume_preflight(batch)
             return
         ids = list(sizes)[:self.PREFLIGHT_MAX]
+        self._preflight_truncated = len(ids) < len(sizes)
         self._preflight_batch = batch
         self._preflight_sizes = sizes
         self._preflight_recovery_bytes = recovery_bytes
@@ -379,7 +384,13 @@ class DownloadsView(QWidget):
         missing_bytes = sum(sizes.get(message_id, 0) for message_id in missing)
         verdict = self.preflight_verdict(len(missing), missing_bytes, recovery)
         if verdict == "complete":
-            self._log(f"Pre-flight: all {checked:,} checked part(s) are available.")
+            if self._preflight_truncated:
+                self._log(
+                    f"Pre-flight: no missing part among the first {checked:,} "
+                    f"of {len(sizes):,} part(s) (the rest was not checked)."
+                )
+            else:
+                self._log(f"Pre-flight: all {checked:,} part(s) are available.")
             self._resume_preflight(batch)
         elif verdict == "repairable":
             self._log(
@@ -400,10 +411,17 @@ class DownloadsView(QWidget):
                 self._resume_preflight(batch)
             else:
                 self._drop_preflight(batch)
+        self._run_next_preflight()
 
     def _preflight_failed(self, message):
         self._log(f"Pre-flight check failed: {message}")
         self._resume_preflight(self._preflight_batch)
+        self._run_next_preflight()
+
+    def _run_next_preflight(self):
+        if self._preflight_pending:
+            batch, recovery = self._preflight_pending.pop(0)
+            self._start_preflight(batch, recovery)
 
     def _resume_preflight(self, batch):
         for item in [
@@ -428,16 +446,27 @@ class DownloadsView(QWidget):
         for path, files, error in entries:
             if error is not None:
                 self._log(f"Watch folder: could not read {path.name}: {error}")
+                self._quarantine_watch_file(path)
                 continue
             self._log(f"Watch folder: importing {path.name}…")
             added = self._import_parsed(files, path.name)
-            if added <= 0 or processed is None:
+            if added < 0:
+                self._quarantine_watch_file(path)
+                continue
+            if processed is None:
                 continue
             try:
                 processed.mkdir(exist_ok=True)
                 path.rename(processed / path.name)
             except OSError:
                 pass  # leave it; duplicate detection skips it next time
+
+    def _quarantine_watch_file(self, path):
+        """Rename an unreadable watch-folder NZB so it is not retried forever."""
+        try:
+            path.rename(path.with_name(path.name + ".failed"))
+        except OSError:
+            pass
 
     # -- post-processing ---------------------------------------------------
     def _batch_finished(self, batch):
@@ -516,6 +545,7 @@ class DownloadsView(QWidget):
     def _start_postprocess(self, paths, passwords=(), batch=None):
         settings = self._postprocess_settings()
         if not any((settings["par2_verify"], settings["auto_extract"], settings["postprocess_script"])):
+            self._recovery_holds.pop(batch, None)
             return
         self.plugins.run_hook("postprocess", list(paths))
         self._postprocess_queue.append((list(paths), list(passwords), batch))
@@ -527,6 +557,8 @@ class DownloadsView(QWidget):
         if not self._postprocess_queue:
             return
         paths, embedded_passwords, batch = self._postprocess_queue.pop(0)
+        self._last_postprocess_passwords = list(embedded_passwords)
+        self._last_postprocess_batch = batch
         self._postprocess_batch = batch
         settings = self._postprocess_settings()
         if embedded_passwords:
@@ -648,6 +680,8 @@ class DownloadsView(QWidget):
         if not self._finished_job("postprocess_job"):
             return
         self._update_sleep_inhibitor()
+        self._postprocess_batch = None
+        self.queue_model.set_postprocess_active("")
         self.postprocess_cancel_btn.setEnabled(False)
         self.postprocess_retry_btn.setEnabled(bool(self._last_postprocess_paths))
         self._run_next_postprocess()
@@ -660,7 +694,7 @@ class DownloadsView(QWidget):
 
     def _open_postprocess_folder(self):
         if self._last_postprocess_folder:
-            QGuiApplication.openUrl(QUrl.fromLocalFile(self._last_postprocess_folder))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._last_postprocess_folder))
 
     def _retry_postprocess(self):
         if not self._last_postprocess_paths:
@@ -670,7 +704,9 @@ class DownloadsView(QWidget):
             return
         paths, self._last_postprocess_paths = self._last_postprocess_paths, []
         self.postprocess_retry_btn.setEnabled(False)
-        self._postprocess_queue.append((paths, [], None))
+        self._postprocess_queue.append((
+            paths, self._last_postprocess_passwords, self._last_postprocess_batch
+        ))
         self._run_next_postprocess()
 
     def _build_downloads_tab(self):
@@ -737,11 +773,18 @@ class DownloadsView(QWidget):
         self.queue_table.setRootIsDecorated(True)
         self.queue_table.setUniformRowHeights(True)
         self.queue_table.setAllColumnsShowFocus(True)
+        self.queue_table.header().setSortIndicator(-1, Qt.AscendingOrder)
+        self.queue_table.setSortingEnabled(True)
         self.queue_table.setSelectionBehavior(QTreeView.SelectRows)
         self.queue_table.setSelectionMode(QTreeView.ExtendedSelection)
         self.queue_table.setEditTriggers(QTreeView.NoEditTriggers)
         self.queue_table.setAlternatingRowColors(True)
-        self.queue_model.modelReset.connect(self.queue_table.expandAll)
+        self.queue_model.modelReset.connect(self._restore_queue_state)
+        self.queue_table.expanded.connect(self._queue_expanded)
+        self.queue_table.collapsed.connect(self._queue_collapsed)
+        self._collapsed_batches = set()
+        self._pending_queue_selection = set()
+        self._restoring_queue = False
         self.queue_table.setAccessibleName("Download queue")
         self.queue_table.setDragDropMode(QAbstractItemView.InternalMove)
         self.queue_table.setDragDropOverwriteMode(False)
@@ -952,6 +995,10 @@ class DownloadsView(QWidget):
                 self.queue_manager.resume_item(item["id"])
 
     def _refresh_queue_view(self):
+        # A reset is coming: remember what the user had selected.
+        self._pending_queue_selection = {
+            item["id"] for item in self._selected_queue_items()
+        }
         self.queue_model.set_postprocess_active(getattr(self, "_postprocess_batch", ""))
         self.queue_model.set_items(self.queue_manager.items)
         self.queue_changed.emit()
@@ -1021,7 +1068,10 @@ class DownloadsView(QWidget):
         needed = min(total, max(
             self.PLAY_MIN_BYTES, total * self.PLAY_PERCENT // 100,
         )) if total else self.PLAY_MIN_BYTES
-        if path.exists() and path.stat().st_size >= needed:
+        # The file is preallocated at full size, so completed bytes (not
+        # the file size) say how much of the front is really there.
+        done = int(item.get("done_bytes") or 0)
+        if path.exists() and done >= needed:
             self._play_timer.stop()
             self._launch_player(path)
 
@@ -1039,6 +1089,47 @@ class DownloadsView(QWidget):
             self._log(f"Could not start {player}: {exc}")
             return
         self._log(f"Playing {path.name} while it downloads ({player}).")
+
+    def _queue_expanded(self, index):
+        if self._restoring_queue:
+            return
+        node = self.queue_model.node_at(index)
+        if node is not None and node.item is None:
+            self._collapsed_batches.discard(node.batch)
+
+    def _queue_collapsed(self, index):
+        if self._restoring_queue:
+            return
+        node = self.queue_model.node_at(index)
+        if node is not None and node.item is None:
+            self._collapsed_batches.add(node.batch)
+
+    def _restore_queue_state(self):
+        """Expansion and selection survive the model reset of a refresh."""
+        self._restoring_queue = True
+        try:
+            self.queue_table.expandAll()
+            for row in range(self.queue_model.rowCount()):
+                index = self.queue_model.index(row, 0)
+                node = self.queue_model.node_at(index)
+                if node is not None and node.batch in self._collapsed_batches:
+                    self.queue_table.collapse(index)
+            selected = self._pending_queue_selection
+            if selected:
+                selection = self.queue_table.selectionModel()
+                selection.clearSelection()
+                for row in range(self.queue_model.rowCount()):
+                    parent = self.queue_model.index(row, 0)
+                    node = self.queue_model.node_at(parent)
+                    for child in node.children:
+                        if child.item["id"] in selected:
+                            selection.select(
+                                self.queue_model.index(child.row, 0, parent),
+                                QItemSelectionModel.Select | QItemSelectionModel.Rows,
+                            )
+        finally:
+            self._restoring_queue = False
+            self._pending_queue_selection = set()
 
     def _refresh_queue_values(self):
         self.queue_model.refresh()

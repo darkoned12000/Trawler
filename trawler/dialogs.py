@@ -2,6 +2,7 @@
 import fnmatch
 import html
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -45,6 +46,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTextEdit,
     QTimeEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -84,6 +86,7 @@ from .nzb import parse_nzb
 from .parsing import group_category, group_type
 from .posting import build_cancel_article
 from .postproc import find_tool
+from .ui_theme import status_text_colours
 from .utils import date_with_age, format_speed, human_size, redact_secrets
 
 
@@ -157,12 +160,10 @@ class ServerSettingsDialog(QDialog):
         self.server_down_btn = QPushButton("↓")
         self.server_down_btn.setToolTip("Move down")
         self.server_down_btn.setMaximumWidth(32)
-        self.server_apply_btn = QPushButton("Apply changes")
         server_buttons.addWidget(self.server_add_btn)
         server_buttons.addWidget(self.server_remove_btn)
         server_buttons.addWidget(self.server_up_btn)
         server_buttons.addWidget(self.server_down_btn)
-        server_buttons.addWidget(self.server_apply_btn)
         server_buttons.addStretch(1)
         server_layout.addLayout(server_buttons)
 
@@ -196,6 +197,7 @@ class ServerSettingsDialog(QDialog):
         self.block_remaining.setDecimals(2)
         self.block_remaining.setSuffix(" GB left")
         self.block_backbone = QLineEdit()
+        self.block_backbone.textChanged.connect(self._update_backbone_warning)
         self.block_backbone.setPlaceholderText("Backbone (e.g. Omicron, UsenetExpress)")
         self.proxy_type = QComboBox()
         self.proxy_type.addItem("No proxy", "")
@@ -210,38 +212,12 @@ class ServerSettingsDialog(QDialog):
         self.proxy_password = QLineEdit()
         self.proxy_password.setEchoMode(QLineEdit.Password)
         self.proxy_password_reveal = add_reveal_action(self.proxy_password)
-        password_note = QLabel(
-            "Stored in the system keyring when available, otherwise in the "
-            "config file (0600)."
-        )
-        password_note.setWordWrap(True)
-        password_note.setObjectName("mutedHint")
-        password_note.setMinimumHeight(password_note.fontMetrics().lineSpacing() * 2)
         self.test_btn = QPushButton("Test connection")
         self.fetch_btn = QPushButton("Download group list")
         self.port_scan_btn = QPushButton("Scan common ports")
         self.server_status = QLabel("Configure your provider connection.")
+        self.server_status.setTextFormat(Qt.RichText)
         self.server_status.setWordWrap(True)
-        form.addRow("Name", self.server_name)
-        form.addRow("Server address", self.host)
-        form.addRow("Port", self.port)
-        form.addRow("", self.use_ssl)
-        form.addRow("Username", self.username)
-        form.addRow("Password", self.password)
-        form.addRow("", self.remember_password)
-        form.addRow("", password_note)
-        form.addRow("Parallel connections", self.connections)
-        form.addRow("Priority", self.priority)
-        form.addRow("", self.server_enabled)
-        form.addRow("", self.server_block)
-        form.addRow("Block balance", self.block_remaining)
-        form.addRow("Backbone", self.block_backbone)
-        form.addRow("Proxy", self.proxy_type)
-        form.addRow("Proxy address", self.proxy_host)
-        form.addRow("Proxy port", self.proxy_port)
-        form.addRow("Proxy user", self.proxy_username)
-        form.addRow("Proxy password", self.proxy_password)
-        server_layout.addLayout(form)
         actions = QHBoxLayout()
         actions.addWidget(self.test_btn)
         actions.addWidget(self.fetch_btn)
@@ -252,12 +228,54 @@ class ServerSettingsDialog(QDialog):
         self.server_warning.setWordWrap(True)
         self.server_warning.setStyleSheet("color: #d9534f;")
         server_layout.addWidget(self.server_warning)
+        form.addRow("Name", self.server_name)
+        form.addRow("Server address", self.host)
+        port_row = QHBoxLayout()
+        port_row.addWidget(self.port)
+        port_row.addWidget(self.use_ssl)
+        port_row.addStretch(1)
+        form.addRow("Port", port_row)
+        form.addRow("Username", self.username)
+        form.addRow("Password", self.password)
+        remember_row = QHBoxLayout()
+        remember_row.addWidget(self.remember_password)
+        self.password_info_btn = QToolButton()
+        self.password_info_btn.setText("ⓘ")
+        self.password_info_btn.setToolTip(
+            "Where the password is stored"
+        )
+        self.password_info_btn.clicked.connect(self._show_password_info)
+        remember_row.addWidget(self.password_info_btn)
+        remember_row.addStretch(1)
+        form.addRow("", remember_row)
+        form.addRow("Parallel connections", self.connections)
+        form.addRow("Priority", self.priority)
+        role_row = QHBoxLayout()
+        role_row.addWidget(self.server_enabled)
+        role_row.addWidget(self.server_block)
+        role_row.addStretch(1)
+        form.addRow("Role", role_row)
+        backbone_row = QHBoxLayout()
+        backbone_row.addWidget(self.block_backbone, 1)
+        backbone_row.addWidget(self.block_remaining)
+        form.addRow("Backbone", backbone_row)
+        server_layout.addLayout(form)
+
+        proxy_box = QGroupBox("Proxy")
+        proxy_form = QFormLayout(proxy_box)
+        proxy_form.addRow("Type", self.proxy_type)
+        proxy_form.addRow("Address", self.proxy_host)
+        proxy_form.addRow("Port", self.proxy_port)
+        proxy_form.addRow("User", self.proxy_username)
+        proxy_form.addRow("Password", self.proxy_password)
+        server_layout.addWidget(proxy_box)
         self.server_entries = []
         self._load_servers(self.config)
         self._add_section(self.tr("Servers"), server_page)
 
         downloads_page = QWidget()
-        downloads_form = QFormLayout(downloads_page)
+        downloads_layout = QVBoxLayout(downloads_page)
+        downloads_form = QFormLayout()
         folder_row = QHBoxLayout()
         self.download_dir = QLineEdit(self.config.get("download_dir", ""))
         self.download_dir.setPlaceholderText(str(Path.home() / "Downloads" / "Trawler"))
@@ -277,11 +295,6 @@ class ServerSettingsDialog(QDialog):
         self.watch_browse = QPushButton("Browse…")
         watch_row.addWidget(self.nzb_watch_folder, 1)
         watch_row.addWidget(self.watch_browse)
-        self.sequential_download = QCheckBox(
-            "Download sequentially (for previewing media while it downloads)"
-        )
-        self.sequential_download.setChecked(bool(self.config.get("sequential_download", False)))
-        downloads_form.addRow("", self.sequential_download)
         downloads_form.addRow("NZB watch folder", watch_row)
         watch_note = QLabel(
             "New .nzb files dropped in this folder are imported and moved to an "
@@ -289,34 +302,48 @@ class ServerSettingsDialog(QDialog):
         )
         watch_note.setWordWrap(True)
         downloads_form.addRow(watch_note)
-        self.nntp_compression = QCheckBox(
-            "Use NNTP compression when fetching headers (disable if header downloads time out)"
+        downloads_layout.addLayout(downloads_form)
+
+        options_box = QGroupBox("Options")
+        options_layout = QVBoxLayout(options_box)
+        self.sequential_download = QCheckBox(
+            "Download sequentially (preview media while downloading)"
+        )
+        self.sequential_download.setChecked(bool(self.config.get("sequential_download", False)))
+        self.nntp_compression = QCheckBox("Use NNTP compression for header downloads")
+        self.nntp_compression.setToolTip(
+            "Disable this if header downloads time out on your provider"
         )
         self.nntp_compression.setChecked(bool(self.config.get("nntp_compression", True)))
-        downloads_form.addRow("", self.nntp_compression)
         self.pause_on_battery = QCheckBox("Pause downloads while on battery power")
         self.pause_on_battery.setChecked(bool(self.config.get("pause_on_battery", False)))
-        downloads_form.addRow("", self.pause_on_battery)
         self.inhibit_sleep = QCheckBox("Keep the computer awake while downloading")
         self.inhibit_sleep.setChecked(bool(self.config.get("inhibit_sleep", True)))
-        downloads_form.addRow("", self.inhibit_sleep)
         self.nzb_preflight = QCheckBox("Check NZB availability before downloading")
         self.nzb_preflight.setToolTip(
             "Hold an imported NZB until its parts were checked against the server"
         )
         self.nzb_preflight.setChecked(bool(self.config.get("nzb_preflight", True)))
-        downloads_form.addRow("", self.nzb_preflight)
+        for box in (
+            self.sequential_download, self.nntp_compression, self.pause_on_battery,
+            self.inhibit_sleep, self.nzb_preflight,
+        ):
+            options_layout.addWidget(box)
+        downloads_layout.addWidget(options_box)
+
+        limits_box = QGroupBox("Limits and maintenance")
+        limits_form = QFormLayout(limits_box)
         self.auto_retry_minutes = QSpinBox()
         self.auto_retry_minutes.setRange(0, 1440)
         self.auto_retry_minutes.setSuffix(" min")
         self.auto_retry_minutes.setSpecialValueText("No retry")
         self.auto_retry_minutes.setValue(int(self.config.get("auto_retry_minutes", 10)))
-        downloads_form.addRow("Retry failed downloads after", self.auto_retry_minutes)
+        limits_form.addRow("Retry failed downloads after", self.auto_retry_minutes)
         self.auto_retry_limit = QSpinBox()
         self.auto_retry_limit.setRange(0, 20)
         self.auto_retry_limit.setSuffix(" attempts")
         self.auto_retry_limit.setValue(int(self.config.get("auto_retry_limit", 2)))
-        downloads_form.addRow("Retry limit", self.auto_retry_limit)
+        limits_form.addRow("Retry limit", self.auto_retry_limit)
         self.min_post_age = QSpinBox()
         self.min_post_age.setRange(0, 24 * 60)
         self.min_post_age.setSuffix(" min")
@@ -325,7 +352,7 @@ class ServerSettingsDialog(QDialog):
         self.min_post_age.setToolTip(
             "Hold automated downloads this long so fresh posts can propagate"
         )
-        downloads_form.addRow("Minimum post age", self.min_post_age)
+        limits_form.addRow("Minimum post age", self.min_post_age)
         self.header_retention = QSpinBox()
         self.header_retention.setRange(0, 3650)
         self.header_retention.setSuffix(" days")
@@ -334,9 +361,11 @@ class ServerSettingsDialog(QDialog):
         self.header_retention.setToolTip(
             "Old cached headers are pruned at startup; bookmarked and watched posts are kept"
         )
-        downloads_form.addRow("Keep headers", self.header_retention)
+        limits_form.addRow("Keep headers", self.header_retention)
         self.maintain_db_btn = QPushButton("Maintain database…")
-        downloads_form.addRow("", self.maintain_db_btn)
+        limits_form.addRow("", self.maintain_db_btn)
+        downloads_layout.addWidget(limits_box)
+        downloads_layout.addStretch(1)
         self._add_section(self.tr("Downloads"), downloads_page)
         self.download_browse.clicked.connect(self._choose_download_dir)
         self.watch_browse.clicked.connect(lambda: self._choose_folder(self.nzb_watch_folder))
@@ -396,22 +425,32 @@ class ServerSettingsDialog(QDialog):
         self._add_section(self.tr("Bandwidth"), bandwidth_page)
 
         post_page = QWidget()
-        post_form = QFormLayout(post_page)
-        self.par2_verify = QCheckBox("Verify and repair with PAR2 when .par2 files are present")
+        post_layout = QVBoxLayout(post_page)
+        behaviour_box = QGroupBox("After downloading")
+        behaviour_layout = QVBoxLayout(behaviour_box)
+        self.par2_verify = QCheckBox("Verify and repair with PAR2")
+        self.par2_verify.setToolTip("Only runs when .par2 files are present")
         self.par2_verify.setChecked(bool(self.config.get("par2_verify", True)))
+        self.rar_recovery = QCheckBox("Try the RAR recovery record when PAR2 cannot repair")
+        self.rar_recovery.setChecked(bool(self.config.get("rar_recovery", True)))
         self.auto_extract = QCheckBox("Extract archives automatically")
         self.auto_extract.setChecked(bool(self.config.get("auto_extract", True)))
-        self.delete_after_extract = QCheckBox("Delete archives and PAR2 files after successful extraction")
+        self.delete_after_extract = QCheckBox("Delete archives and PAR2 files after extraction")
         self.delete_after_extract.setChecked(bool(self.config.get("delete_after_extract", False)))
-        post_form.addRow("", self.par2_verify)
-        self.rar_recovery = QCheckBox(
-            "Try the RAR recovery record when PAR2 cannot repair"
+        self.pause_encrypted_archives = QCheckBox(
+            "Pause when an archive is encrypted and no password is known"
         )
-        self.rar_recovery.setChecked(bool(self.config.get("rar_recovery", True)))
-        post_form.addRow("", self.rar_recovery)
-        post_form.addRow("", self.auto_extract)
-        post_form.addRow("", self.delete_after_extract)
+        self.pause_encrypted_archives.setChecked(
+            bool(self.config.get("pause_encrypted_archives", True))
+        )
+        for box in (
+            self.par2_verify, self.rar_recovery, self.auto_extract,
+            self.delete_after_extract, self.pause_encrypted_archives,
+        ):
+            behaviour_layout.addWidget(box)
+        post_layout.addWidget(behaviour_box)
 
+        post_form = QFormLayout()
         category_row = QHBoxLayout()
         self.category_folder = QLineEdit(self.config.get("category_folder", ""))
         self.category_folder.setPlaceholderText("Optional folder for extracted files")
@@ -424,14 +463,6 @@ class ServerSettingsDialog(QDialog):
         self.archive_passwords.setPlaceholderText("Comma-separated passwords to try")
         post_form.addRow("Archive passwords", self.archive_passwords)
 
-        self.pause_encrypted_archives = QCheckBox(
-            "Pause downloads when a RAR has encrypted headers and no password is set"
-        )
-        self.pause_encrypted_archives.setChecked(
-            bool(self.config.get("pause_encrypted_archives", True))
-        )
-        post_form.addRow("", self.pause_encrypted_archives)
-
         script_row = QHBoxLayout()
         self.postprocess_script = QLineEdit(self.config.get("postprocess_script", ""))
         self.postprocess_script.setPlaceholderText("Optional script run after post-processing")
@@ -439,13 +470,15 @@ class ServerSettingsDialog(QDialog):
         script_row.addWidget(self.postprocess_script, 1)
         script_row.addWidget(self.script_browse)
         post_form.addRow("Post-processing script", script_row)
+        post_layout.addLayout(post_form)
         tools = ", ".join(
             f"{name}: {'found' if find_tool(name) else 'missing'}"
             for name in ("par2", "7z", "unrar", "unzip")
         )
         tools_label = QLabel(f"External tools – {tools}")
         tools_label.setWordWrap(True)
-        post_form.addRow(tools_label)
+        post_layout.addWidget(tools_label)
+        post_layout.addStretch(1)
         self._add_section(self.tr("Post-processing"), post_page)
         self.category_browse.clicked.connect(lambda: self._choose_folder(self.category_folder))
         self.script_browse.clicked.connect(self._choose_script)
@@ -652,12 +685,16 @@ class ServerSettingsDialog(QDialog):
         self.server_remove_btn.clicked.connect(self._remove_server)
         self.server_up_btn.clicked.connect(lambda: self._move_server(-1))
         self.server_down_btn.clicked.connect(lambda: self._move_server(1))
-        self.server_apply_btn.clicked.connect(self._apply_server)
         self.proxy_type.currentIndexChanged.connect(self._proxy_toggled)
         self.speed_limit_enabled.toggled.connect(self.speed_limit_kb.setEnabled)
         self.speed_limit_kb.setEnabled(self.speed_limit_enabled.isChecked())
         self.schedule_enabled.toggled.connect(self._schedule_toggled)
         self._schedule_toggled(self.schedule_enabled.isChecked())
+        # Never let the dialog shrink below the widest section: a horizontal
+        # scrollbar cutting off fields is worse than a slightly wider window.
+        widest = max((page.minimumSizeHint().width() for page in self._pages), default=0)
+        if widest:
+            self.setMinimumWidth(widest + self.section_list.width() + 80)
         self._dirty = False
         self.save_btn.setObjectName("primaryBtn")
         # Qt caches a widget's stylesheet match: re-polish after the name change.
@@ -1079,6 +1116,8 @@ class ServerSettingsDialog(QDialog):
 
     # -- server list -------------------------------------------------------
     def _load_servers(self, config):
+        # The list is rebuilt here: the form no longer maps to a row.
+        self._shown_server_row = -1
         self.server_entries = [dict(entry) for entry in app_config.server_entries(config)]
         # The list order is the priority order: the first row is the primary.
         self.server_entries.sort(key=lambda entry: int(entry.get("priority", 0)))
@@ -1105,6 +1144,12 @@ class ServerSettingsDialog(QDialog):
         return label
 
     def _show_server(self, row):
+        previous = getattr(self, '_shown_server_row', -1)
+        if previous >= 0 and previous != row:
+            # Switching rows must not lose edits that were not applied yet.
+            self._commit_server(previous)
+            self._refresh_server_row(previous)
+        self._shown_server_row = row
         if row < 0 or row >= len(self.server_entries):
             return
         entry = self.server_entries[row]
@@ -1140,6 +1185,14 @@ class ServerSettingsDialog(QDialog):
             widget.blockSignals(False)
         self._proxy_toggled()
 
+    def _show_password_info(self):
+        QMessageBox.information(
+            self, "Password storage",
+            "The password is stored in the system keyring when one is available. "
+            "Otherwise it is kept in the config file "
+            "(~/.config/trawler/config.json, mode 0600)."
+        )
+
     def _proxy_toggled(self, *_):
         enabled = bool(self.proxy_type.currentData())
         for widget in (self.proxy_host, self.proxy_port, self.proxy_username, self.proxy_password):
@@ -1157,8 +1210,8 @@ class ServerSettingsDialog(QDialog):
             "password": self.proxy_password.text(),
         }
 
-    def _commit_server(self):
-        row = self.server_list.currentRow()
+    def _commit_server(self, row=None):
+        row = self.server_list.currentRow() if row is None else row
         if row < 0 or row >= len(self.server_entries):
             return
         self.server_entries[row].update({
@@ -1177,16 +1230,10 @@ class ServerSettingsDialog(QDialog):
             "proxy": self._current_proxy(),
         })
 
-    def _refresh_server_row(self):
-        row = self.server_list.currentRow()
+    def _refresh_server_row(self, row=None):
+        row = self.server_list.currentRow() if row is None else row
         if 0 <= row < self.server_list.count():
             self.server_list.item(row).setText(self._server_row_label(self.server_entries[row]))
-
-    def _apply_server(self):
-        self._commit_server()
-        self._refresh_server_row()
-        self._show_server(self.server_list.currentRow())
-        self._update_backbone_warning()
 
     def _update_backbone_warning(self):
         seen = {}
@@ -1252,7 +1299,7 @@ class ServerSettingsDialog(QDialog):
         if getattr(self, "port_job", None) is not None and self.port_job.isRunning():
             return
         self.port_scan_btn.setEnabled(False)
-        self.server_status.setText(f"Scanning common ports on {host}…")
+        self._status(("Scanning common ports on ", "label"), (host, "value"))
         self.port_job = PortScanJob(host, parent=self)
         self.port_job.result.connect(
             lambda port, ok, message: self.activity.emit(
@@ -1265,11 +1312,12 @@ class ServerSettingsDialog(QDialog):
     def _ports_scanned(self, reachable):
         self.port_scan_btn.setEnabled(True)
         if reachable:
-            self.server_status.setText(
-                "Open ports: " + ", ".join(str(port) for port in reachable)
+            self._status(
+                ("Open ports: ", "strong"),
+                (", ".join(str(port) for port in reachable), "value"),
             )
         else:
-            self.server_status.setText("None of the common NNTP ports responded.")
+            self._status(("None of the common NNTP ports responded.", "error"))
 
     def _ssl_toggled(self, checked):
         if checked and self.port.value() == 119:
@@ -1520,9 +1568,9 @@ class ServerSettingsDialog(QDialog):
             return
         self.test_btn.setEnabled(False)
         self.fetch_btn.setEnabled(False)
-        self.server_status.setText("Connecting...")
+        self._status(("Connecting…", "info"))
         self.job = ServerJob(cfg, mode, self)
-        self.job.progress.connect(self.server_status.setText)
+        self.job.progress.connect(self._server_progress)
         self.job.progress.connect(self.activity.emit)
         self.job.succeeded.connect(lambda msg: self._job_done(mode, msg))
         self.job.succeeded.connect(self.activity.emit)
@@ -1530,13 +1578,77 @@ class ServerSettingsDialog(QDialog):
         self.job.failed.connect(self.activity.emit)
         self.job.start()
 
+    def _status(self, *segments):
+        """Rich status text; segments are (text, role) pairs.
+
+        Roles: label (yellow), value (light green), info (light blue),
+        strong (bold yellow), error (red) and plain.
+        """
+        colours = status_text_colours(self.palette())
+        pieces = []
+        for text, role in segments:
+            escaped = html.escape(str(text)).replace("\n", "<br>")
+            if role == "strong":
+                pieces.append(
+                    f'<b style="color:{colours["label"]};">{escaped}</b>'
+                )
+            elif role in colours:
+                pieces.append(f'<span style="color:{colours[role]};">{escaped}</span>')
+            else:
+                pieces.append(escaped)
+        self.server_status.setText("".join(pieces))
+
+    def _server_progress(self, message):
+        message = str(message)
+        if message.startswith("Connecting to "):
+            self._status(
+                ("Connecting to: ", "label"),
+                (message[len("Connecting to "):].rstrip("."), "value"),
+            )
+        elif message.startswith("Logging in"):
+            self._status(("Logging in…", "info"))
+        elif message.startswith("Downloading group list"):
+            detail = message[len("Downloading group list"):].strip(" .")
+            self._status(
+                ("Downloading group list", "label"),
+                (f" {detail}" if detail else "…", "value"),
+            )
+        else:
+            self._status((message, "info"))
+
+    def _test_result_segments(self, message):
+        """(text, role) segments for a successful connection message."""
+        lines = [line for line in str(message).splitlines() if line.strip()]
+        segments = []
+        connected = lines[0] if lines else ""
+        match = re.match(r"Connected(?: as (.+?))?\.?$", connected)
+        if match and match.group(1):
+            segments += [("Connected as: ", "strong"), (match.group(1), "value")]
+        else:
+            segments += [("Connected", "value")]
+        for line in lines[1:]:
+            if not line.startswith("Server says:"):
+                segments += [("\n", "plain"), (line, "plain")]
+                continue
+            greeting = line[len("Server says:"):].strip()
+            code, _sep, rest = greeting.partition(" ")
+            segments += [("\n", "plain"), ("Server says: ", "strong")]
+            if code.isdigit() and rest:
+                segments += [(code, "info"), (f" {rest}", "value")]
+            else:
+                segments.append((greeting, "value"))
+        return segments
+
     def _job_done(self, mode, message):
         self.test_btn.setEnabled(True)
         self.fetch_btn.setEnabled(True)
-        self.server_status.setText(message)
         if mode == "test":
-            QMessageBox.information(self, "Connection successful", message)
+            self._status(*self._test_result_segments(message))
         else:
+            label, _sep, rest = str(message).rstrip(".").partition(" ")
+            self._status(
+                (label + " ", "label"), (rest or label, "value" if rest else "label")
+            )
             self.groups_downloaded.emit()
 
     def accept(self):
@@ -1575,7 +1687,7 @@ class ServerSettingsDialog(QDialog):
     def _job_failed(self, message):
         self.test_btn.setEnabled(True)
         self.fetch_btn.setEnabled(True)
-        self.server_status.setText(message)
+        self._status((message, "error"))
         QMessageBox.critical(self, "Connection failed", message)
 
 class GroupDirectoryDialog(QDialog):

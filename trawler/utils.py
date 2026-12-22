@@ -1,4 +1,5 @@
 """Pure helpers shared across the app: dates, sizes, message-IDs, LIKE escaping."""
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -126,16 +127,32 @@ def safe_filename(name):
     return _truncate_filename(name) if name else "download.bin"
 
 
-def unique_path(directory, name):
-    """A non-existing path inside directory, adding ' (1)', ' (2)' if needed."""
+def unique_path(directory, name, reserve=False):
+    """A non-existing path inside directory, adding ' (1)', ' (2)' if needed.
+
+    With ``reserve`` the path is also created (empty) with O_EXCL, so two
+    threads or processes cannot pick the same one.
+    """
     directory = Path(directory)
     path = directory / name
     stem, suffix = path.stem, path.suffix
     counter = 1
-    while path.exists():
+    while True:
+        if not reserve:
+            if not path.exists():
+                return path
+        else:
+            try:
+                descriptor = os.open(
+                    path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644
+                )
+            except FileExistsError:
+                pass
+            else:
+                os.close(descriptor)
+                return path
         path = directory / f"{stem} ({counter}){suffix}"
         counter += 1
-    return path
 
 
 def clock_minutes(value):

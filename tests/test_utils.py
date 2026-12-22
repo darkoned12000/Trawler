@@ -1,4 +1,5 @@
 """Small shared helpers in utils.py."""
+import tempfile
 import unittest
 
 from trawler import utils
@@ -14,6 +15,15 @@ class SafeFilenameTests(unittest.TestCase):
         for name in ("CON", "aux.par2", "NUL.txt", "COM1", "lpt9.bin"):
             with self.subTest(name):
                 self.assertTrue(safe_filename(name).startswith("_"), name)
+
+    def test_unique_path_reserves_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = utils.unique_path(tmp, "file.bin", reserve=True)
+            second = utils.unique_path(tmp, "file.bin", reserve=True)
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.exists())
+            self.assertTrue(second.exists())
+            self.assertEqual(second.name, "file (1).bin")
 
     def test_collapse_quoted_lines(self):
         text = "Hello\n> one\n> two\nWorld\n>> deep\n"

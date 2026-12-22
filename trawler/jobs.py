@@ -1,4 +1,5 @@
 """Background worker threads for server requests and downloads."""
+import glob
 import os
 import shutil
 import socket
@@ -17,7 +18,7 @@ from PySide6.QtGui import QImage
 
 from . import codec, nzb
 from .automation import item_matches_rules
-from .config import primary_server, server_label
+from .config import enabled_servers, primary_server, server_label
 from .db import (
     add_server_stats,
     db_connect,
@@ -53,6 +54,7 @@ from .posting import (
     nzb_entry,
 )
 from .postproc import is_encrypted_rar_header
+from .probe import MAX_PROBES, probe
 from .utils import human_size, safe_filename, unique_path
 
 
@@ -389,54 +391,58 @@ class AvailabilityJob(QThread):
                 pass
 
     def run(self):
-        primary = primary_server(self.cfg)
-        client = NNTPClient(
-            primary.get("host", ""), int(primary.get("port", 563)),
-            primary.get("ssl", True), proxy=primary.get("proxy"),
-        )
-        self._client = client
+        servers = [
+            entry for entry in enabled_servers(self.cfg) if entry.get("host")
+        ] or [primary_server(self.cfg)]
+        total = len(self.message_ids)
         available = 0
-        missing = []
-        checked = 0
-        try:
-            client.connect()
-            client.login(primary.get("username", ""), primary.get("password", ""))
-            if not self._stop:
-                for number, (message_id, found) in enumerate(
-                    client.stat_many(self.message_ids), 1
-                ):
+        unresolved = list(self.message_ids)
+        last_error = None
+        for index, server in enumerate(servers):
+            if self._stop or not unresolved:
+                break
+            label = server_label(server)
+            client = NNTPClient(
+                server.get("host", ""), int(server.get("port", 563)),
+                server.get("ssl", True), proxy=server.get("proxy"),
+            )
+            self._client = client
+            try:
+                client.connect()
+                client.login(server.get("username", ""), server.get("password", ""))
+                still_missing = []
+                for message_id, found in client.stat_many(unresolved):
                     if self._stop:
                         break
-                    checked = number
                     if found:
                         available += 1
                     else:
-                        missing.append(message_id)
+                        still_missing.append(message_id)
                     self.progress.emit(
-                        number, len(self.message_ids),
-                        f"Checked {number}/{len(self.message_ids)} parts…",
+                        available + len(still_missing), total,
+                        f"Checked {available + len(still_missing)}/{total} parts…",
                     )
-        except NNTPError as exc:
-            if self._stop:
-                self.cancelled.emit("Availability check cancelled.")
-            else:
-                self.failed.emit(str(exc))
-            return
-        except OSError as exc:
-            if self._stop:
-                self.cancelled.emit("Availability check cancelled.")
-            else:
-                self.failed.emit(f"Network error: {exc.strerror or exc}")
-            return
-        except Exception as exc:  # never leave the UI waiting
-            self.failed.emit(f"Unexpected error: {exc}")
-            return
-        finally:
-            client.quit()
+                if not self._stop:
+                    unresolved = still_missing
+            except (NNTPError, OSError) as exc:
+                last_error = exc
+                if index + 1 < len(servers) and not self._stop:
+                    self.progress.emit(
+                        available + len(unresolved), total,
+                        f"{label}: {exc} - trying a backup server…",
+                    )
+            except Exception as exc:  # never leave the UI waiting
+                self.failed.emit(f"Unexpected error: {exc}")
+                return
+            finally:
+                client.quit()
         if self._stop:
             self.cancelled.emit("Availability check cancelled.")
             return
-        self.finished_ok.emit(available, checked, missing)
+        if last_error is not None and available == 0 and len(unresolved) == total:
+            self.failed.emit(str(last_error))
+            return
+        self.finished_ok.emit(available, total, unresolved)
 
 
 def classify_server_error(exc):
@@ -700,14 +706,19 @@ class DownloadJob(QThread):
                 self.log.emit(f"Could not save server statistics: {exc}")
 
     @classmethod
-    def _give_up_on_file(cls, written, missing, expected):
-        """Whether a file is clearly gone: nothing written, enough parts missing."""
-        return written == 0 and missing >= min(max(1, expected), cls.MISSING_ABORT_PARTS)
+    def _give_up_on_file(cls, written, missing, expected, already=0):
+        """Whether a file is clearly gone: nothing available, enough parts missing."""
+        return (
+            written + already == 0
+            and missing >= min(max(1, expected), cls.MISSING_ABORT_PARTS)
+        )
 
     @staticmethod
     def _valid_decoded(decoded):
         data = decoded["data"]
         if not decoded.get("complete", True):
+            return False
+        if decoded["encoding"] in ("yenc", "uu", "base64") and not data:
             return False
         if decoded["pcrc32"] is not None and codec.crc32(data) != decoded["pcrc32"]:
             return False
@@ -733,9 +744,13 @@ class DownloadJob(QThread):
         """
         results = {}
         client = pool = None
+        index = next(
+            (position for position in range(len(self.servers)) if not self._is_down(position)),
+            0,
+        )
         started = time.monotonic()
         try:
-            pool = self._pool_for(0)
+            pool = self._pool_for(index)
             client = pool.acquire()
             for message_id, body in client.body_many(
                 [part["message_id"] for part in parts]
@@ -750,12 +765,15 @@ class DownloadJob(QThread):
                 pool.release(client, broken=True, error=exc)
                 client = None
             if not self._stop:
-                self._record(0, failures=1, seconds=time.monotonic() - started)
+                kind, cooldown, reason = classify_server_error(exc)
+                self.server_status.emit(server_label(self.servers[index]), kind)
+                self._mark_down(index, reason, cooldown)
+                self._record(index, failures=1, seconds=time.monotonic() - started)
         finally:
             if client is not None and pool is not None:
                 pool.release(client)
                 self._record(
-                    0, articles=len(results),
+                    index, articles=len(results),
                     nbytes=sum(len(decoded["data"]) for decoded in results.values()),
                     seconds=time.monotonic() - started,
                 )
@@ -831,7 +849,11 @@ class DownloadJob(QThread):
 
     def _download_file(self, executor, item, done_state, total):
         name = safe_filename(item["name"])
-        path = Path(item["path"]) if item.get("path") else unique_path(self.download_dir, name)
+        reserved = not item.get("path")
+        path = (
+            unique_path(self.download_dir, name, reserve=True) if reserved
+            else Path(item["path"])
+        )
         path.parent.mkdir(parents=True, exist_ok=True)
         skip = set(item.get("skip_articles") or ())
         parts = sorted(
@@ -846,15 +868,21 @@ class DownloadJob(QThread):
         duplicates = 0
         crc_errors = 0
         offsets = set()
-        # For uu/base64 sets without offsets, skipped parts were already written.
-        sequential = sum(
-            part.get("bytes") or 0 for part in item["parts"] if part["article"] in skip
-        )
+        # Parts written without =ypart offsets, in write order:
+        # [(yEnc part number, offset, length)]. They are reordered by part
+        # number when the file is complete, since article order is not part
+        # order when an uploader posts over several connections.
+        chunks = []
+        mixed_layout = False
+        # For uu/base64 sets without offsets, skipped parts were already
+        # written: resume where the file ends (the encoded sizes overestimate
+        # the decoded data and used to pad the file).
+        sequential = path.stat().st_size if skip and path.exists() else 0
         marks = []
         binary_seen = False
         encryption_checked = False
         last_disk_check = time.monotonic()
-        created = not path.exists()
+        created = reserved or not path.exists()
         preallocated = False
 
         def flush_marks(handle):
@@ -914,7 +942,7 @@ class DownloadJob(QThread):
                             done, total,
                             f"{name}: part {part.get('number') or '?'} unavailable ({decoded})",
                         )
-                        if self._give_up_on_file(written, missing, expected):
+                        if self._give_up_on_file(written, missing, expected, len(skip)):
                             self.log.emit(
                                 f"{name}: {missing} parts were unavailable and nothing "
                                 "was downloaded; giving up on this file."
@@ -948,10 +976,16 @@ class DownloadJob(QThread):
                         )
                     if decoded["begin"] and decoded["end"]:
                         offset = decoded["begin"] - 1          # =ypart is 1-based
+                        mixed_layout = True
                     elif decoded["encoding"] == "yenc" and not decoded["part"]:
                         offset = 0                             # single-part yEnc
+                        mixed_layout = True
                     else:
                         offset = sequential                    # uu/base64/raw
+                        if decoded["encoding"] == "yenc" and decoded["part"]:
+                            chunks.append((decoded["part"], offset, len(data)))
+                        else:
+                            mixed_layout = True
                     file_size = max(file_size, decoded["size"])
                     if created and not preallocated and file_size:
                         # Reserve the full size once so a late ENOSPC cannot
@@ -1008,6 +1042,11 @@ class DownloadJob(QThread):
                 # (part/data/decoded) may be unbound here, so never use them.
                 flush_marks(handle)
 
+        if chunks and not missing and not skip and created and not mixed_layout:
+            if self._reorder_by_part(path, chunks):
+                self.log.emit(
+                    f"{name}: parts arrived out of order; reordered them by yEnc part number."
+                )
         if written and whole_crc is not None and not skip and not missing:
             actual = codec.crc32_file(path)
             if actual != whole_crc:
@@ -1029,6 +1068,93 @@ class DownloadJob(QThread):
             f"{f', {crc_errors} CRC error(s)' if crc_errors else ''}."
         )
         return summary
+
+    @staticmethod
+    def _reorder_by_part(path, chunks):
+        """Rewrite a file whose offset-less yEnc parts were written out of order.
+
+        ``chunks`` is [(part number, offset, length)] in write order. A part's
+        target offset is the sum of the lengths of the parts before it, so no
+        offset metadata is needed. Returns True when the file was rewritten.
+        """
+        unique = {}
+        for part, offset, length in chunks:
+            unique.setdefault(part, (offset, length))
+        plan = []
+        target = 0
+        for _part, (offset, length) in sorted(unique.items()):
+            plan.append((offset, target, length))
+            target += length
+        if all(offset == destination for offset, destination, _length in plan):
+            return False
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+                temp = Path(out.name)
+                with open(path, "rb") as source:
+                    for offset, destination, length in plan:
+                        source.seek(offset)
+                        data = source.read(length)
+                        if len(data) != length:
+                            raise OSError(
+                                f"{path.name}: a recorded part is past the end of the file"
+                            )
+                        out.seek(destination)
+                        out.write(data)
+            os.replace(temp, path)
+            return True
+        finally:
+            if temp is not None and temp.exists():
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
+
+
+class ProbeJob(QThread):
+    """Fetch a few articles to learn real names and sizes before downloading."""
+    progress = Signal(str)
+    discovered = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, cfg, parts, max_articles=None, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.parts = parts
+        self.max_articles = max_articles
+        self._client = None
+
+    def cancel(self):
+        client = self._client
+        if client and client.sock:
+            try:
+                client.sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError, ssl.SSLError):
+                pass
+
+    def run(self):
+        primary = primary_server(self.cfg)
+        client = NNTPClient(
+            primary.get("host", ""), int(primary.get("port", 563)),
+            primary.get("ssl", True), proxy=primary.get("proxy"),
+        )
+        self._client = client
+        try:
+            client.connect()
+            client.login(primary.get("username", ""), primary.get("password", ""))
+            result = probe(
+                self.parts, client.body_raw, progress=self.progress.emit,
+                max_articles=self.max_articles or MAX_PROBES,
+            )
+            self.discovered.emit(result)
+        except NNTPError as exc:
+            self.failed.emit(str(exc))
+        except OSError as exc:
+            self.failed.emit(f"Network error: {exc.strerror or exc}")
+        except Exception as exc:  # keep the UI alive no matter what
+            self.failed.emit(f"Unexpected error: {exc}")
+        finally:
+            client.quit()
 
 
 class BackgroundTask(QThread):
@@ -1292,6 +1418,8 @@ class PostJob(QThread):
         self.nzb_path = ""
         self._client = None
         self._stop = False
+        self._par2_process = None
+        self._par2_files = []
         self._total_parts = len(self.articles)
 
     def cancel(self):
@@ -1302,23 +1430,37 @@ class PostJob(QThread):
                 client.sock.shutdown(socket.SHUT_RDWR)
             except (OSError, ValueError, ssl.SSLError):
                 pass
+        process = self._par2_process
+        if process is not None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
 
     def _create_par2_files(self, path):
         """Create a PAR2 set next to a file; returns the .par2 paths."""
         if shutil.which("par2") is None:
             self.progress.emit(0, 0, "PAR2 creation skipped: the par2 tool is not installed.")
             return []
-        result = subprocess.run(
+        process = subprocess.Popen(
             ["par2", "create", "-q", "-r10", str(path) + ".par2", str(path)],
-            cwd=str(path.parent), capture_output=True, text=True,
+            cwd=str(path.parent), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
         )
-        if result.returncode != 0:
+        self._par2_process = process
+        try:
+            out, err = process.communicate()
+        finally:
+            self._par2_process = None
+        if self._stop:
+            return []
+        if process.returncode != 0:
             self.progress.emit(
                 0, 0,
-                f"PAR2 creation failed: {result.stderr.strip() or result.stdout.strip()}",
+                f"PAR2 creation failed: {(err or out or '').strip()}",
             )
             return []
-        return sorted(path.parent.glob(path.name + "*.par2"))
+        return sorted(path.parent.glob(glob.escape(path.name) + "*.par2"))
 
     def _iter_articles(self):
         """Yield (message-ID, article bytes): the ready list, or encoded lazily."""
@@ -1337,7 +1479,7 @@ class PostJob(QThread):
             return
         path = Path(request["file"])
         part_size = max(1024, int(request["part_size"]))
-        par2_files = self._create_par2_files(path) if request["create_par2"] else []
+        par2_files = self._par2_files if request["create_par2"] else []
         uploads = [(path, request["subject"])] + [
             (par2, f"{request['subject']} [PAR2]") for par2 in par2_files
         ]
@@ -1362,6 +1504,11 @@ class PostJob(QThread):
 
     def run(self):
         cfg = self.cfg
+        request = self.request
+        if request is not None and request["kind"] == "file" and request["create_par2"]:
+            # Before connecting: par2 can run for minutes on a big file and
+            # an idle NNTP connection would time out.
+            self._par2_files = self._create_par2_files(Path(request["file"]))
         client = NNTPClient(cfg["host"], cfg["port"], cfg["ssl"], proxy=cfg.get("proxy"))
         self._client = client
         posted_ids = []

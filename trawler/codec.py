@@ -23,6 +23,7 @@ from email.parser import BytesParser
 from html import escape
 from html.parser import HTMLParser
 
+from .peek import archive_entries
 from .utils import human_size
 
 # A uuencoded section can start after a banner ("CUT HERE", signatures, ...).
@@ -203,10 +204,10 @@ def decode_yenc(data):
     }
 
 
-def decode_uu(data):
+def decode_uu(data, raw_lines=False):
     out = bytearray()
     name = ""
-    started = False
+    started = raw_lines  # a later part of a set has no begin header
     for raw in data.split(b"\n"):
         line = raw.rstrip(b"\r")
         if not started:
@@ -214,7 +215,7 @@ def decode_uu(data):
                 started = True
                 fields = line.split()
                 if len(fields) > 2:
-                    name = fields[2].decode("utf-8", "replace")
+                    name = b" ".join(fields[2:]).decode("utf-8", "replace")
             continue
         if line.strip() in (b"end", b"`", b""):
             if line.strip() == b"end":
@@ -238,15 +239,38 @@ def decode_uu(data):
     }
 
 
+UU_LINE_RE = re.compile(rb"^[\x20-\x60]+$")
+
+
+def looks_uu(data):
+    """A conservative guess for raw uuencoded lines (no begin header)."""
+    lines = [line.rstrip(b"\r") for line in (data or b"").split(b"\n")]
+    lines = [line for line in lines if line]
+    if not lines:
+        return False
+    for line in lines:
+        if line in (b"end", b"`"):
+            continue
+        if not UU_LINE_RE.match(line):
+            return False
+        length = (line[0] - 32) & 0x3F
+        if length > 45 or len(line) < 4 * ((length + 2) // 3) + 1:
+            return False
+    return True
+
+
 def decode_base64(data):
     try:
         decoded = base64.b64decode(b"".join(data.split()), validate=False)
     except (ValueError, binascii.Error):
         decoded = b""
-    return {
+    result = {
         "encoding": "base64", "name": "", "size": len(decoded), "part": 0, "total": 0,
         "begin": 0, "end": 0, "data": decoded, "pcrc32": None, "crc32": None,
     }
+    if not decoded and (data or b"").strip():
+        result["complete"] = False  # nothing decoded: do not count it as success
+    return result
 
 
 def _raw_result(body):
@@ -273,6 +297,8 @@ def decode_body(body):
         return decode_yenc(body)
     if UU_BEGIN_RE.search(body):
         return decode_uu(body)
+    if looks_uu(body):
+        return decode_uu(body, raw_lines=True)
     if looks_base64(body):
         return decode_base64(body)
     return _raw_result(body)
@@ -287,6 +313,8 @@ def decode_article(headers, body):
         return decode_base64(body)
     if UU_BEGIN_RE.search(body):
         return decode_uu(body)
+    if looks_uu(body):
+        return decode_uu(body, raw_lines=True)
     return _raw_result(body)
 
 
@@ -342,6 +370,7 @@ def sniff_type(data):
 
 IMAGE_LABELS = ("PNG image", "JPEG image", "GIF image", "WebP image", "AVIF image")
 VIDEO_LABELS = ("Matroska/WebM video", "MP4 video")
+ARCHIVE_LABELS = ("RAR archive", "ZIP archive", "7z archive")
 
 TYPE_EXTENSIONS = {
     "RAR archive": ".rar", "ZIP archive": ".zip", "7z archive": ".7z",
@@ -360,14 +389,18 @@ def sniff_extension(data):
     return TYPE_EXTENSIONS.get(sniff_type(data), "")
 
 
-def _with_media(preview, data):
-    """Attach a small payload so the UI can render an image or video frame."""
+def _with_media(preview, data, base_offset=0):
+    """Attach a small payload so the UI can render an image, video or archive."""
     if len(data) > 8 * 1024 * 1024:
         return preview
     if preview["detected"] in IMAGE_LABELS:
         preview["image_bytes"] = data
     elif preview["detected"] in VIDEO_LABELS:
         preview["video_bytes"] = data
+    elif preview["detected"] in ARCHIVE_LABELS:
+        listing = archive_entries(data, base_offset=base_offset)
+        if listing["entries"]:
+            preview["archive"] = listing
     return preview
 
 
@@ -386,6 +419,20 @@ def _with_avatar(preview, headers):
     if avatar and sniff_type(avatar) in IMAGE_LABELS:
         preview["avatar_bytes"] = avatar
     return preview
+
+
+def _text_payload(data):
+    """The decoded data as text when it clearly is text, else None."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text:
+        return None
+    printable = sum(
+        1 for character in text if character.isprintable() or character in "\r\n\t"
+    )
+    return text if printable / len(text) >= 0.95 else None
 
 
 def _mime_preview(headers, body):
@@ -475,17 +522,21 @@ def preview_article(headers, body):
             "name": decoded["name"], "part": decoded["part"], "total": decoded["total"],
             "size": decoded["size"], "data_size": len(decoded["data"]),
             "detected": sniff_type(decoded["data"]),
-        }, decoded["data"])
+        }, decoded["data"], decoded["begin"] - 1 if decoded["begin"] else 0)
     transfer = (headers.get("Content-Transfer-Encoding") or "").strip().lower()
     if transfer == "base64":
         decoded = decode_base64(body)
+        text = _text_payload(decoded["data"])
+        if text is not None:
+            return {"kind": "text", "text": text.replace("\r\n", "\n")}
         return _with_media({
             "kind": "binary", "encoding": "base64", "name": decoded["name"],
             "part": 0, "total": 0, "size": decoded["size"],
             "data_size": len(decoded["data"]), "detected": sniff_type(decoded["data"]),
         }, decoded["data"])
-    if UU_BEGIN_RE.search(body):
-        decoded = decode_uu(body)
+    has_begin = bool(UU_BEGIN_RE.search(body))
+    if has_begin or looks_uu(body):
+        decoded = decode_uu(body, raw_lines=not has_begin)
         return _with_media({
             "kind": "binary", "encoding": "uuencode", "name": decoded["name"],
             "part": 0, "total": 0, "size": decoded["size"],
@@ -521,6 +572,10 @@ _ALLOWED_TAGS = frozenset({
 })
 
 _SKIPPED_TAGS = frozenset({"script", "style", "head", "title", "iframe", "object", "embed"})
+_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+    "meta", "param", "source", "track", "wbr",
+})
 
 
 class _HtmlSanitizer(HTMLParser):
@@ -534,7 +589,8 @@ class _HtmlSanitizer(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if tag in _SKIPPED_TAGS:
-            self._skip += 1
+            if tag not in _VOID_TAGS:
+                self._skip += 1
             return
         if tag not in _ALLOWED_TAGS:
             return
@@ -547,6 +603,8 @@ class _HtmlSanitizer(HTMLParser):
         self.parts.append(f"<{tag}>")
 
     def handle_startendtag(self, tag, attrs):
+        if tag in _SKIPPED_TAGS:
+            return  # self-closing: nothing to skip over
         self.handle_starttag(tag, attrs)
         if tag == "a":
             self.handle_endtag(tag)
@@ -596,4 +654,17 @@ def format_preview(preview):
         f"This part: {human_size(preview['data_size'])} ({preview['data_size']:,} bytes)"
     )
     lines.append(f"Detected content: {preview['detected']}")
+    archive = preview.get("archive")
+    if archive:
+        entries = archive["entries"]
+        if archive.get("encrypted_headers"):
+            lines.append("Encrypted header: password required (the names are hidden).")
+        shown = f" ({len(entries)} listed)" if archive.get("truncated") else ""
+        lines.append(f"Archive contents{shown}:")
+        for entry in entries[:20]:
+            size = f"  {human_size(entry['size'])}" if entry["size"] else ""
+            flag = " [encrypted]" if entry["encrypted"] else ""
+            lines.append(f"  {entry['name']}{size}{flag}")
+        if len(entries) > 20:
+            lines.append(f"  … and {len(entries) - 20} more")
     return "\n".join(lines)
