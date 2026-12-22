@@ -32,7 +32,7 @@ from .posting import (
 )
 from .settings import ServerSettingsDialog
 from .setup import PROVIDER_PRESETS, FirstRunDialog
-from .widgets import add_reveal_action
+from .widgets import ListFormEditor, add_reveal_action
 
 __all__ = [
     "DatabaseMaintenanceDialog",
@@ -45,6 +45,7 @@ __all__ = [
     "IdentitiesDialog",
     "JunkRulesDialog",
     "LOG_COLOR_RULES",
+    "ListFormEditor",
     "LogViewerDialog",
     "PROVIDER_PRESETS",
     "PostComposer",

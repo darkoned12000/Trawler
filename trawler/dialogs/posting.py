@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -39,6 +38,7 @@ from ..jobs import (
     PostJob,
 )
 from ..posting import build_cancel_article
+from .widgets import ListFormEditor
 
 
 class PostComposer(QWidget):
@@ -298,7 +298,6 @@ class IdentitiesDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Posting identities")
         self.resize(640, 460)
-        self.identity_data = [dict(identity) for identity in identities]
         layout = QVBoxLayout(self)
         note = QLabel(
             "The first identity whose groups pattern matches the newsgroup is "
@@ -307,9 +306,9 @@ class IdentitiesDialog(QDialog):
         )
         note.setWordWrap(True)
         layout.addWidget(note)
-        self.identity_list = QListWidget()
-        layout.addWidget(self.identity_list, 1)
-        form = QFormLayout()
+        form_widget = QWidget()
+        form = QFormLayout(form_widget)
+        form.setContentsMargins(0, 0, 0, 0)
         self.name = QLineEdit()
         self.email = QLineEdit()
         self.groups = QLineEdit()
@@ -320,27 +319,24 @@ class IdentitiesDialog(QDialog):
         form.addRow("Email", self.email)
         form.addRow("Groups", self.groups)
         form.addRow("Signature", self.signature)
-        layout.addLayout(form)
-        actions = QHBoxLayout()
-        self.add_btn = QPushButton("Add identity")
-        self.apply_btn = QPushButton("Apply changes")
-        self.remove_btn = QPushButton("Remove selected")
-        for button in (self.add_btn, self.apply_btn, self.remove_btn):
-            actions.addWidget(button)
-        actions.addStretch(1)
-        layout.addLayout(actions)
+        self.editor = ListFormEditor(form_widget, add_text="Add identity")
+        self.identity_list = self.editor.list
+        self.add_btn = self.editor.add_btn
+        self.apply_btn = self.editor.apply_btn
+        self.remove_btn = self.editor.remove_btn
+        self.editor.label_entry = self._label
+        self.editor.show_entry = self._show_identity
+        self.editor.read_entry = self._form_identity
+        self.editor.new_entry = self._form_identity
+        layout.addWidget(self.editor, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.identity_list.currentRowChanged.connect(self._show_identity)
-        self.add_btn.clicked.connect(self._add_identity)
-        self.apply_btn.clicked.connect(self._apply_identity)
-        self.remove_btn.clicked.connect(self._remove_identity)
-        self._refresh()
+        self.editor.set_entries(identities)
 
     def identities(self):
-        return [dict(identity) for identity in self.identity_data]
+        return [dict(identity) for identity in self.editor.entries]
 
     def _label(self, identity):
         label = identity.get("name") or identity.get("email") or "New identity"
@@ -348,17 +344,7 @@ class IdentitiesDialog(QDialog):
             label += f"  [{identity['groups']}]"
         return label
 
-    def _refresh(self):
-        self.identity_list.blockSignals(True)
-        self.identity_list.clear()
-        for identity in self.identity_data:
-            self.identity_list.addItem(self._label(identity))
-        self.identity_list.blockSignals(False)
-
-    def _show_identity(self, row):
-        if row < 0 or row >= len(self.identity_data):
-            return
-        identity = self.identity_data[row]
+    def _show_identity(self, identity):
         widgets = (self.name, self.email, self.groups, self.signature)
         for widget in widgets:
             widget.blockSignals(True)
@@ -378,23 +364,13 @@ class IdentitiesDialog(QDialog):
         }
 
     def _add_identity(self):
-        self.identity_data.append(self._form_identity())
-        self._refresh()
-        self.identity_list.setCurrentRow(len(self.identity_data) - 1)
+        self.editor.add()
 
     def _apply_identity(self):
-        row = self.identity_list.currentRow()
-        if row < 0 or row >= len(self.identity_data):
-            return
-        self.identity_data[row] = self._form_identity()
-        self._refresh()
-        self.identity_list.setCurrentRow(row)
+        self.editor.apply()
 
     def _remove_identity(self):
-        row = self.identity_list.currentRow()
-        if row >= 0:
-            del self.identity_data[row]
-            self._refresh()
+        self.editor.remove()
 
 class DraftsDialog(QDialog):
     """Pick a saved draft to restore into the composer."""

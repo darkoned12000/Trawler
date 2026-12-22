@@ -4,6 +4,7 @@ import html
 from PySide6.QtCore import QLocale, Qt, Signal
 from PySide6.QtGui import QDesktopServices, QPalette
 from PySide6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import learning
+from . import learning, ui_theme
 
 
 class LearningView(QWidget):
@@ -86,6 +87,20 @@ class LearningView(QWidget):
             item.setToolTip(topic["title"])
             self.topics.addItem(item)
 
+    def _dark_theme(self):
+        """Whether the active theme is dark.
+
+        The live widget palette lags a theme that was just applied (Qt only
+        repolishes later), which used to render the first topic with light
+        colours. The active theme is known immediately.
+        """
+        app = QApplication.instance()
+        palette = (
+            ui_theme.palette_for(app, ui_theme.active_theme())
+            if app is not None else self.view.palette()
+        )
+        return palette.color(QPalette.Window).lightness() < 128
+
     def show_topic(self, row):
         if row < 0:
             return
@@ -97,10 +112,9 @@ class LearningView(QWidget):
         )
         if topic is None:
             return
-        dark = self.view.palette().color(QPalette.Window).lightness() < 128
         self.view.setHtml(
             f"<h1>{html.escape(topic['title'])}</h1>"
-            + learning.themed_html(topic["html"], dark)
+            + learning.themed_html(topic["html"], self._dark_theme())
         )
 
     def filter_topics(self, text):

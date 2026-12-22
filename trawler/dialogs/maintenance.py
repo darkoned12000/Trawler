@@ -13,13 +13,13 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
     QMessageBox,
     QPushButton,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from ..db import (
@@ -31,6 +31,7 @@ from ..db import (
 from ..jobs import (
     BackgroundTask,
 )
+from .widgets import ListFormEditor
 
 
 class DatabaseMaintenanceDialog(QDialog):
@@ -203,7 +204,6 @@ class JunkRulesDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Junk rules")
         self.resize(680, 460)
-        self.rule_data = [dict(rule) for rule in rules]
         layout = QVBoxLayout(self)
         note = QLabel(
             "Posts whose total score is negative are hidden while "
@@ -211,9 +211,9 @@ class JunkRulesDialog(QDialog):
         )
         note.setWordWrap(True)
         layout.addWidget(note)
-        self.rule_list = QListWidget()
-        layout.addWidget(self.rule_list, 1)
-        form = QFormLayout()
+        form_widget = QWidget()
+        form = QFormLayout(form_widget)
+        form.setContentsMargins(0, 0, 0, 0)
         self.kind = QComboBox()
         for label, value in self.KINDS:
             self.kind.addItem(label, value)
@@ -227,28 +227,28 @@ class JunkRulesDialog(QDialog):
         form.addRow("Pattern", self.pattern)
         form.addRow("Score", self.score)
         form.addRow("", self.enabled)
-        layout.addLayout(form)
-        actions = QHBoxLayout()
-        self.add_btn = QPushButton("Add rule")
-        self.apply_btn = QPushButton("Apply changes")
-        self.remove_btn = QPushButton("Remove selected")
-        actions.addWidget(self.add_btn)
-        actions.addWidget(self.apply_btn)
-        actions.addWidget(self.remove_btn)
-        actions.addStretch(1)
-        layout.addLayout(actions)
+        self.editor = ListFormEditor(form_widget, add_text="Add rule")
+        self.rule_list = self.editor.list
+        self.add_btn = self.editor.add_btn
+        self.apply_btn = self.editor.apply_btn
+        self.remove_btn = self.editor.remove_btn
+        self.editor.label_entry = self._label
+        self.editor.show_entry = self._show_rule
+        self.editor.read_entry = self._form_rule
+        self.editor.new_entry = self._form_rule
+        self.editor.validate_entry = self._validate_rule
+        self.editor.on_error = lambda message: QMessageBox.warning(
+            self, "Junk rule", message
+        )
+        layout.addWidget(self.editor, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.rule_list.currentRowChanged.connect(self._show_rule)
-        self.add_btn.clicked.connect(self._add_rule)
-        self.apply_btn.clicked.connect(self._apply_rule)
-        self.remove_btn.clicked.connect(self._remove_rule)
-        self._refresh()
+        self.editor.set_entries(rules)
 
     def rules(self):
-        return [dict(rule) for rule in self.rule_data]
+        return [dict(rule) for rule in self.editor.entries]
 
     def _label(self, rule):
         kind = dict((value, label) for label, value in self.KINDS).get(
@@ -257,17 +257,7 @@ class JunkRulesDialog(QDialog):
         state = "" if rule.get("enabled", True) else " (disabled)"
         return f"{kind}: {rule.get('pattern', '')}  [{int(rule.get('score', 0) or 0)}]{state}"
 
-    def _refresh(self):
-        self.rule_list.blockSignals(True)
-        self.rule_list.clear()
-        for rule in self.rule_data:
-            self.rule_list.addItem(self._label(rule))
-        self.rule_list.blockSignals(False)
-
-    def _show_rule(self, row):
-        if row < 0 or row >= len(self.rule_data):
-            return
-        rule = self.rule_data[row]
+    def _show_rule(self, rule):
         widgets = (self.kind, self.pattern, self.score, self.enabled)
         for widget in widgets:
             widget.blockSignals(True)
@@ -287,32 +277,18 @@ class JunkRulesDialog(QDialog):
             "enabled": self.enabled.isChecked(),
         }
 
+    @staticmethod
+    def _validate_rule(rule):
+        return "" if rule.get("pattern") else "Enter a pattern first."
+
     def _add_rule(self):
-        rule = self._form_rule()
-        if not rule["pattern"]:
-            QMessageBox.warning(self, "Junk rule", "Enter a pattern first.")
-            return
-        self.rule_data.append(rule)
-        self._refresh()
-        self.rule_list.setCurrentRow(len(self.rule_data) - 1)
+        self.editor.add()
 
     def _apply_rule(self):
-        row = self.rule_list.currentRow()
-        if row < 0 or row >= len(self.rule_data):
-            return
-        rule = self._form_rule()
-        if not rule["pattern"]:
-            QMessageBox.warning(self, "Junk rule", "Enter a pattern first.")
-            return
-        self.rule_data[row] = rule
-        self._refresh()
-        self.rule_list.setCurrentRow(row)
+        self.editor.apply()
 
     def _remove_rule(self):
-        row = self.rule_list.currentRow()
-        if row >= 0:
-            del self.rule_data[row]
-            self._refresh()
+        self.editor.remove()
 
 class ShortcutDialog(QDialog):
     """A readable sheet of the keyboard shortcuts."""

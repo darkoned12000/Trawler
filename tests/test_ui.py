@@ -10,12 +10,14 @@ from PySide6.QtCore import QDateTime, QItemSelectionModel, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
+    QFormLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QTableView,
+    QWidget,
 )
 
 from tests.base import QtTestCase, inline_background, process_until
@@ -975,6 +977,17 @@ class MainWindowTests(QtTestCase):
         with patch.object(self.win, "open_settings") as settings:
             view._link_clicked(QUrl("action:settings-indexers"))
         settings.assert_called_once_with(section=4)
+
+    def test_learning_center_follows_the_active_theme(self):
+        view = self.win.learning_tab
+        original = ui_theme.active_theme()
+        try:
+            ui_theme.set_active_theme("dark")
+            self.assertTrue(view._dark_theme())
+            ui_theme.set_active_theme("light")
+            self.assertFalse(view._dark_theme())
+        finally:
+            ui_theme.set_active_theme(original)
 
     def test_column_widths_are_interactive_and_remembered(self):
         header = self.win.post_tree.header()
@@ -2094,6 +2107,56 @@ class JunkRulesDialogTests(QtTestCase):
         dialog.rule_list.setCurrentRow(1)
         dialog._remove_rule()
         self.assertEqual(len(dialog.rules()), 1)
+
+
+class ListFormEditorTests(QtTestCase):
+    def make_editor(self, entries, keep_one=False):
+        form = QWidget()
+        layout = QFormLayout(form)
+        field = QLineEdit()
+        layout.addRow("Value", field)
+        errors = []
+        editor = dialogs.ListFormEditor(form, keep_one=keep_one)
+        editor.label_entry = lambda entry: entry.get("value") or "New entry"
+        editor.show_entry = lambda entry: field.setText(entry.get("value", ""))
+        editor.read_entry = lambda: {"value": field.text().strip()}
+        editor.new_entry = editor.read_entry
+        editor.clear_entry = field.clear
+        editor.validate_entry = lambda entry: "" if entry["value"] else "Enter a value."
+        editor.on_error = errors.append
+        editor.set_entries(entries)
+        return editor, field, errors
+
+    def test_switching_rows_commits_the_open_form(self):
+        editor, field, _errors = self.make_editor([{"value": "one"}, {"value": "two"}])
+        self.assertEqual(field.text(), "one")
+        field.setText("one edited")
+        editor.list.setCurrentRow(1)
+        self.assertEqual(editor.entries[0]["value"], "one edited")
+        self.assertEqual(editor.list.item(0).text(), "one edited")
+
+    def test_apply_add_and_remove(self):
+        editor, field, _errors = self.make_editor([{"value": "one"}])
+        field.setText("two")
+        editor.apply()
+        self.assertEqual(editor.entries[0]["value"], "two")
+        self.assertEqual(editor.list.item(0).text(), "two")
+        editor.add()
+        self.assertEqual(len(editor.entries), 2)
+        editor.remove()
+        self.assertEqual(len(editor.entries), 1)
+
+    def test_keep_one_never_removes_the_last_entry(self):
+        editor, _field, _errors = self.make_editor([{"value": "one"}], keep_one=True)
+        editor.remove()
+        self.assertEqual(len(editor.entries), 1)
+
+    def test_validation_blocks_apply(self):
+        editor, field, errors = self.make_editor([{"value": "one"}])
+        field.setText("")
+        editor.apply()
+        self.assertEqual(editor.entries[0]["value"], "one")
+        self.assertEqual(errors, ["Enter a value."])
 
 
 class ServerSettingsDialogTests(QtTestCase):
