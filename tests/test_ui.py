@@ -40,6 +40,7 @@ from trawler import (
     ui_posts_panel,
     ui_theme,
     ui_widgets,
+    utils,
 )
 
 
@@ -1417,7 +1418,7 @@ class MainWindowTests(QtTestCase):
         self.assertGreater(dialog.table.rowCount(), 0)
         dialog.table.selectRow(0)
         with patch.object(
-            dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.Yes
+            QMessageBox, "question", return_value=QMessageBox.Yes
         ):
             dialog._purge_selected()
         self.assertTrue(process_until(self.app, lambda: dialog.job is None))
@@ -1746,7 +1747,7 @@ class MainWindowTests(QtTestCase):
         view._preflight_sizes = {"<one@test>": 100, "<two@test>": 200}
         view._preflight_recovery_bytes = 50
         with patch.object(
-            dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.No
+            QMessageBox, "question", return_value=QMessageBox.No
         ):
             view._preflight_done(1, 2, ["<two@test>"])
         self.assertEqual(self.win.queue_manager.items, [])
@@ -1959,7 +1960,7 @@ class FindAlternativeDialogTests(QtTestCase):
         dialog.import_requested.connect(
             lambda data, label: received.append((data, label))
         )
-        with patch("trawler.dialogs.IndexerSearchJob"):
+        with patch("trawler.dialogs.discovery.IndexerSearchJob"):
             dialog._search()
         self.assertIn("Searching", dialog.status.text())
         dialog._results_ready([{
@@ -2136,7 +2137,7 @@ class ServerSettingsDialogTests(QtTestCase):
         self.assertEqual(segments[0], ("Connected as: ", "strong"))
         self.assertEqual(segments[1], ("bob", "value"))
         self.assertIn(("200", "info"), segments)
-        with patch.object(dialogs.QMessageBox, "information") as popup:
+        with patch.object(QMessageBox, "information") as popup:
             dialog._job_done("test", "Connected as bob.\nServer says: 200 ready")
         popup.assert_not_called()
 
@@ -2276,11 +2277,11 @@ class ServerSettingsDialogTests(QtTestCase):
 
     def test_indexer_test_result_is_shown_inline(self):
         dialog = dialogs.ServerSettingsDialog({}, "system")
-        with patch.object(dialogs.QMessageBox, "information") as popup:
+        with patch.object(QMessageBox, "information") as popup:
             dialog._indexer_test_done("Connected successfully to X.")
         popup.assert_not_called()
         self.assertIn("Connected successfully to X.", dialog.indexer_status.text())
-        with patch.object(dialogs.QMessageBox, "warning") as popup:
+        with patch.object(QMessageBox, "warning") as popup:
             dialog._indexer_test_failed("boom")
         popup.assert_not_called()
         self.assertIn("boom", dialog.indexer_status.text())
@@ -2379,12 +2380,12 @@ class ServerSettingsDialogTests(QtTestCase):
         dialog.show()
         dialog.host.setText("changed")
         with patch.object(
-            dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.Cancel
+            QMessageBox, "question", return_value=QMessageBox.Cancel
         ):
             dialog.reject()
         self.assertTrue(dialog.isVisible())
         with patch.object(
-            dialogs.QMessageBox, "question", return_value=dialogs.QMessageBox.Discard
+            QMessageBox, "question", return_value=QMessageBox.Discard
         ):
             dialog.reject()
         self.assertFalse(dialog.isVisible())
@@ -2456,18 +2457,18 @@ class PolishTests(QtTestCase):
 
     def test_redact_secrets(self):
         self.assertEqual(
-            dialogs.redact_secrets("password=abc apikey: xyz"), "password=*** apikey: ***"
+            utils.redact_secrets("password=abc apikey: xyz"), "password=*** apikey: ***"
         )
         self.assertEqual(
-            dialogs.redact_secrets("AUTHINFO PASS hunter2"), "AUTHINFO PASS ***"
+            utils.redact_secrets("AUTHINFO PASS hunter2"), "AUTHINFO PASS ***"
         )
         self.assertEqual(
-            dialogs.redact_secrets("https://indexer/api?t=search&r=deadbeef&i=1"),
+            utils.redact_secrets("https://indexer/api?t=search&r=deadbeef&i=1"),
             "https://indexer/api?t=search&r=***&i=***",
         )
-        self.assertEqual(dialogs.redact_secrets("Connected as bob"), "Connected as ***")
+        self.assertEqual(utils.redact_secrets("Connected as bob"), "Connected as ***")
         self.assertEqual(
-            dialogs.redact_secrets('"password": "secret"'), '"password": "***"'
+            utils.redact_secrets('"password": "secret"'), '"password": "***"'
         )
 
 
