@@ -112,6 +112,8 @@ class AutomationPageMixin:
         self.finish_action.setCurrentIndex(max(0, finish_index))
         self.api_enabled = QCheckBox("Enable the local API (for the command line)")
         self.api_enabled.setChecked(bool(self.config.get("api_enabled", False)))
+        self.api_host = QLineEdit(str(self.config.get("api_host", "127.0.0.1")))
+        self.api_host.setPlaceholderText("127.0.0.1")
         self.api_port = QSpinBox()
         self.api_port.setRange(1024, 65535)
         self.api_port.setValue(int(self.config.get("api_port", 8765)))
@@ -120,8 +122,26 @@ class AutomationPageMixin:
         finish_form.addRow("When the queue finishes", self.finish_action)
         finish_form.addRow("Completion webhook", self.webhook_url)
         finish_form.addRow("", self.api_enabled)
-        finish_form.addRow("API port", self.api_port)
-        api_note = QLabel("The API listens on 127.0.0.1 only; use `python -m trawler status` to talk to it.")
+        api_row = QHBoxLayout()
+        api_row.addWidget(self.api_host, 1)
+        api_row.addWidget(self.api_port)
+        finish_form.addRow("API address", api_row)
+        self.api_warning = QLabel(
+            "⚠ The dashboard uses plain HTTP: when it is reachable from other "
+            "devices, the API token travels unencrypted. Only expose it on a "
+            "trusted network."
+        )
+        self.api_warning.setWordWrap(True)
+        self.api_warning.setStyleSheet("color: #d9534f;")
+        finish_form.addRow("", self.api_warning)
+        self.api_host.textChanged.connect(self._update_api_warning)
+        self._update_api_warning()
+        api_note = QLabel(
+            "The web dashboard is served on this address. Keep 127.0.0.1 for "
+            "this computer only; use 0.0.0.0 to reach it from other devices "
+            "(the API token in the config is then required). "
+            "`python -m trawler status` talks to it from a terminal."
+        )
         api_note.setWordWrap(True)
         api_note.setObjectName("mutedHint")
         finish_form.addRow(api_note)
@@ -130,6 +150,12 @@ class AutomationPageMixin:
 
         self.auto_rule_editor.set_entries(self.config.get("auto_rules", []))
         return page
+
+    def _update_api_warning(self):
+        host = self.api_host.text().strip()
+        self.api_warning.setVisible(
+            host not in ("", "127.0.0.1", "localhost", "::1")
+        )
 
     @staticmethod
     def _auto_rule_label(rule):

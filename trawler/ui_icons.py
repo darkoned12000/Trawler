@@ -1,10 +1,27 @@
 """Small monochrome icons drawn with QPainter and tinted by the theme.
 
 Icons are cached per (name, colour), so models and delegates can ask for one
-on every paint without paying for the drawing again.
+on every paint without paying for the drawing again. The app logo is served
+from here too: a full-colour brand mark or a palette-tinted version.
 """
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QBuffer, QByteArray, QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QIcon,
+    QImage,
+    QPainter,
+    QPalette,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    qAlpha,
+    qBlue,
+    qGreen,
+    qRed,
+)
+
+from . import config
 
 
 def _play(painter, size):
@@ -177,6 +194,118 @@ def icon(name, colour="#8a8f98", size=16):
         painter.end()
         cached = _CACHE[key] = QIcon(pixmap)
     return cached
+
+
+# -- the app logo ----------------------------------------------------------
+_LOGO = {"master": None, "cache": {}}
+
+
+def _screen_ratio():
+    screen = QGuiApplication.primaryScreen()
+    return screen.devicePixelRatio() if screen is not None else 1.0
+
+
+def _trimmed_logo(image):
+    """Crop fully transparent borders so the mark fills the requested size."""
+    if not image.hasAlphaChannel():
+        return image
+    # Find the bounds on a small copy (fast), then map them back.
+    sample = image.scaled(256, 256, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    left, top, right, bottom = sample.width(), sample.height(), 0, 0
+    for y in range(sample.height()):
+        for x in range(sample.width()):
+            if qAlpha(sample.pixel(x, y)) > 8:
+                left, top = min(left, x), min(top, y)
+                right, bottom = max(right, x), max(bottom, y)
+    if right <= left or bottom <= top:
+        return image
+    scale_x = image.width() / sample.width()
+    scale_y = image.height() / sample.height()
+    return image.copy(QRect(
+        int(left * scale_x), int(top * scale_y),
+        max(1, int((right - left + 1) * scale_x)),
+        max(1, int((bottom - top + 1) * scale_y)),
+    ))
+
+
+def _logo_master():
+    if _LOGO["master"] is None:
+        image = QImage(str(config.LOGO_FILE))
+        _LOGO["master"] = _trimmed_logo(image) if not image.isNull() else QImage()
+    return _LOGO["master"]
+
+
+def _tinted_logo(image, base, accent):
+    """Map the logo's luminance from ``base`` (dark) to ``accent`` (bright)."""
+    image = image.convertToFormat(QImage.Format_ARGB32)
+    for y in range(image.height()):
+        for x in range(image.width()):
+            pixel = image.pixel(x, y)
+            alpha = qAlpha(pixel)
+            if not alpha:
+                continue
+            luminance = (
+                qRed(pixel) * 299 + qGreen(pixel) * 587 + qBlue(pixel) * 114
+            ) // 1000
+            ratio = luminance / 255
+            image.setPixelColor(x, y, QColor(
+                round(base.red() + (accent.red() - base.red()) * ratio),
+                round(base.green() + (accent.green() - base.green()) * ratio),
+                round(base.blue() + (accent.blue() - base.blue()) * ratio),
+                alpha,
+            ))
+    return image
+
+
+def logo_pixmap(size=32, palette=None):
+    """The app logo at ``size``.
+
+    Without a palette the brand colours are kept. With one, the mark is
+    tinted from the palette's WindowText (the hull) to its Highlight (the
+    net), so every theme gets its own version without extra image files.
+    """
+    ratio = _screen_ratio()
+    base = palette.color(QPalette.WindowText) if palette is not None else None
+    accent = palette.color(QPalette.Highlight) if palette is not None else None
+    key = (
+        size, ratio,
+        base.name() if base is not None else "",
+        accent.name() if accent is not None else "",
+    )
+    cached = _LOGO["cache"].get(key)
+    if cached is not None:
+        return cached
+    master = _logo_master()
+    if master.isNull():
+        return QPixmap()
+    target = round(size * ratio)
+    scaled = master.scaled(
+        target, target, Qt.KeepAspectRatio, Qt.SmoothTransformation
+    )
+    if base is not None:
+        scaled = _tinted_logo(scaled, base, accent)
+    pixmap = QPixmap.fromImage(scaled)
+    pixmap.setDevicePixelRatio(ratio)
+    _LOGO["cache"][key] = pixmap
+    return pixmap
+
+
+def logo_icon(size=64, palette=None):
+    """The logo as a QIcon (window, tray and dialog icons)."""
+    return QIcon(logo_pixmap(size, palette))
+
+
+def logo_png(size=48, palette=None):
+    """The logo as PNG bytes (the web dashboard has no Qt to draw it)."""
+    pixmap = logo_pixmap(size, palette)
+    if pixmap.isNull():
+        return b""
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QBuffer.OpenModeFlag.WriteOnly)
+    pixmap.toImage().save(buffer, "PNG")
+    buffer.close()
+    return bytes(data)
 
 
 def category_icon(category, colour="#8a8f98"):

@@ -16,6 +16,7 @@ from .jobs import (
     NzbUrlFetchJob,
     RssCheckJob,
 )
+from .ui_icons import logo_png
 
 
 class AutomationMixin:
@@ -43,28 +44,32 @@ class AutomationMixin:
         self._start_automation()
 
     def _start_api(self):
+        host = (self.config.get("api_host") or "127.0.0.1").strip()
         port = int(self.config.get("api_port", 8765))
         token = self.config.get("api_token") or ""
         if not token:
             token = secrets.token_hex(16)
             self.config["api_token"] = token
             self._save_config()
-        server = ApiServer(self._server_key(), port, token, self)
+        server = ApiServer(self._server_key(), port, token, self, host=host)
+        server.logo_png = logo_png(48, self.palette())
         server.download_dir = str(self._download_dir())
         server.pause_requested.connect(self.queue_manager.pause_all)
         server.resume_requested.connect(self.queue_manager.resume_all)
         # Bound slots keep Qt's AutoConnection queued: the HTTP handler runs
         # on a worker thread and must not touch widgets directly.
         server.add_requested.connect(self._api_add_nzb)
+        server.delete_requested.connect(self._sab_delete)
         server.sab_add_requested.connect(self._sab_add)
         server.sab_addurl_requested.connect(self._sab_addurl)
         server.sab_delete_requested.connect(self._sab_delete)
         server.open_requested.connect(self._api_open)
         if server.start():
             self.api_server = server
-            self._log(f"Local API listening on 127.0.0.1:{server.port}.")
+            label = "all interfaces" if host in ("0.0.0.0", "::") else host
+            self._log(f"Local API listening on {label}:{server.port}.")
         else:
-            self._log(f"Could not start the local API on port {port} (already in use?).")
+            self._log(f"Could not start the local API on {host}:{port} (already in use?).")
 
     def _api_add_nzb(self, data):
         self.import_nzb(data, label="API NZB")

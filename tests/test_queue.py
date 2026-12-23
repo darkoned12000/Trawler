@@ -199,7 +199,7 @@ class QueueManagerTests(QtTestCase):
         self.assertIn("b1", self.manager._finished_batches)
 
 
-    def test_progress_uses_item_bytes_and_speed_uses_wire_bytes(self):
+    def test_progress_uses_item_bytes_and_speed_uses_done_bytes(self):
         articles, parts = yenc_multipart(b"abc")
         self.start(articles)
         self.manager.pause_all()
@@ -214,25 +214,32 @@ class QueueManagerTests(QtTestCase):
         self.manager._last_wire_sample = (time.monotonic() - 1, 0)
         self.manager._sample()
         self.assertEqual(item["progress_bytes"], 500)  # decoded/queued bytes, not wire
-        self.assertGreater(item["speed"], 0)             # speed comes from wire bytes
+        self.assertEqual(item["speed"], 0)              # first sample has no delta
+        item["done_bytes"] = 800
+        self.manager._last_sample_time = time.monotonic() - 1
+        self.manager._sample()
+        self.assertGreater(item["speed"], 0)            # speed follows the file's progress
 
-    def test_speed_is_measured_across_the_whole_job(self):
+    def test_every_active_file_gets_its_own_speed(self):
         self.manager = QueueManager({"host": "news.example.com", "port": 563})
         self.manager._maybe_start = lambda: None
         first = {
-            "id": 1, "status": "completed", "total_bytes": 100, "done_bytes": 100,
-            "speed": 0.0, "eta": 0, "progress_bytes": 100, "wire_bytes": 100,
+            "id": 1, "status": "downloading", "total_bytes": 100, "done_bytes": 100,
+            "speed": 0.0, "eta": 0, "progress_bytes": 100,
         }
         second = {
             "id": 2, "status": "downloading", "total_bytes": 1000, "done_bytes": 200,
-            "speed": 0.0, "eta": 0, "progress_bytes": 200, "wire_bytes": 0,
+            "speed": 0.0, "eta": 0, "progress_bytes": 200,
         }
         self.manager.items = [first, second]
         self.manager.active_ids = [1, 2]
-        self.manager.active_id = 1  # the first file already finished
+        self.manager.active_id = 1
         self.manager._job_wire_bytes = 900
         self.manager._last_wire_sample = (time.monotonic() - 2, 100)
+        self.manager._last_done = {1: 50, 2: 100}
+        self.manager._last_sample_time = time.monotonic() - 1
         self.manager._sample()
+        self.assertGreater(first["speed"], 0)
         self.assertGreater(second["speed"], 0)
         self.assertEqual(second["progress_bytes"], 200)
         self.assertGreater(second["eta"], 0)

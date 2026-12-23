@@ -34,27 +34,30 @@ paths and API keys before committing them.
 
 - **Browse and read** - group discovery, subscriptions with folders and
   favorites, incremental header fetching (`OVER` → `XOVER` → `HDR`, cancel and
-  resume), multipart merging into collections, a threaded text view, article
-  preview (plain text, NFO/checksum and safe HTML), filters and sorting,
-  bookmarks, tags, notes, poster profiles, image thumbnails, a scored
-  kill-file with a learning filter, and watched threads with unread counts
-  and next-unread navigation.
+  resume), multipart merging into collections, clustering of fully scrambled
+  headers, probe-based discovery of real names (yEnc/PAR2), a threaded text
+  view, article preview (plain text, NFO/checksum, safe HTML and archive
+  listings), filters and sorting, bookmarks, tags, notes, poster profiles,
+  image thumbnails, a scored kill-file with a learning filter, and watched
+  threads with unread counts and next-unread navigation.
 - **Search** - instant full-text search over cached headers (SQLite FTS5),
   regex and "smart" queries, saved searches with new-result badges, plus
   Newznab indexer search and NZB retrieval. Crossposted articles appear once.
 - **Download** - a persistent queue (pause/resume, priorities, drag-to-reorder,
   multi-select, per-item "start after" scheduling, retry of missing parts),
   parallel connection pools per server, yEnc/uuencode/base64 decoding with
-  CRC32 checks, disk-space guards, a live speed graph and per-item progress
+  CRC32 checks, offset-less parts reordered by their yEnc part number,
+  disk-space guards, per-file speed and ETA, a live speed graph and per-item progress
   bars, sequential download, a speed limit with a day/night schedule and
   monthly quota tracking, and pausing while on battery.
 - **Post-processing** - NZB import/export (menu, drag & drop, CLI, watch
-  folder), PAR2 verify/repair, deobfuscation from PAR2 metadata, RAR/ZIP/7z
-  extraction with a password list, cleanup, category folders and an optional
-  script.
+  folder), PAR2 verify/repair, deobfuscation from PAR2 metadata (descriptors
+  grouped by FileId), RAR/ZIP/7z extraction with a password list (7z or unrar),
+  an optional ClamAV scan with quarantine, cleanup, category folders and an
+  optional script.
 - **Servers** - multiple providers with priorities and automatic fallback for
-  missing parts, per-server statistics and fill reports, HTTP/SOCKS5 proxies,
-  IPv6 and verified SSL/TLS.
+  missing parts, per-server statistics and fill reports, HTTP/SOCKS5 proxies
+  (also used for indexer/RSS traffic), IPv6 and verified SSL/TLS.
 - **Automation** - RSS feeds with include/exclude/size/category rules, a
   download time window, auto-subscribe and auto-download patterns, a completion
   webhook, a local JSON API (with a SABnzbd-compatible subset) and a
@@ -113,6 +116,16 @@ platform - useful for smoke tests, not for real use:
 QT_QPA_PLATFORM=offscreen python3 -m trawler
 ```
 
+For a NAS or any machine without a display, run Trawler headless: no window is
+shown, and the web dashboard is served on the configured API address (see
+Automation below):
+
+```sh
+python3 -m trawler --headless
+```
+
+Stop it with Ctrl+C; the queue and the API are closed cleanly.
+
 ## First-time setup
 
 On first run Trawler opens a small welcome wizard: pick a provider preset (or
@@ -153,15 +166,19 @@ The Learning Center tab covers all of this in more depth, with diagrams.
 - Multipart posts merge into one row per file, and related files form
   expandable collections. In text groups the threaded view is on by default.
 - The details panel shows metadata, the file manifest, sampled availability and
-  the article preview. Filters cover size, age, completion, file type and
+  the article preview (including the contents of an archive part when they can
+  be read). Filters cover size, age, completion, file type and
   "hide seen"; the search box accepts `-word` to exclude.
 - Right-click a post for read/bookmark marks, tags, notes, the poster profile,
   a share summary, junk rules (hide this poster, this subject, or similar
-  subjects), NZB export and download actions. **Watch** a thread (⚑) to keep it
+  subjects), probing an obfuscated post for its real names, NZB export and
+  download actions. **Watch** a thread (⚑) to keep it
   in the **Watched** filter - the checkbox shows how many watched threads have
   unread posts - and press **N** in the post list to jump to the next unread.
 - HTML text parts are shown in a safe viewer: scripts, styles, media and all
   attributes except plain http(s)/mailto links are stripped.
+- The **Start here** launchpad can be dismissed for the session - **View →
+  Start page** brings it back - and its logo watermark stays on screen.
 
 ### Searching
 
@@ -190,8 +207,9 @@ The Learning Center tab covers all of this in more depth, with diagrams.
 - Queue rows can be multi-selected (Ctrl/Shift) for removal, retry or a
   priority change, and **Start after…** holds an item until a chosen time.
 - Speed limits live in the Downloads tab (quick toggle) or **Settings →
-  Bandwidth**, together with day/night limits and the monthly quota (quota
-  warnings only, it does not stop downloads). **Sequential download** grows
+  Bandwidth**, together with day/night limits and the monthly quota (it warns
+  at 80% and 100%, and pauses the queue at 100% only when "Pause the download
+  queue when the quota is reached" is enabled). **Sequential download** grows
   files front to back for previewing media while it downloads.
 
 ### NZB and post-processing
@@ -202,8 +220,14 @@ The Learning Center tab covers all of this in more depth, with diagrams.
 - When a batch finishes, Trawler can verify/repair with PAR2, rename
   obfuscated files, extract archives with the configured passwords, delete the
   archives and move the result to a category folder (**Settings →
-  Post-processing**). An optional script receives `TRAWLR_PATH`,
-  `TRAWLR_NAME` and `TRAWLR_STATUS`.
+  Post-processing**). That page also lets you pick 7z or unrar for extraction,
+  shows which external tools are installed, and checks free disk space before
+  extracting. Category rules can override the destination folder, script and
+  cleanup patterns per category (e.g. `tv`, `movies`); cleanup patterns drop
+  matching files (samples, NFOs, …) from the result, and archives that list
+  executables can be skipped. An optional script receives `TRAWLER_PATH`,
+  `TRAWLER_NAME` and `TRAWLER_STATUS` (the older misspelled `TRAWLR_*`
+  names are still set for existing scripts).
 - [`examples/README.md`](examples/README.md) explains NZB/PAR2 and ships
   ready-made test data.
 
@@ -218,11 +242,13 @@ Everything lives in **Settings → Automation**:
 - **Auto-download rules** - scan subscribed groups for matching posts.
 - **When the queue finishes** - nothing, quit, suspend or shut down.
 - **Completion webhook** - POST a JSON payload when a batch finishes.
-- **Local API** - optional JSON API on `127.0.0.1` with a SABnzbd-compatible
-  subset at `/api`, so Sonarr/Radarr can use Trawler as a download client
-  (use `api_token` from the config as the API key).
-- **Web dashboard** - with the API enabled, `http://127.0.0.1:<api port>/`
-  serves a mobile-friendly page with the queue and Pause/Resume buttons.
+- **Local API** - optional JSON API on `127.0.0.1` (the bind address is
+  configurable for network access) with a SABnzbd-compatible subset at
+  `/api`, so Sonarr/Radarr can use Trawler as a download client (use
+  `api_token` from the config as the API key).
+- **Web dashboard** - with the API enabled, `http://<api host>:<api port>/`
+  serves a mobile-friendly page with the queue, history, NZB upload and
+  Pause/Resume buttons; `--headless` runs the whole app without a window.
 - **D-Bus** - `org.trawler.Trawler` at `/Trawler` exposes `Pause`, `Resume`
   and `Status` on the session bus.
 
@@ -257,17 +283,17 @@ Statistics…** shows monthly data use and per-server totals.
 | `Ctrl+Q` | Quit |
 | `F1` | Shortcut sheet |
 
-The activity console (bottom of the left panel) records connections,
-subscriptions and errors; **Copy all** shares them, and **Help → View activity
-log** opens a filterable copy with a **Copy diagnostics** button (credentials
-redacted).
+The activity console (a collapsible drawer at the bottom of the Browse
+workspace) records connections, subscriptions and errors; **Copy all** shares
+them, and **Help → View activity log** opens a filterable copy with a **Copy
+diagnostics** button (credentials redacted).
 
 ## More documentation
 
 The technical details live in [docs/trawler_info.md](docs/trawler_info.md):
-where your data is stored, troubleshooting, running the tests, the project
-structure, development notes, known limitations, security notes and the full
-license text.
+where your data is stored, headless and remote use, troubleshooting, running
+the tests, the project structure, development notes, known limitations,
+security notes and the full license text.
 
 Trawler is free software under GPL-3.0-or-later - Copyright (C) 2026 rhague -
 see [LICENSE](LICENSE).

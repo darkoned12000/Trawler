@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...indexers import CATEGORIES as INDEXER_CATEGORIES
-from ..widgets import ListFormEditor
+from ..widgets import ListFormEditor, plain_http_note
 
 
 class RssPageMixin:
@@ -44,6 +44,8 @@ class RssPageMixin:
         self.rss_enabled = QCheckBox("Enabled")
         feed_form.addRow("Name", self.rss_name)
         feed_form.addRow("URL", self.rss_url)
+        self.rss_http_note = plain_http_note(self.rss_url)
+        feed_form.addRow("", self.rss_http_note)
         feed_form.addRow("Include", self.rss_include)
         feed_form.addRow("Exclude", self.rss_exclude)
         feed_form.addRow("Min size", self.rss_min_size)

@@ -49,6 +49,8 @@ class QueueManager(QObject):
         self._job_wire_bytes = 0
         self._last_wire_sample = None
         self._last_progress = {}
+        self._last_sample_time = None
+        self._last_done = {}   # item id -> done_bytes at the previous sample
         self._finished_batches = db.load_processed_batches(self.server)
         self._preempted = set()
         self._schedule_waiting = False
@@ -354,6 +356,7 @@ class QueueManager(QObject):
             self.active_id = active_ids[0]
             self._job_wire_bytes = 0
             self._last_wire_sample = None
+            self._last_sample_time = None  # no bogus delta from the idle time
             active = self._item(self.active_id)
             self._active_batch = active.get("batch") if active else ""
             job = DownloadJob(
@@ -851,33 +854,55 @@ class QueueManager(QObject):
             self.reload()
 
     # -- speed sampling ----------------------------------------------------
+    SPEED_SMOOTHING = 0.4  # weight of the newest per-file measurement
+
     def _sample(self):
         now = time.monotonic()
-        item = self._current_item()
-        for other in self.items:
-            other["speed"] = 0.0
-            other["eta"] = 0
-            if other is not item:
-                other["progress_bytes"] = other["done_bytes"]
-        speed = 0.0
-        if item is not None:
-            item["progress_bytes"] = item["done_bytes"]
+        elapsed = (
+            now - self._last_sample_time if self._last_sample_time is not None else 0.0
+        )
+        self._last_sample_time = now
+        current = self._current_item()
+        done_samples = {}
+        batch_speed = 0.0
+        for item in self.items:
+            done = int(item.get("done_bytes") or 0)
+            done_samples[item["id"]] = done
+            item["progress_bytes"] = done
+            if item["status"] != "downloading":
+                item["speed"] = 0.0
+                item["eta"] = 0
+                continue
+            # Speed per file from its own completed-byte progress: parts of
+            # several files download at once, so a per-file value is honest.
+            last = self._last_done.get(item["id"])
+            speed = float(item.get("speed") or 0.0)
+            if last is not None and elapsed > 0 and done > last:
+                measured = (done - last) / elapsed
+                speed = (
+                    measured if speed <= 0
+                    else (1 - self.SPEED_SMOOTHING) * speed
+                    + self.SPEED_SMOOTHING * measured
+                )
+            elif last is not None:
+                speed *= 1 - self.SPEED_SMOOTHING  # nothing new: fade out
+            item["speed"] = speed
+            remaining = max(0, int(item.get("total_bytes") or 0) - done)
+            item["eta"] = int(remaining / speed) if speed > 0 else 0
+            batch_speed += speed
+        self._last_done = done_samples
+        # The pill and the graph keep the wire speed of the whole batch.
+        wire_speed = 0.0
+        if current is not None:
             wire = self._job_wire_bytes
             if self._last_wire_sample is not None:
                 last_time, last_wire = self._last_wire_sample
-                elapsed = now - last_time
-                if elapsed > 0:
-                    speed = max(0.0, (wire - last_wire) / elapsed)
+                wire_elapsed = now - last_time
+                if wire_elapsed > 0:
+                    wire_speed = max(0.0, (wire - last_wire) / wire_elapsed)
             self._last_wire_sample = (now, wire)
-            item["speed"] = speed
-            remaining = sum(
-                max(0, active["total_bytes"] - active["done_bytes"])
-                for active in self._active_items()
-                if active["status"] == "downloading"
-            )
-            item["eta"] = int(remaining / speed) if speed > 0 else 0
-        self.speed_history = (self.speed_history + [speed])[-120:]
-        self.speeds_changed.emit(speed, speed)
+        self.speed_history = (self.speed_history + [wire_speed])[-120:]
+        self.speeds_changed.emit(batch_speed, wire_speed)
         self.values_changed.emit()
         if self.job is not None and not download_window(self.config):
             active = self._current_item()

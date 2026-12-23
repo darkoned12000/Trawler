@@ -117,7 +117,6 @@ class DownloadsPageMixin:
         limits_form.addRow("", self.maintain_db_btn)
         downloads_layout.addWidget(limits_box)
         downloads_layout.addStretch(1)
-        self._add_section(self.tr("Downloads"), downloads_page)
         self.download_browse.clicked.connect(self._choose_download_dir)
         self.watch_browse.clicked.connect(lambda: self._choose_folder(self.nzb_watch_folder))
         self.maintain_db_btn.clicked.connect(self._open_database_maintenance)

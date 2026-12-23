@@ -1,7 +1,7 @@
 """Self-contained custom widgets and delegates for the main window."""
 import re
 
-from PySide6.QtCore import QPointF, QRect, Qt
+from PySide6.QtCore import QPointF, QRect, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QLinearGradient,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .ui_icons import logo_pixmap
 from .ui_theme import status_colours
 
 
@@ -177,13 +178,21 @@ class UsenetTextHighlighter(QSyntaxHighlighter):
 class EmptyStateCard(QFrame):
     """A friendly launchpad shown instead of the posts tree when nothing is open."""
 
+    dismissed = Signal()
+
+    WATERMARK_OPACITY = 0.16
+    WATERMARK_SCALE = 13 / 15  # 30% larger than the original two-thirds
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("emptyStateCard")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(32, 32, 32, 32)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(32, 32, 32, 32)
+        outer.addStretch(1)
+        self.content = QWidget()
+        layout = QVBoxLayout(self.content)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        layout.addStretch(1)
         title = QLabel("Start here")
         title.setObjectName("emptyStateTitle")
         title.setAlignment(Qt.AlignCenter)
@@ -196,8 +205,45 @@ class EmptyStateCard(QFrame):
         self.actions_layout = QVBoxLayout()
         self.actions_layout.setContentsMargins(0, 10, 0, 0)
         self.actions_layout.setSpacing(6)
+        self.dismiss_btn = QPushButton("Dismiss")
+        self.dismiss_btn.setObjectName("dismissAction")
+        self.dismiss_btn.setCursor(Qt.PointingHandCursor)
+        self.dismiss_btn.setToolTip("Hide the start page (View → Start page brings it back)")
+        self.dismiss_btn.clicked.connect(self.dismissed)
+        self.actions_layout.addWidget(self.dismiss_btn, 0, Qt.AlignHCenter)
         layout.addLayout(self.actions_layout)
-        layout.addStretch(1)
+        outer.addWidget(self.content)
+        outer.addStretch(1)
+
+    def set_dismissable(self, dismissable):
+        """Only the launchpad (no open group) can be dismissed."""
+        self.dismiss_btn.setVisible(bool(dismissable))
+
+    def set_dismissed(self, dismissed):
+        """Hide the launchpad text and actions but keep the watermark."""
+        self.content.setVisible(not dismissed)
+
+    def _watermark_pixmap(self):
+        """The theme-tinted logo drawn faintly behind the launchpad."""
+        side = max(64, round(min(self.width(), self.height()) * self.WATERMARK_SCALE))
+        return logo_pixmap(side, self.palette())
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        pixmap = self._watermark_pixmap()
+        if pixmap.isNull():
+            return
+        painter = QPainter(self)
+        painter.setOpacity(self.WATERMARK_OPACITY)
+        ratio = pixmap.devicePixelRatio() or 1.0
+        painter.drawPixmap(
+            QPointF(
+                (self.width() - pixmap.width() / ratio) / 2,
+                (self.height() - pixmap.height() / ratio) / 2,
+            ),
+            pixmap,
+        )
+        painter.end()
 
     def setText(self, text):
         self.hint.setText(text)
@@ -208,7 +254,11 @@ class EmptyStateCard(QFrame):
         button.setToolTip(tooltip)
         button.setCursor(Qt.PointingHandCursor)
         button.clicked.connect(slot)
-        self.actions_layout.addWidget(button, 0, Qt.AlignHCenter)
+        # Dismiss is always the last button.
+        self.actions_layout.insertWidget(
+            max(0, self.actions_layout.count() - 1), button, 0, Qt.AlignHCenter
+        )
+        return button
 
 
 class SpeedGraph(QWidget):

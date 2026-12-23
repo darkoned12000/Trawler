@@ -23,3 +23,4 @@ class AppContext:
     search_scope: Callable[[], str]
     plugins: Any
     recovery_holds: dict
+    start_search: Callable[[str], None] | None = None

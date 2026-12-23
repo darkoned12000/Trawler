@@ -104,6 +104,22 @@ def sevenzip_encrypted_encoded_header(payload_size=10):
     return header
 
 
+def sevenzip_encoded_header(unpacked, packed_size=0):
+    """A plain LZMA-encoded 7z header with the given declared sizes."""
+    props = bytes([(2 * 5 + 0) * 9 + 3]) + struct.pack("<I", 4096)
+    header = b"\x17"  # kEncodedHeader
+    header += b"\x06" + sevenzip_number(0) + sevenzip_number(1)
+    header += b"\x09" + sevenzip_number(packed_size) + b"\x00"
+    header += b"\x07" + b"\x0b" + sevenzip_number(1) + b"\x00"
+    header += sevenzip_number(1) + b"\x23" + b"\x03\x01\x01"
+    header += sevenzip_number(len(props)) + props
+    header += sevenzip_number(0)             # packed stream index
+    header += b"\x0c" + sevenzip_number(unpacked)
+    header += b"\x00"                       # end UnpackInfo
+    header += b"\x00"                       # end StreamsInfo
+    return header
+
+
 class RarTests(unittest.TestCase):
     def test_rar4_lists_entries_from_the_first_part(self):
         listing = peek.archive_entries(rar4())
@@ -185,19 +201,24 @@ class SevenZipTests(unittest.TestCase):
         }]
         compressor = lzma.LZMACompressor(format=lzma.FORMAT_RAW, filters=filters)
         packed = compressor.compress(header) + compressor.flush()
-        props = bytes([(2 * 5 + 0) * 9 + 3]) + struct.pack("<I", 4096)
-        encoded = b"\x17"
-        encoded += b"\x06" + sevenzip_number(0) + sevenzip_number(1)
-        encoded += b"\x09" + sevenzip_number(len(packed)) + b"\x00"
-        encoded += b"\x07" + b"\x0b" + sevenzip_number(1) + b"\x00"
-        encoded += sevenzip_number(1) + b"\x23" + b"\x03\x01\x01"
-        encoded += sevenzip_number(len(props)) + props
-        encoded += sevenzip_number(0)          # packed stream index
-        encoded += b"\x0c" + sevenzip_number(len(header))
-        encoded += b"\x00"                    # end UnpackInfo
-        encoded += b"\x00"                    # end StreamsInfo
+        encoded = sevenzip_encoded_header(len(header), len(packed))
         listing = peek.archive_entries(sevenzip_file(encoded, packed))
         self.assertEqual([entry["name"] for entry in listing["entries"]], ["a.mkv", "b.nfo"])
+
+    def test_an_oversized_header_is_rejected(self):
+        # A declared multi-gigabyte header must never be decompressed, even
+        # when the packed bytes themselves are valid.
+        header = sevenzip_header(["a.mkv"])
+        filters = [{
+            "id": lzma.FILTER_LZMA1, "dict_size": 4096,
+            "lc": 3, "lp": 0, "pb": 2,
+        }]
+        compressor = lzma.LZMACompressor(format=lzma.FORMAT_RAW, filters=filters)
+        packed = compressor.compress(header) + compressor.flush()
+        encoded = sevenzip_encoded_header(2 ** 40, len(packed))
+        listing = peek.archive_entries(sevenzip_file(encoded, packed))
+        self.assertEqual(listing["entries"], [])
+        self.assertTrue(listing["truncated"])
 
     def test_encrypted_headers_are_detected(self):
         encoded = sevenzip_encrypted_encoded_header()

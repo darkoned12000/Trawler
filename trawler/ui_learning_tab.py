@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import learning, ui_theme
+from .ui_icons import logo_pixmap
 
 
 class LearningView(QWidget):
@@ -29,15 +30,14 @@ class LearningView(QWidget):
 
     action_requested = Signal(str)   # e.g. "directory", "settings:0"
 
-    def __init__(self, config_data, icon=None, parent=None):
+    def __init__(self, config_data, parent=None):
         super().__init__(parent)
         self.config = config_data
         layout = QVBoxLayout(self)
         heading_row = QHBoxLayout()
-        heading_logo = QLabel()
-        if icon is not None:
-            heading_logo.setPixmap(icon.pixmap(28, 28))
-        heading_row.addWidget(heading_logo)
+        self.heading_logo = QLabel()
+        self._update_logo()
+        heading_row.addWidget(self.heading_logo)
         heading = QLabel(self.tr("Learning Center"))
         heading.setObjectName("pageHeading")
         heading_row.addWidget(heading)
@@ -129,8 +129,14 @@ class LearningView(QWidget):
                 self.topics.setCurrentRow(row)
                 return
 
-    def rerender(self):
-        """Redraw the current topic (e.g. after a theme change)."""
+    def _update_logo(self, palette=None):
+        pixmap = logo_pixmap(28, palette or self.palette())
+        if not pixmap.isNull():
+            self.heading_logo.setPixmap(pixmap)
+
+    def rerender(self, palette=None):
+        """Redraw the logo and current topic (e.g. after a theme change)."""
+        self._update_logo(palette)
         self.show_topic(self.topics.currentRow())
 
     def _link_clicked(self, url):

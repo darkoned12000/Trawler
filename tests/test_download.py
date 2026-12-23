@@ -259,6 +259,17 @@ class ErrorClassificationTests(unittest.TestCase):
 
 
 class AvailabilityJobTests(QtTestCase):
+    def test_block_accounts_are_tried_last(self):
+        cfg = {"servers": [
+            {"name": "Block", "host": "block.example", "priority": 0,
+             "block": True, "enabled": True},
+            {"name": "Main", "host": "main.example", "priority": 1, "enabled": True},
+        ]}
+        self.assertEqual(
+            [entry["host"] for entry in jobs.availability_servers(cfg)],
+            ["main.example", "block.example"],
+        )
+
     def test_samples_parts(self):
         with FakeNNTPServer(handler_for(sample_articles(3))) as server:
             cfg = {

@@ -11,12 +11,15 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QListWidget,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
+
+from ..ui_theme import status_text_colours
 
 
 def _eye_icon(colour):
@@ -64,7 +67,7 @@ class ListFormEditor(QWidget):
 
     changed = Signal()
 
-    def __init__(self, form, parent=None, *, add_text="Add", apply_text="Apply changes",
+    def __init__(self, form=None, parent=None, *, add_text="Add", apply_text="Apply changes",
                  remove_text="Remove selected", keep_one=False, extra_widgets=()):
         super().__init__(parent)
         self.entries = []
@@ -81,7 +84,8 @@ class ListFormEditor(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.list = QListWidget()
         layout.addWidget(self.list)
-        layout.addWidget(form)
+        if form is not None:
+            layout.addWidget(form)
         actions = QHBoxLayout()
         self.add_btn = QPushButton(add_text)
         self.apply_btn = QPushButton(apply_text)
@@ -185,3 +189,21 @@ class ListFormEditor(QWidget):
             self.show_entry(self.entries[row])
         else:
             self.clear_entry()
+
+
+def plain_http_note(field):
+    """A hidden warning shown while ``field`` holds a plain-http URL."""
+    note = QLabel(
+        "⚠ Plain HTTP: this request can be read on the network. "
+        "Use https:// when the service supports it."
+    )
+    note.setWordWrap(True)
+    note.setStyleSheet(f"color: {status_text_colours(field.palette())['error']};")
+    note.hide()
+
+    def update(text):
+        note.setVisible((text or "").strip().lower().startswith("http://"))
+
+    field.textChanged.connect(update)
+    update(field.text())
+    return note

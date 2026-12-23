@@ -93,7 +93,7 @@ def _unwrap_nzb_bytes(source, depth=0):
         raw = bytes(source)
     elif hasattr(source, "read"):
         source_name = getattr(source, "name", "") or ""
-        raw = source.read()
+        raw = source.read(MAX_DECOMPRESSED_NZB + 1)
     else:
         path = Path(source)
         source_name = path.name
@@ -101,6 +101,8 @@ def _unwrap_nzb_bytes(source, depth=0):
     if not isinstance(raw, (bytes, bytearray)):
         raise ValueError("The NZB source did not return bytes.")
     raw = bytes(raw)
+    if len(raw) > MAX_DECOMPRESSED_NZB:
+        raise ValueError("The compressed NZB exceeds the 128 MiB safety limit.")
 
     if raw[:2] == b"\x1f\x8b":  # gzip (.nzb.gz or an HTTP gzip body)
         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:

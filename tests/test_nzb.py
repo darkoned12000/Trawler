@@ -108,6 +108,13 @@ class RobustnessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             nzb.parse_nzb("/nonexistent/file.nzb")
 
+    def test_a_file_like_source_is_capped(self):
+        import io
+        from unittest.mock import patch
+        with patch.object(nzb, "MAX_DECOMPRESSED_NZB", 10):
+            with self.assertRaises(ValueError):
+                nzb._unwrap_nzb_bytes(io.BytesIO(b"x" * 11))
+
     def test_gzip_bzip2_and_zip_are_accepted(self):
         import bz2
         import gzip

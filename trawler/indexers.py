@@ -50,17 +50,36 @@ class IndexerError(Exception):
     """A user-displayable indexer error."""
 
 
-def fetch_url_with_headers(url, timeout=30):
+from .webproxy import opener_for
+
+# HTTP(S) requests (indexers, RSS, NZB URLs) follow this proxy, set from the
+# primary server's configuration by the window. {} means a direct connection.
+_DEFAULT_PROXY = {}
+
+
+def set_default_proxy(proxy):
+    """Route web requests through ``proxy`` ({} goes out directly)."""
+    global _DEFAULT_PROXY
+    _DEFAULT_PROXY = dict(proxy or {})
+
+
+def default_proxy():
+    return dict(_DEFAULT_PROXY)
+
+
+def fetch_url_with_headers(url, timeout=30, proxy=None):
     """Fetch an HTTP(S) URL: returns (data, headers), decoding gzip bodies.
 
     The headers matter for NZB downloads: Newznab indexers put the archive
     password in X-DNZB-Password and the real release name in X-DNZB-Name.
+    ``proxy`` overrides the configured default proxy for this request.
     """
     if urllib.parse.urlparse(url).scheme not in ("http", "https"):
         raise IndexerError("only http and https URLs are supported")
     request = urllib.request.Request(url, headers={"User-Agent": "Trawler"})
+    opener = opener_for(_DEFAULT_PROXY if proxy is None else proxy)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             data = response.read(MAX_RESPONSE_BYTES + 1)
             headers = {key: value for key, value in response.headers.items()}
     except urllib.error.HTTPError as exc:
@@ -75,11 +94,11 @@ def fetch_url_with_headers(url, timeout=30):
         try:
             # Bounded: a gzip bomb must not expand past the cap.
             data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(
-                data, MAX_RESPONSE_BYTES
+                data, MAX_RESPONSE_BYTES + 1
             )
         except zlib.error:
             pass  # not actually gzip data: return the body untouched
-        if len(data) >= MAX_RESPONSE_BYTES:
+        if len(data) > MAX_RESPONSE_BYTES:
             raise IndexerError("the server response is too large")
     return data, headers
 

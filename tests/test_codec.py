@@ -172,6 +172,11 @@ class PreviewTests(unittest.TestCase):
         self.assertIn("Archive contents", summary)
         self.assertIn("inside.mkv", summary)
 
+    def test_a_quoted_ybegin_late_in_a_text_post_stays_text(self):
+        body = b"x" * 3000 + b"\n=ybegin part=1\n"
+        preview = codec.preview_article(message_from_bytes(b"\r\n"), body)
+        self.assertEqual(preview["kind"], "text")
+
     def test_sniff_type_webkit_images_and_bad_pe_offset(self):
         self.assertEqual(codec.sniff_type(b"RIFF\x24\x00\x00\x00WEBPVP8 "), "WebP image")
         self.assertEqual(codec.sniff_type(b"\x00\x00\x00\x20ftypavif...."), "AVIF image")

@@ -1,9 +1,9 @@
 # Usenet Client for Linux — Feature Roadmap
 
-**Name:** Trawler (decided 2026-12-07; logo in `assets/Trawler_Logo.jpeg`)
-**Goal:** A simple, GUI-first Usenet binary downloader for Linux in the spirit of GrabIt: add a server, browse or search groups, click a post, download the files. No web UI, no separate indexer setup required for basic use.
+**Name:** Trawler (decided 2026-12-07; logo in `assets/Trawler_Logo.png`, with the full-size source `Trawler_Logo2.png` as fallback)
+**Goal:** A simple, GUI-first Usenet binary downloader for Linux in the spirit of GrabIt: add a server, browse or search groups, click a post, download the files. The desktop app is the product; an optional local web dashboard serves headless and remote use, and no separate indexer setup is required for basic use.
 **Stack (current):** Python 3.13+, PySide6 (Qt 6), SQLite, custom NNTP client (`nntplib` was removed in Python 3.13).
-**Last updated:** 2026-12-18
+**Last updated:** 2026-12-23
 
 Legend: ✅ done · 🚧 in progress · ⬜ planned · 💡 idea / maybe
 
@@ -26,8 +26,8 @@ Usenet workflow taking priority over a crowded feature-rich dashboard.
 
 - **Appearance:** provide both dark and light themes. Include a system-theme
   option as well as manual dark/light selection.
-- **Main navigation:** use three top-level tabs: **Browse**, **Downloads**, and
-  **History**.
+- **Main navigation:** use three main tabs - **Browse**, **Downloads** and
+  **History** - plus the **Learning Center** added later.
 - **Browse layout:** keep subscribed groups in a left sidebar. The selected post's
   details sit below the post/header list by default (second column split ~60/40, like
   an email client), with an option for the classic three-column layout (details to the
@@ -131,7 +131,7 @@ Known small items from Phase 0:
 - ✅ Fetch parts by message-ID with `BODY` (or `ARTICLE`)
 - ✅ **yEnc decoder** (single and multipart) with CRC32 verification; fast path (`bytes.translate`, plus per-part and whole-file CRC checks)
 - ✅ UU-encoding and MIME/base64 fallback for old posts
-- ✅ Reassemble parts into the final file using `=ypart` offsets; write directly to the correct position in a preallocated file
+- ✅ Reassemble parts into the final file using `=ypart` offsets (or the yEnc `part=` number when they are missing); write directly to the correct position in a preallocated file
 - ✅ Handle out-of-order and duplicate parts
 - ✅ Handle missing articles (`430 No such article`) without aborting the whole download
 
@@ -151,7 +151,7 @@ Known small items from Phase 0:
 - ✅ Temp/incomplete folder separate from the final destination
 - ✅ Configurable default download folder; per-group override
 - ✅ Disk space check before and during downloading; auto-pause if disk is nearly full
-- ✅ Global and per-item speed display; overall speed graph
+- ✅ Global and per-file speed/ETA display; overall speed graph
 - 💡 Dry run: estimate total size, download time and quota use before starting
 
 ### 2.4 Bandwidth control
@@ -175,11 +175,11 @@ Known small items from Phase 0:
 ### 3.2 PAR2
 - ✅ Detect `.par2` files in a download and prioritize them correctly: the index is queued before the payload, and recovery volumes are held back until repair actually needs them
 - ✅ Verify with `par2` (par2cmdline or par2cmdline-turbo / multipar-equivalent)
-- 🚧 Repair automatically when blocks are missing; fetch just enough extra recovery volumes – repair works with the volumes already downloaded
+- ✅ Repair automatically when blocks are missing; fetch just enough extra recovery volumes – repair works with the volumes already downloaded
 - ✅ Clear status display: verified / repaired / unrepairable (reported in the activity console and post-processing summary)
 
 ### 3.3 Extraction
-- ✅ Extract RAR (`unrar`/`unrar-free`/`7z`), ZIP, 7z, and split archives
+- ✅ Extract RAR (`unrar`/`unrar-free`/`7z`), ZIP, 7z, and split archives (the preferred tool is configurable)
 - ✅ Password-protected archives: a user-managed password list plus passwords embedded in the NZB are tried
 - ✅ Detect missing external tools and show how to install them
 - ✅ Delete archives and par2 files after success (configurable)
@@ -188,13 +188,17 @@ Known small items from Phase 0:
 
 ### 3.4 Smart handling
 - ✅ **Deobfuscation:** rename files with randomized names using par2 metadata or archive contents
+- ✅ **Pre-download probe:** fetch a few articles of an obfuscated post and learn its real yEnc names/sizes (the PAR2 index first, then part 1 and the final part); what was learned is stored on the headers and the post view regroups from it, surviving restarts
+- ✅ **Archive peek:** list a RAR's contents from volume 1 and a ZIP/7z's from the tail (using `=ypart` offsets) before downloading the whole release; the listing appears in the article preview and the probe log
+- ✅ **Scrambled-header clustering:** fully random subjects are gathered into uploads by poster, a tight posting window and a uniform segment-size profile, and clusters that a probe named are merged by yEnc name
 - ✅ Assemble obfuscated multipart sets: same-named sparse yEnc part files are
   merged after download and before PAR2 verification, so a fully downloaded
   set becomes one verifiable file
 - ✅ Sanitize file names (illegal characters, length limits)
 - ✅ Detect and flag suspicious executables or fake archives before extraction
-- 💡 Pre-flight checks: warn about suspicious extensions inside archives, password-protected files with no known password, or sizes that do not match the claimed content
-- 💡 Optional antivirus hook (e.g. `clamscan`) on extracted files before moving them to their final folder
+- ✅ Pre-extraction warning: an archive that lists executables (.exe/.scr/.js/…) is flagged before it is unpacked
+- 💡 Pre-flight checks: warn about password-protected files with no known password, or sizes that do not match the claimed content
+- ✅ Optional antivirus hook: ClamAV (`clamscan`) scans extracted files before they move to the final folder and infected files are quarantined
 - ✅ Duplicate detection (same release downloaded before, even if the file name changed – compare size and part counts)
 - ✅ Post-processing scripts: run a user script after completion with environment variables (path, name, status)
 
@@ -229,7 +233,7 @@ Known small items from Phase 0:
 - ✅ Retention test: check whether a post is still available before queuing it (`STAT` sampling)
 - ✅ "Health" indicator in the header list based on article availability
 - ✅ Server connection status panel with a live log
-- ✅ IPv6 and proxy support (SOCKS5/HTTP) for restricted networks
+- ✅ IPv6 and proxy support (SOCKS5/HTTP) for restricted networks, also used for indexer, RSS and NZB HTTP requests
 - ✅ Alternative port suggestions when the default is blocked (443, 5563, 119) – error hints plus a "Scan common ports" button
 
 ## Phase 6 — Automation 🚧
@@ -242,7 +246,7 @@ Known small items from Phase 0:
 - 💡 Scriptable CLI search flags: `usenet search "linux iso" --min-size 1G --add`
 - ✅ Local API / D-Bus interface for scripting and integration with other apps (JSON API + SABnzbd subset, and org.trawler.Trawler with Pause/Resume/Status)
 - ✅ Shut down, suspend, or quit when the queue finishes (optional)
-- 🚧 Optional headless/daemon mode with a minimal web UI for remote machines (a mobile-friendly web dashboard is served by the local API; headless mode is still open)
+- ✅ Headless/daemon mode (`--headless`) with a minimal web UI for remote machines: the API bind address is configurable (`api_host`, 127.0.0.1 by default), the mobile-friendly dashboard adds NZB upload and history, and the token protects remote access
 - ✅ Sonarr/Radarr-style integration hooks (SABnzbd-compatible API subset + completion webhook)
 
 ---
@@ -266,8 +270,8 @@ remaining UI/UX work.
 - 🚧 Statistics dashboard: data used per day/month, per server (monthly and per-server totals done; per-day not tracked yet)
 - ✅ First-run wizard: pick a provider preset, enter credentials, test the connection
 - ✅ Provider presets (hostnames, SSL ports, connection limits) for popular providers
-- ✅ Settings dialog with sections: Servers, Downloads, Post-processing, Bandwidth, Indexers, Interface
-- 🚧 Localization/i18n support (language setting; de/fr/es human catalogs plus nl/pt_BR/it/sv/nb/da/pl/ru/ja machine drafts; Learning Center content translated for de/fr/es) – dialogs.py is not fully wrapped
+- ✅ Settings dialog with sections: Servers, Downloads, Bandwidth, Post-processing, Indexers, RSS Feeds, Automation, Interface
+- 🚧 Localization/i18n support (language setting; de/fr/es human catalogs plus nl/pt_BR/it/sv/nb/da/pl/ru/ja machine drafts; Learning Center content translated for de/fr/es) – the dialogs are not fully wrapped
 - 🚧 Accessibility pass (screen reader labels, keyboard-only navigation, high contrast) – accessible names and shortcuts added, full pass pending
 - ✅ Log viewer with filtering and "copy diagnostics" for bug reports (credentials redacted)
 - 💡 Protocol inspector: raw NNTP conversation window with passwords redacted, for troubleshooting a new provider
@@ -296,7 +300,7 @@ remaining UI/UX work.
 - ✅ Import settings and subscriptions from Pan and SABnzbd (GrabIt import dropped 2026-12-10: unmaintained and Windows-only)
 - 💡 Import download history from Pan (its article cache) – probably not worth it
 - ✅ Plugin system (Python plugins for post-processing and search providers)
-- 🚧 Multi-user / remote control via a mobile-friendly web interface (local web dashboard done; multi-user and remote binding open)
+- 🚧 Multi-user / remote control via a mobile-friendly web interface (headless mode, a configurable bind address and the dashboard are done; multi-user accounts and a full web UI are open)
 - ✅ Sync settings between machines (password-protected export/import file)
 
 ---
@@ -406,7 +410,7 @@ subset). The remaining gaps worth closing:
 
 - ⬜ Full SABnzbd API compatibility beyond the current subset (helps *arr
   apps and existing tools, and partly substitutes for a web UI)
-- 🚧 Optional web UI and headless/daemon mode for NAS and remote access (local web dashboard done)
+- 🚧 Optional web UI and headless/daemon mode for NAS and remote access (headless mode and the local dashboard are done; a full web UI remains)
 - ⬜ Notification targets beyond desktop/webhook (email, Apprise-style) with
   per-event toggles
 - ⬜ Post-processing depth: direct unpack while downloading, cleanup lists
@@ -426,7 +430,7 @@ subset). The remaining gaps worth closing:
   finished download
 - ✅ Fuzz tests for the NZB, subject and codec parsers, plus a 20,000-header
   grouping test
-- ⬜ Pipeline several article bodies on one connection
+- ✅ Pipeline several article bodies on one connection (`body_many`, four in flight)
 - ⬜ Adaptive per-server connection counts, a provider benchmark and per-server
   speed caps
 - ⬜ Direct unpack while downloading and structured per-file post-processing
@@ -481,8 +485,10 @@ trawler/
   postproc.py    # PAR2 verify/repair, deobfuscation, extraction and cleanup
   indexers.py    # Newznab client (search results, NZB retrieval)
   models.py      # GroupModel, SubscriptionModel, PostNode, PostTreeModel, QueueModel
-  jobs.py        # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob
-  dialogs.py     # ServerSettingsDialog, GroupDirectoryDialog, HeaderFetchDialog
+  jobs.py        # ServerJob, HeaderFetchJob, ArticleFetchJob, DownloadJob, ProbeJob
+  probe.py       # pre-download discovery: yEnc heads, PAR2 index, 16 KiB matching
+  peek.py        # archive listings from partial data (RAR front, ZIP/7z tail)
+  dialogs/       # the dialogs, split by area (settings/ is one mixin per page)
   ui.py          # MainWindow (split further as the UI grows)
   utils.py       # pure helpers: dates, sizes, message-IDs, LIKE escaping
   config.py      # XDG paths and config load/save
@@ -578,8 +584,7 @@ Still open from that review:
 - ⬜ Posting: stream parts instead of holding the whole file (and the encoded
   parts) in memory; speed up the pure-Python encoder
 - ⬜ Post-processing: run repair in one pass, return structured per-file
-  results, keep passwords off the command line, make 7z vs. unrar
-  configurable and add a free-space check before extraction
+  results, keep passwords off the command line
 - ⬜ Search syntax: phrases, OR and author:, plus removable chips for the
   natural-language interpretation
 - ⬜ Queue: make `done_bytes` consistent between live and reloaded items
@@ -617,9 +622,48 @@ Still open from those reviews:
 
 - ⬜ Keyring coverage for proxy passwords, indexer API keys and the API token
 - ⬜ CLI polish: progress bars and a `--json` flag
-- ⬜ Exact-block PAR2 volume fetching, propagation delay for fresh posts,
-  header-cache retention, sleep inhibition while downloading, archive peek,
-  backbone overlap advisor
+
+---
+
+### Code review follow-ups (2026-12-21/22, probe, ordering, peeking and dialog structure)
+
+Implemented from the reviews of discovery, multipart ordering, archive handling and `dialogs.py`:
+
+- ✅ Probe before download: PAR2 index (also yEnc-wrapped), part 1 and the final part are fetched first; part-1 and single-part articles are matched against the PAR2 descriptors by their 16 KiB MD5, and "probe all parts" is available on request
+- ✅ Discovered yEnc name/size/begin are persisted on the headers and the post view regroups from them
+- ✅ Fully scrambled subjects are clustered by poster, posting window and segment-size profile, merging clusters that share a probed yEnc name
+- ✅ Offset-less yEnc parts are reordered by the body's `part=` before the file is finalised, instead of trusting article order
+- ✅ Archive listings from partial data (RAR volume 1, ZIP/7z tail), shown in the preview and the probe log
+- ✅ 7z header encryption is detected from the AES coder in the encoded header; the encrypted-archive message states that a scrambled post's password can only come from the indexer/NZB
+- ✅ PAR2 descriptors carry FileId and the full MD5; deobfuscation gathers descriptors across PAR2 files by FileId and uses the full MD5 as a tiebreaker
+- ✅ The six list + form + Add/Apply/Remove copies share one `ListFormEditor` (row switches commit, Apply validates, `keep_one` where needed)
+- ✅ `dialogs.py` split into `trawler/dialogs/` (browsing, posting, discovery, maintenance, diagnostics, setup, widgets) and `ServerSettingsDialog` into `trawler/dialogs/settings/` with one mixin per page
+- ✅ Learning Center renders with the active theme on first open instead of the lagging widget palette
+
+---
+
+### Engine refinements (2026-12-22)
+
+- ✅ Headless mode (`--headless`) and a configurable API bind address with an extended web dashboard (see Phase 6)
+- ✅ The extraction tool is configurable (Auto / 7z / unrar) and the password probe follows the choice
+- ✅ A free-space check before extraction (the archive size is the floor; the exact unpacked size would need a tool listing)
+- ✅ Indexer, RSS and NZB HTTP requests follow the Usenet proxy (HTTP CONNECT or SOCKS5), and plain-`http://` indexer/RSS URLs show a warning
+- ✅ The web dashboard warns when the API is bound beyond loopback, since it is served over plain HTTP
+- ✅ Optional ClamAV scan of extracted files with quarantine for infected ones
+- ✅ Archives that list executables are flagged before extraction
+- ✅ Per-category post-processing rules (folder, script and cleanup patterns) and global cleanup patterns
+- ✅ A single wrapper folder is flattened after extraction, and scrambled extracted names take the release title (sniffing a missing extension)
+- ✅ Block accounts are only used for health checks after every unlimited server
+- ✅ `par2cmdline-turbo` / `par2-turbo` are found as PAR2 tools too
+- ✅ The app logo comes from one master image, tinted per theme from the palette (hull = WindowText, net = Highlight), so no per-theme PNGs are needed
+- ✅ The logo master is trimmed and scaled to 512 px (176 KB instead of 6.4 MB)
+- ✅ Per-file speed and ETA in the queue (the pill keeps the batch total)
+- ✅ The launchpad ("Start here") can be dismissed for the session; View → Start page restores it, and its logo watermark stays
+- ✅ The speed pill keeps a fixed width, so the corner buttons no longer shift when it updates
+
+Next in this round: one-pass PAR2 repair, structured per-file results, passwords
+off the command line, search syntax, `done_bytes` consistency, plugin timeouts,
+keyring coverage, CLI polish, the full SABnzbd API and Apprise notifications.
 
 ---
 
@@ -641,7 +685,7 @@ Still open from those reviews:
 The automated suite lives in `tests/`:
 `python3 -m unittest discover -s tests -t . -v` (see `tests/README.md`).
 
-- 🚧 Unit tests: NNTP parsing, yEnc/UU decoding (with known-good test vectors), NZB parsing, subject parsing, filter logic
+- 🚧 Unit tests: NNTP parsing, yEnc/UU decoding (with known-good test vectors), NZB parsing, subject parsing, filter logic, PAR2 descriptor matching and archive peeking
 - 🚧 Integration tests: fake NNTP server covering auth failures, dropped connections, missing articles, slow responses, TLS
 - ✅ GUI smoke tests with `QT_QPA_PLATFORM=offscreen`
 - ⬜ Large-data tests: 1M+ headers, 200k+ groups, 100 GB+ queue items
@@ -695,7 +739,7 @@ Resolved UI decisions are recorded in **UI design decisions — agreed 2026-12-0
 custom design, dark and light themes, Browse/Downloads/History tabs, and a
 right-side post-details panel.
 
-- ✅ App name and icon: **Trawler**, logo at `assets/Trawler_Logo.jpeg` (candidates considered: Newsstand, Usenaut, Postmark, Threadline, Paperboy, Spool, Nibble, Trawler)
+- ✅ App name and icon: **Trawler**, logo at `assets/Trawler_Logo.png` (candidates considered: Newsstand, Usenaut, Postmark, Threadline, Paperboy, Spool, Nibble, Trawler)
 - Async (`asyncio` + `qasync`) vs. threaded connection workers (2.2 currently implements the threaded pool)
 - Native extension for yEnc (C/Rust) vs. pure Python with optimizations
 - Whether to rewrite in another language/toolkit later (Rust + Qt/Tauri) if performance demands it

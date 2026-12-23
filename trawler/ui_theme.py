@@ -674,6 +674,18 @@ def build_stylesheet(palette, theme=None):
             padding: 4px 14px;
             text-align: left;
         }}
+        QPushButton#dismissAction {{
+            min-height: 26px;
+            min-width: 260px;
+            padding: 2px 14px;
+            color: {muted};
+            background: transparent;
+            border: 1px dashed {border};
+        }}
+        QPushButton#dismissAction:hover {{
+            color: {text};
+            border: 1px solid {accent};
+        }}
 
         QTableView, QTreeView {{
             border: 1px solid {border};
@@ -704,12 +716,13 @@ def build_stylesheet(palette, theme=None):
         QLabel#detailTitle {{ font-size: 15px; font-weight: 600; }}
         QLabel#emptyState {{ color: {muted}; font-size: 13px; }}
         QLabel#mutedHint {{ color: {muted}; }}
-        QToolButton#speedPill {{
+        QPushButton#speedPill {{
             border: none;
             padding: 2px 10px;
             color: {muted};
+            text-align: right;
         }}
-        QToolButton#speedPill:hover {{ color: {accent}; }}
+        QPushButton#speedPill:hover {{ color: {accent}; }}
         QToolButton#themeToggle {{
             border: none;
             padding: 2px 6px;

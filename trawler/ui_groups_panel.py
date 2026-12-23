@@ -1,5 +1,7 @@
 """The Browse workspace: groups panel, posts tree, details panel, preview and posting."""
 
+import time
+
 from PySide6.QtCore import (
     Qt,
 )
@@ -47,22 +49,6 @@ from .parsing import (
 from .ui_widgets import (
     SparklineDelegate,
 )
-
-POST_LOAD_LIMIT = 20000
-POST_LOAD_STEP = 50000
-
-def dedupe_crossposts(rows):
-    """One row per message-ID: a crossposted article appears once per group."""
-    best = {}
-    for row in rows:
-        message_id = row[6]
-        current = best.get(message_id)
-        if current is None or (current[8] and not row[8]):
-            best[message_id] = row  # prefer an unread copy
-    return list(best.values())
-
-
-
 
 
 class GroupsPanelMixin:
@@ -149,13 +135,31 @@ class GroupsPanelMixin:
         self.all_groups_model.set_data(self.cached_groups)
         self.all_groups_model.set_subscribed(row[0] for row in self.subscribed_groups)
         self.subscribed_groups_model.set_data(
-            self.subscribed_groups, group_activity(self._server_key())
+            self.subscribed_groups, self._group_activity()
         )
         self._refresh_folder_filter()
         self._refresh_search_group_menu()
         self._filter_group_tables()
         self._update_optional_group_columns()
         self._update_group_buttons()
+
+    ACTIVITY_TTL = 60  # seconds: the sidebar sparkline does not need live data
+
+    def _group_activity(self):
+        """The 30-day activity series, cached briefly.
+
+        It is a database aggregation, and this runs on every subscribe,
+        favorite or folder action; recomputing it each time made those clicks
+        wait on a large header database.
+        """
+        key = self._server_key()
+        now = time.monotonic()
+        cached = self._activity_cache
+        if cached and cached[0] == key and now - cached[1] < self.ACTIVITY_TTL:
+            return cached[2]
+        activity = group_activity(key)
+        self._activity_cache = (key, now, activity)
+        return activity
 
     def _refresh_search_group_menu(self):
         menu = self.search_group_menu

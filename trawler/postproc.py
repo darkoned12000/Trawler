@@ -4,6 +4,7 @@ External tools are used where they are best (par2, 7z/unrar/unzip); this module
 only orchestrates them and parses what it needs.
 """
 import errno
+import fnmatch
 import hashlib
 import os
 import re
@@ -17,8 +18,8 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from . import codec, peek
-from .parsing import collection_base
-from .utils import unique_path
+from .parsing import collection_base, scrambled_name
+from .utils import human_size, unique_path
 
 PAR2_VOLUME_RE = re.compile(r"\.vol\d+\+\d+\.par2$", re.I)
 PAR2_VOLUME_BLOCKS_RE = re.compile(r"\.vol\d+\+(\d+)\.par2$", re.I)
@@ -69,12 +70,14 @@ SPLIT_ARCHIVE_RE = re.compile(r"\.(r\d{2,}|part\d+\.rar|\d{3})$", re.I)
 SUSPICIOUS_EXTENSIONS = {
     ".exe", ".scr", ".bat", ".cmd", ".com", ".pif", ".vbs", ".js", ".ps1", ".jar",
 }
+QUARANTINE_FOLDER = ".quarantine"
 
 TOOLS = {
-    "par2": ("par2", "par2cmdline"),
+    "par2": ("par2", "par2cmdline", "par2cmdline-turbo", "par2-turbo"),
     "7z": ("7z", "7za", "7zz"),
     "unrar": ("unrar", "unrar-free"),
     "unzip": ("unzip",),
+    "clamscan": ("clamscan",),
 }
 
 
@@ -225,19 +228,23 @@ def primary_archives(archives):
     return chosen
 
 
-def extract_command(path, destination, password="", tools=None):
-    """Return (kind, argv) to extract an archive, or ("", []) if unsupported."""
+def extract_command(path, destination, password="", tools=None, prefer="auto"):
+    """Return (kind, argv) to extract an archive, or ("", []) if unsupported.
+
+    ``prefer`` is "auto" (7z first), "7z" or "unrar" (for RAR, when available);
+    the other tool is still used when the preferred one is not installed.
+    """
     tools = tools or {}
-    seven = tools.get("7z") or find_tool("7z")
     kind = archive_kind(path)
-    if seven:
+    seven = tools.get("7z") or find_tool("7z")
+    unrar = tools.get("unrar") or find_tool("unrar")
+    if seven and not (prefer == "unrar" and kind == "rar" and unrar):
         argv = [seven, "x", "-y", f"-o{destination}"]
         if password:
             argv.append(f"-p{password}")
         argv.append(str(path))
         return "7z", argv
     if kind == "rar":
-        unrar = tools.get("unrar") or find_tool("unrar")
         if unrar:
             argv = [unrar, "x", "-o+", "-y"]
             # -p- disables the interactive password prompt.
@@ -274,6 +281,11 @@ def is_encrypted_rar_header(head_bytes):
     return False
 
 
+def safe_member_name(name):
+    """The bare file name of an archive member, whatever separators it uses."""
+    return Path((name or "").replace("\\", "/")).name
+
+
 def archive_header_encrypted(path):
     """Whether an archive has an encrypted header (password before listing)."""
     try:
@@ -292,29 +304,68 @@ def archive_header_encrypted(path):
     return False
 
 
-def _smallest_listed_entry(listing):
-    """The smallest file path in '7z l -slt' output ('' when none)."""
-    smallest, current = None, {}
+def _listed_entries(listing):
+    """[(path, size, is_folder)] from '7z l -slt' output."""
+    entries, current = [], {}
     for line in listing.splitlines() + [""]:
         if not line.strip():
             path = current.get("path", "")
             size = current.get("size", "")
-            if path and size and current.get("folder", "-") != "+":
+            if path and size:
                 try:
-                    size = int(size)
+                    entries.append((path, int(size), current.get("folder") == "+"))
                 except ValueError:
-                    size = None
-                if size is not None and (smallest is None or size < smallest[0]):
-                    smallest = (size, path)
+                    pass
             current = {}
             continue
         key, separator, value = line.partition(" = ")
         if separator:
             current[key.strip().lower()] = value.strip()
-    return smallest[1] if smallest else ""
+    return entries
 
 
-def probe_archive_password(archive, passwords, run_fn, tools):
+def _smallest_listed_entry(listing):
+    """The smallest file path in '7z l -slt' output ('' when none)."""
+    files = [entry for entry in _listed_entries(listing) if not entry[2]]
+    return min(files, key=lambda entry: entry[1])[0] if files else ""
+
+
+def listed_names(listing):
+    """The file names (folders excluded) from '7z l -slt' output."""
+    return [path for path, _size, is_folder in _listed_entries(listing) if not is_folder]
+
+
+def archive_listing_names(archive, password="", run_fn=None, tools=None):
+    """The file names an archive lists, or [] when no tool can list it."""
+    if run_fn is None:
+        return []
+    tools = tools or {}
+    argument = f"-p{password}" if password else "-p-"
+    seven = tools.get("7z") or find_tool("7z")
+    if seven:
+        code, out, _err = run_fn(
+            [seven, "l", "-slt", "-y", argument, str(archive)], timeout=60
+        )
+        return listed_names(out) if code == 0 else []
+    unrar = tools.get("unrar") or find_tool("unrar")
+    if archive_kind(archive) == "rar" and unrar:
+        code, out, _err = run_fn(
+            [unrar, "lb", "-y", argument, str(archive)], timeout=60
+        )
+        if code == 0:
+            return [line.strip() for line in out.splitlines() if line.strip()]
+    return []
+
+
+def risky_names(names):
+    """The executable-looking entries among archive member names."""
+    return [
+        name for name in names
+        if Path(name).suffix.lower() in SUSPICIOUS_EXTENSIONS
+    ]
+
+
+def probe_archive_password(archive, passwords, run_fn, tools, prefer="auto"):
     """Find a usable password without extracting the whole archive first.
 
     Returns (password, reason). ``password`` is "" when no password is needed,
@@ -325,7 +376,7 @@ def probe_archive_password(archive, passwords, run_fn, tools):
     """
     seven = tools.get("7z")
     unrar = tools.get("unrar")
-    if archive_kind(archive) == "rar" and unrar:
+    if archive_kind(archive) == "rar" and unrar and prefer != "7z":
         for password in passwords:
             argument = f"-p{password}" if password else "-p-"
             # 'lb' only lists bare names: a wrong header password fails in ms.
@@ -653,8 +704,28 @@ class PostProcessJob(QThread):
             notes.extend(self._process_folder(folder))
         return "\n".join(notes) or "Post-processing: nothing to do."
 
+    def _category_rule(self):
+        """The category rule matching this batch's category ({} when none)."""
+        category = (self.settings.get("category") or "").strip().lower()
+        if not category:
+            return {}
+        for rule in self.settings.get("category_rules") or []:
+            if (rule.get("category") or "").strip().lower() == category:
+                return rule
+        return {}
+
     def _process_folder(self, folder):
         notes = []
+        # A per-category rule can override the folder, script and cleanup
+        # policy for this batch; an empty field falls back to the global one.
+        rule = self._category_rule()
+        category_folder = (
+            rule.get("folder") or self.settings.get("category_folder") or ""
+        ).strip()
+        script = (
+            rule.get("script") or self.settings.get("postprocess_script") or ""
+        ).strip()
+        cleanup = rule.get("cleanup") or self.settings.get("cleanup_patterns") or ""
         # Scan the whole release folder for PAR2 files: a follow-up batch may
         # contain only held-back .volXX+YY volumes while the index .par2 was
         # downloaded (and therefore is not in self.paths) in an earlier batch.
@@ -705,7 +776,7 @@ class PostProcessJob(QThread):
         extraction_ok = True
         if self.settings.get("auto_extract", True) and archives:
             self.stage.emit("extract", "running")
-            extracted, succeeded, extract_notes = self._extract_step(archives, folder)
+            extracted, succeeded, extract_notes = self._extract_step(archives, folder, cleanup)
             notes.extend(extract_notes)
             extraction_ok = len(succeeded) == len(primary_archives(archives))
             # One nested pass: scene posts often wrap a RAR set inside a ZIP/TAR.
@@ -713,7 +784,7 @@ class PostProcessJob(QThread):
                 path for path in extracted if path.is_file() and is_archive(path)
             )
             if nested:
-                more_extracted, more_succeeded, more_notes = self._extract_step(nested, folder)
+                more_extracted, more_succeeded, more_notes = self._extract_step(nested, folder, cleanup)
                 notes.extend(more_notes)
                 extracted.extend(more_extracted)
                 succeeded.extend(more_succeeded)
@@ -759,7 +830,7 @@ class PostProcessJob(QThread):
                 notes.append("Kept the archive/PAR2 files because verification failed.")
 
         # 6. Move extracted files to the category folder.
-        category = (self.settings.get("category_folder") or "").strip()
+        category = category_folder
         if category and extracted:
             self.stage.emit("move", "running")
             target = Path(category)
@@ -775,7 +846,6 @@ class PostProcessJob(QThread):
             self.stage.emit("move", "done")
 
         # 7. User script, with the real status.
-        script = (self.settings.get("postprocess_script") or "").strip()
         if script:
             self.stage.emit("script", "running")
             status = "success" if (integrity_ok and extraction_ok) else "failed"
@@ -881,8 +951,9 @@ class PostProcessJob(QThread):
                     continue
         renamed, failed, used = 0, [], set()
         for entry in wanted:
-            target = folder / Path(entry["name"]).name
-            if not target.name or target.name in (".", "..") or target.exists():
+            member = safe_member_name(entry["name"])
+            target = folder / member
+            if not member or member in (".", "..") or target.exists():
                 continue
             matches = []
             for path, path_size in candidates:
@@ -935,19 +1006,37 @@ class PostProcessJob(QThread):
             return f"RAR recovery record rebuilt {', '.join(repaired)}."
         return f"The RAR recovery record could not repair {', '.join(failed)}."
 
-    def _extract_step(self, archives, folder):
+    def _extract_step(self, archives, folder, cleanup=""):
         tools = {kind: find_tool(kind) for kind in ("7z", "unrar", "unzip")}
+        if self.settings.get("antivirus_scan", False):
+            tools["clamscan"] = find_tool("clamscan")
         if not any(tools.values()):
             return [], [], ["Extraction: install 7z (p7zip), unrar or unzip."]
+        prefer = self.settings.get("extract_prefer") or "auto"
         passwords = [""]
         for password in self.settings.get("passwords") or []:
             if password and password not in passwords:
                 passwords.append(password)
         extracted, succeeded, notes = [], [], []
-        for archive in primary_archives(archives):
+        primaries = primary_archives(archives)
+        release = collection_base(primaries[0].name) if primaries else ""
+        for archive in primaries:
             if self._stop:
                 notes.append("Extraction cancelled.")
                 break
+            try:
+                needed = archive.stat().st_size
+            except OSError:
+                needed = 0
+            free = shutil.disk_usage(folder).free
+            if needed and needed > free:
+                # A floor, not an exact unpacked size (only a tool listing
+                # knows that): extraction never needs less than the archive.
+                notes.append(
+                    f"Not enough disk space to extract {archive.name}: at least "
+                    f"{human_size(needed)} is needed, {human_size(free)} is free."
+                )
+                continue
             scratch = folder / f".trawler-extract-{uuid.uuid4().hex}"
             try:
                 scratch.mkdir(parents=True, exist_ok=True)
@@ -959,7 +1048,9 @@ class PostProcessJob(QThread):
             try:
                 # Find the right password by listing/testing first: a wrong
                 # password never writes gigabytes of garbage to the scratch dir.
-                usable, reason = probe_archive_password(archive, passwords, self._run, tools)
+                usable, reason = probe_archive_password(
+                    archive, passwords, self._run, tools, prefer
+                )
                 if usable is not None:
                     candidates = [usable]
                 elif reason == "wrong or missing password":
@@ -975,8 +1066,27 @@ class PostProcessJob(QThread):
                     continue
                 else:
                     candidates = passwords
+                if usable is not None:
+                    risky = risky_names(
+                        archive_listing_names(archive, usable, self._run, tools)
+                    )
+                    if risky:
+                        shown = ", ".join(risky[:5])
+                        if len(risky) > 5:
+                            shown += f" and {len(risky) - 5} more"
+                        notes.append(
+                            f"Warning: {archive.name} contains executable(s): {shown}."
+                        )
+                        if self.settings.get("abort_on_suspicious", False):
+                            notes.append(
+                                f"Skipped extracting {archive.name} (unwanted "
+                                "executables); change it in Settings → Post-processing."
+                            )
+                            continue
                 for password in candidates:
-                    kind, argv = extract_command(archive, scratch, password, tools)
+                    kind, argv = extract_command(
+                        archive, scratch, password, tools, prefer
+                    )
                     if not argv:
                         problem = "no tool supports this format"
                         break
@@ -993,7 +1103,10 @@ class PostProcessJob(QThread):
                     problem = f"extraction error (exit {code})"
                     break
                 if ok:
-                    extracted.extend(self._move_extracted(scratch, folder))
+                    notes.extend(self._scan_extracted(scratch, folder, tools))
+                    extracted.extend(self._move_extracted(
+                        scratch, folder, cleanup.split(","), release
+                    ))
                     succeeded.append(archive)
                 else:
                     notes.append(f"Could not extract {archive.name}: {problem or 'unknown error'}.")
@@ -1002,14 +1115,41 @@ class PostProcessJob(QThread):
         return extracted, succeeded, notes
 
     @staticmethod
-    def _move_extracted(scratch, folder):
+    def _move_extracted(scratch, folder, ignore=(), release=""):
         moved = []
-        for path in sorted(scratch.rglob("*")):
+        root = folder.resolve()
+        patterns = [
+            pattern.strip().lower() for pattern in ignore if pattern.strip()
+        ]
+        source = scratch
+        children = list(scratch.iterdir()) if scratch.is_dir() else []
+        if len(children) == 1 and children[0].is_dir() and not children[0].is_symlink():
+            source = children[0]  # flatten a single wrapper folder
+        for path in sorted(source.rglob("*")):
             # Never follow a symlink out of the scratch folder.
             if path.is_symlink() or not path.is_file():
                 continue
-            target = folder / path.relative_to(scratch)
+            if patterns and any(
+                fnmatch.fnmatch(path.name.lower(), pattern) for pattern in patterns
+            ):
+                continue  # cleanup pattern: dropped with the scratch folder
+            relative = path.relative_to(source)
+            name = path.name
+            if release and scrambled_name(path.stem):
+                # A meaningless name from the uploader: use the release title.
+                extension = path.suffix
+                if not extension:
+                    try:
+                        with open(path, "rb") as handle:
+                            extension = codec.sniff_extension(handle.read(4096))
+                    except OSError:
+                        extension = ""
+                name = release + extension
+            target = folder / relative.parent / name
             try:
+                # Defense in depth: even an odd relative path stays inside.
+                if not target.resolve().is_relative_to(root):
+                    continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target = unique_path(target.parent, target.name)
                 shutil.move(str(path), str(target))
@@ -1017,6 +1157,43 @@ class PostProcessJob(QThread):
             except OSError:
                 continue
         return moved
+
+    def _scan_extracted(self, scratch, folder, tools):
+        """Scan the scratch folder with ClamAV and quarantine infected files."""
+        scanner = tools.get("clamscan")
+        if not scanner:
+            return []
+        code, out, err = self._run(
+            [scanner, "-r", "--no-summary", str(scratch)], timeout=900
+        )
+        if code == 0:
+            return []
+        infected = [
+            Path(line.rsplit(":", 1)[0].strip())
+            for line in (out + "\n" + err).splitlines()
+            if line.strip().endswith("FOUND")
+        ]
+        if not infected:
+            detail = (err or out).strip().splitlines()
+            return ["Antivirus scan failed" + (f": {detail[-1]}" if detail else ".")]
+        quarantine = folder / QUARANTINE_FOLDER
+        moved = []
+        for path in infected:
+            try:
+                if not path.is_file():
+                    continue
+                quarantine.mkdir(parents=True, exist_ok=True)
+                target = unique_path(quarantine, path.name)
+                shutil.move(str(path), str(target))
+                moved.append(target.name)
+            except OSError:
+                continue
+        note = f"Antivirus: {len(infected)} infected file(s) detected"
+        if moved:
+            note += f"; quarantined {', '.join(moved[:5])} in {quarantine}"
+        if len(infected) > len(moved):
+            note += "; some could not be quarantined"
+        return [note + "."]
 
     def _run_script(self, script, folder, status):
         env = {

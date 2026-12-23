@@ -35,6 +35,19 @@ SELECT name, last_seen, last_fetched FROM group_state;
 `last_seen` drives the sidebar's "New" count; `last_fetched` is the header
 resume point.
 
+## Headless and remote use
+
+`python3 -m trawler --headless` runs the full application without showing a
+window (Qt's offscreen platform, so no display server is needed) and serves the
+web dashboard. The API binds to `api_host` - `127.0.0.1` by default; set it to
+`0.0.0.0` in **Settings → Automation** to reach it from other devices - on
+`api_port`. Remote access is protected by the `api_token` in the config; the
+web page asks for it once and keeps it in the browser. Ctrl+C or SIGTERM stops
+the instance cleanly (queue state is saved, the API is closed).
+
+The dashboard is served over plain HTTP. When you bind it to the network the
+token crosses the LAN unencrypted, so only expose it on a trusted network.
+
 ## Troubleshooting
 
 ### Connection problems
@@ -97,9 +110,12 @@ NewsReader/
 │   ├── db.py, models.py               # SQLite storage and item models
 │   ├── jobs.py, queue.py, bandwidth.py # background jobs, queue, rate limiting
 │   ├── nzb.py, postproc.py, posting.py # NZB I/O, post-processing, uploading
+│   ├── probe.py, peek.py              # pre-download probe and archive listings
 │   ├── indexers.py, automation.py     # Newznab client, RSS/auto rules
+│   ├── webproxy.py                   # HTTP(S) through the Usenet proxy
 │   ├── plugins.py, importers.py       # plugins, settings import
-│   ├── ui.py, dialogs.py, learning.py # main window, dialogs, help content
+│   ├── ui.py, learning.py             # main window, help content
+│   ├── dialogs/                       # the dialogs, split by area (settings/ per page)
 │   ├── ui_browse_tab.py, ui_downloads_tab.py # per-tab parts of the window
 │   ├── ui_history_tab.py, ui_learning_tab.py, ui_automation.py
 │   ├── ui_theme.py, ui_widgets.py     # palettes/stylesheets and custom widgets
@@ -124,11 +140,12 @@ NewsReader/
 | Storage | `db.py` – `db_connect`, `save_groups`, `load_group_headers`, `save_header_chunk` |
 | Queue | `queue.py` – `QueueManager` |
 | NZB / post-processing | `nzb.py` – `parse_nzb`, `build_nzb`; `postproc.py` – `PostProcessJob` |
+| Discovery | `probe.py` – `probe`, `match_descriptor`; `peek.py` – `archive_entries` |
 | Indexers / automation | `indexers.py` – `NewznabClient`; `automation.py` – `download_window`, `item_matches_rules` |
-| Background work | `jobs.py` – `ServerJob`, `HeaderFetchJob`, `DownloadJob`, `IndexerTestJob` |
-| UI | `ui.py` – `MainWindow`; `ui_*_tab.py` – the tab mixins; `ui_theme.py` / `ui_widgets.py` – styling and widgets; `dialogs.py` – the dialogs; `learning.py` – help content |
+| Background work | `jobs.py` – `ServerJob`, `HeaderFetchJob`, `DownloadJob`, `ProbeJob`, `IndexerTestJob` |
+| UI | `ui.py` – `MainWindow`; `ui_*_tab.py` – the tab mixins; `ui_theme.py` / `ui_widgets.py` – styling and widgets; `dialogs/` – the dialogs (`__init__.py` re-exports them); `learning.py` – help content |
 | Filters | `junk.py` – kill-file rules and scoring |
-| Security / integration | `secrets.py` – keyring; `backup.py` – encrypted export; `dbus_service.py` – D-Bus |
+| Security / integration | `secrets.py` – keyring; `backup.py` – encrypted export; `webproxy.py` – proxied HTTP(S); `dbus_service.py` – D-Bus |
 | Scripting | `api.py` – `ApiServer`; `cli.py` – `run` |
 
 ## Development notes
@@ -138,6 +155,10 @@ NewsReader/
 - The UI is split by area: `ui.py` keeps `MainWindow` (menus, lifecycle,
   settings), and each tab is a mixin in its own `ui_*_tab.py` file; they share
   the window's state.
+- Dialogs live under `trawler/dialogs/`, split by area; `ServerSettingsDialog`
+  is itself a package (`dialogs/settings/`) with one mixin per page and a
+  composition-only `dialog.py`. The dialogs' `__init__.py` re-exports every
+  public name, so imports elsewhere stay unchanged.
 - The database schema is created/migrated lazily and idempotently in
   `db_connect()` - additive `ALTER TABLE` checks, no migration framework.
 - Header rows are cached per (server, group, article); re-fetching keeps their
@@ -151,11 +172,14 @@ NewsReader/
 
 ## Known limitations
 
-- Some post-processing refinements remain: extra PAR2 recovery volumes are not
-  fetched on demand, and cover-art metadata needs an online provider.
-- Download batches share one connection window: pausing or removing one active
-  file pauses the whole batch, and the speed column shows the batch total on
-  the first active row rather than per-file speeds.
+- Some post-processing refinements remain: cover-art metadata needs an online
+  provider, and passwords are passed to the extraction tools as arguments (see
+  below).
+- Download batches share one connection window: pausing or removing one
+  active file pauses the whole batch. Every active file shows its own speed
+  and ETA; the speed pill and graph show the batch total.
+- Antivirus scanning is optional and only runs when `clamscan` is installed;
+  infected files are moved to a `.quarantine` folder inside the release folder.
 - Archive passwords are passed to `7z`/`unrar`/`unzip` as `-p…` arguments
   while extracting, so another user on the same machine can briefly see them
   in `ps`/`/proc`. The tools offer no stdin or file-based alternative.
@@ -167,7 +191,8 @@ NewsReader/
 - Packaging (AppImage, Flatpak, deb/rpm) is not set up yet - desktop-entry and
   MIME templates exist in `assets/`.
 - Scripting is HTTP-based plus a minimal D-Bus interface (Pause/Resume/Status);
-  the web dashboard listens on `127.0.0.1` only.
+  the web dashboard listens on `api_host` (`127.0.0.1` by default, configurable
+  for network access) and `api_port`.
 - UI translations exist for German, Spanish and French (human) plus Dutch,
   Brazilian Portuguese, Italian, Swedish, Norwegian, Danish, Polish, Russian
   and Japanese (machine-drafted, pending native review); the accessibility

@@ -60,27 +60,12 @@ from .parsing import (
     parse_natural_query,
     release_metadata,
 )
+from .ui_common import POST_LOAD_STEP, dedupe_crossposts
 from .utils import (
     human_size,
     normalize_message_id,
     safe_filename,
 )
-
-POST_LOAD_LIMIT = 20000
-POST_LOAD_STEP = 50000
-
-def dedupe_crossposts(rows):
-    """One row per message-ID: a crossposted article appears once per group."""
-    best = {}
-    for row in rows:
-        message_id = row[6]
-        current = best.get(message_id)
-        if current is None or (current[8] and not row[8]):
-            best[message_id] = row  # prefer an unread copy
-    return list(best.values())
-
-
-
 
 
 class PostsPanelMixin:
@@ -334,14 +319,25 @@ class PostsPanelMixin:
             roots.extend(self._indexer_node(result) for result in self.indexer_results)
         self.post_model.set_roots(roots)
         has_rows = bool(roots)
+        group_open = bool(self.current_group)
         self.post_tree.setVisible(has_rows)
         self.posts_placeholder.setVisible(not has_rows)
+        self.posts_placeholder.set_dismissable(not group_open)
+        self.posts_placeholder.set_dismissed(self._start_page_dismissed)
+        self.fetch_headers_btn.setVisible(group_open)
+        self.fetch_headers_action.setVisible(
+            group_open and not has_rows and not query and not category_mode
+        )
         if not has_rows and not query and not category_mode:
             if threaded:
-                hint = "No cached posts yet.\n\nDouble-click the group to fetch headers."
+                hint = (
+                    "No cached posts yet.\n\nFetch this group's headers to see "
+                    "its threads."
+                )
             else:
                 hint = (
-                    "No cached posts yet.\n\nDouble-click the group to fetch headers.\n\n"
+                    "No cached posts yet.\n\nFetch this group's headers to see "
+                    "its posts.\n\n"
                     "Binary posts are split into yEnc parts: Trawler reassembles them into "
                     "files, verifies and repairs them with PAR2, and extracts archives "
                     "automatically after downloading."
@@ -537,6 +533,15 @@ class PostsPanelMixin:
             "group_name": result.get("group", ""),
         })
         return node
+
+    def _start_search(self, query):
+        """Search for a query on the indexers (nzblnk links come through here)."""
+        if self._search_scope() not in ("all", "indexers"):
+            index = self.search_scope.findData("all")
+            if index >= 0:
+                self.search_scope.setCurrentIndex(index)
+        self.global_search.setText(query)
+        self._run_indexer_search()
 
     def _run_indexer_search(self):
         query = self.global_search.text().strip()
@@ -854,7 +859,7 @@ class PostsPanelMixin:
         message_id = self._node_message_id(node)
         if not message_id:
             return
-        group = self.current_group or ""
+        group = node.group or self.current_group or ""
         watching = message_id in watched_ids(self._server_key(), group)
         set_watched(self._server_key(), group, message_id, not watching)
         self._log(("Stopped watching " if watching else "Watching ") + node.name)
@@ -928,16 +933,18 @@ class PostsPanelMixin:
         self._save_config()
 
     def _mark_node(self, node, field, value):
-        set_headers_mark(self._server_key(), self.current_group, node.articles, field, value)
+        # A search result can belong to another group than the open one.
+        group = node.group or self.current_group or ""
+        set_headers_mark(self._server_key(), group, node.articles, field, value)
         for part in node.all_parts:
             part[field] = 1 if value else 0
         self.post_model.refresh_node(node)
         self._show_node_details(node)
         count = len(node.articles)
         if field == "seen":
-            self._log(f"Marked {count:,} header(s) as {'read' if value else 'unread'} in {self.current_group}.")
+            self._log(f"Marked {count:,} header(s) as {'read' if value else 'unread'} in {group}.")
         else:
-            self._log(f"{'Bookmarked' if value else 'Removed bookmark from'} {count:,} header(s) in {self.current_group}.")
+            self._log(f"{'Bookmarked' if value else 'Removed bookmark from'} {count:,} header(s) in {group}.")
         if field == "seen" and self.hide_seen.isChecked():
             self._reload_posts_async()
 

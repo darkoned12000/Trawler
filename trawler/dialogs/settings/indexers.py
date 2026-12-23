@@ -14,7 +14,7 @@ from ...indexers import NewznabClient
 from ...jobs import (
     IndexerTestJob,
 )
-from ..widgets import ListFormEditor, add_reveal_action
+from ..widgets import ListFormEditor, add_reveal_action, plain_http_note
 
 
 class IndexersPageMixin:
@@ -38,6 +38,8 @@ class IndexersPageMixin:
         indexer_form.setContentsMargins(0, 0, 0, 0)
         indexer_form.addRow("Name", self.indexer_name)
         indexer_form.addRow("URL", self.indexer_url)
+        self.indexer_http_note = plain_http_note(self.indexer_url)
+        indexer_form.addRow("", self.indexer_http_note)
         indexer_form.addRow("API key", self.indexer_key)
         self.indexer_editor = ListFormEditor(
             indexer_form_widget, add_text="Add indexer",
@@ -63,7 +65,6 @@ class IndexersPageMixin:
         )
         indexers_note.setWordWrap(True)
         indexers_form.addRow(indexers_note)
-        self._add_section(self.tr("Indexers"), indexers_page)
         self.indexer_test.clicked.connect(self._test_indexer)
         self.indexer_editor.set_entries(self.config.get("indexers", []))
         return indexers_page

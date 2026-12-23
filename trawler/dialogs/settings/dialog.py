@@ -127,6 +127,7 @@ class ServerSettingsDialog(
         self._commit_server()
         self._commit_rss_entry()
         self._commit_auto_rule()
+        self.category_editor.commit(validate=False)
         servers = [dict(entry) for entry in self.server_entries]
         enabled = [
             entry for entry in servers if entry.get("enabled", True) and entry.get("host")
@@ -168,8 +169,13 @@ class ServerSettingsDialog(
             "par2_verify": self.par2_verify.isChecked(),
             "rar_recovery": self.rar_recovery.isChecked(),
             "auto_extract": self.auto_extract.isChecked(),
+            "extract_prefer": self.extract_prefer.currentData() or "auto",
+            "antivirus_scan": self.antivirus_scan.isChecked(),
             "delete_after_extract": self.delete_after_extract.isChecked(),
             "category_folder": self.category_folder.text().strip(),
+            "category_rules": [dict(entry) for entry in self.category_editor.entries],
+            "cleanup_patterns": self.cleanup_patterns.text().strip(),
+            "abort_on_suspicious": self.abort_on_suspicious.isChecked(),
             "archive_passwords": self.archive_passwords.text().strip(),
             "pause_encrypted_archives": self.pause_encrypted_archives.isChecked(),
             "postprocess_script": self.postprocess_script.text().strip(),
@@ -188,6 +194,7 @@ class ServerSettingsDialog(
             "queue_finish_action": self.finish_action.currentData() or "",
             "webhook_url": self.webhook_url.text().strip(),
             "api_enabled": self.api_enabled.isChecked(),
+            "api_host": self.api_host.text().strip() or "127.0.0.1",
             "api_port": self.api_port.value(),
             "theme": self.theme.currentData() or "system",
             "ui_font_family": (

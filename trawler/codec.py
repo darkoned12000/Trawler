@@ -515,7 +515,7 @@ def preview_article(headers, body):
     attachments as {"kind": "binary", encoding, name, part, total, size,
     data_size, detected}.
     """
-    if body.find(b"=ybegin") != -1:
+    if b"=ybegin" in body[:2048]:
         decoded = decode_yenc(body)
         return _with_media({
             "kind": "binary", "encoding": "yEnc",

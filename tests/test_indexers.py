@@ -113,6 +113,38 @@ class IndexerTests(unittest.TestCase):
         data = indexers.fetch_url(f"http://127.0.0.1:{self.port}/api")
         self.assertIn(b"Some.Release", data)
 
+    def test_a_gzip_body_exactly_at_the_cap_is_accepted(self):
+        import gzip
+        import io
+        from unittest.mock import patch
+
+        class Response(io.BytesIO):
+            headers = {"Content-Encoding": "gzip"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class Opener:
+            def __init__(self, body):
+                self.body = body
+
+            def open(self, request, timeout=0):
+                return Response(self.body)
+
+        def fetch(payload, cap):
+            body = gzip.compress(payload)
+            with patch.object(indexers, "opener_for", return_value=Opener(body)), \
+                 patch.object(indexers, "MAX_RESPONSE_BYTES", cap):
+                return indexers.fetch_url_with_headers("http://x/a")
+
+        data, _headers = fetch(b"x" * 64, 64)  # exactly the cap: fine
+        self.assertEqual(data, b"x" * 64)
+        with self.assertRaises(indexers.IndexerError):
+            fetch(b"x" * 65, 64)
+
 
 if __name__ == "__main__":
     unittest.main()

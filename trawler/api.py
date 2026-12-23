@@ -26,6 +26,7 @@ WEB_PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Trawler</title>
+<link rel="icon" type="image/png" href="/logo.png">
 <style>
   :root { color-scheme: light dark; --bg: #f5f6f8; --card: #ffffff; --text: #1c222b;
           --muted: #6b7280; --accent: #2f6fb3; }
@@ -36,7 +37,8 @@ WEB_PAGE = """<!doctype html>
   * { box-sizing: border-box; }
   body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: var(--bg);
          color: var(--text); }
-  header { display: flex; align-items: baseline; gap: 10px; padding: 14px 16px; }
+  header { display: flex; align-items: center; gap: 10px; padding: 14px 16px; }
+  header img { width: 28px; height: 28px; }
   header h1 { font-size: 20px; margin: 0; }
   #server { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
   main { padding: 0 16px 24px; display: grid; gap: 14px; max-width: 760px;
@@ -52,6 +54,8 @@ WEB_PAGE = """<!doctype html>
            font-weight: 600; }
   button.secondary { background: transparent; color: var(--accent);
                      border: 1px solid var(--accent); }
+  input[type=file] { flex: 1 1 200px; min-height: 46px; color: var(--text);
+                     font: inherit; }
   h2 { font-size: 15px; margin: 0 0 8px; color: var(--muted);
        text-transform: uppercase; letter-spacing: .04em; }
   ul { list-style: none; margin: 0; padding: 0; }
@@ -67,7 +71,7 @@ WEB_PAGE = """<!doctype html>
 </style>
 </head>
 <body>
-<header><h1>Trawler</h1><span id="server"></span></header>
+<header><img src="/logo.png" alt=""><h1>Trawler</h1><span id="server"></span></header>
 <main>
   <section class="card"><div class="stats" id="stats"></div></section>
   <section class="buttons">
@@ -76,8 +80,19 @@ WEB_PAGE = """<!doctype html>
   </section>
   <p id="message"></p>
   <section class="card">
+    <h2>Add NZB</h2>
+    <div class="buttons">
+      <input id="nzb" type="file" accept=".nzb,application/x-nzb">
+      <button id="upload">Upload</button>
+    </div>
+  </section>
+  <section class="card">
     <h2>Queue</h2>
     <ul id="queue"><li>Loading&hellip;</li></ul>
+  </section>
+  <section class="card">
+    <h2>History</h2>
+    <ul id="history"><li>Loading&hellip;</li></ul>
   </section>
 </main>
 <script>
@@ -134,6 +149,20 @@ async function refresh() {
       item.append(bar);
       list.append(item);
     }
+    const history = await get("/history");
+    const historyList = document.getElementById("history");
+    historyList.replaceChildren();
+    const finished = history.history.slots;
+    if (!finished.length) historyList.append(element("li", "", "No finished items yet."));
+    for (const slot of finished.slice(0, 20)) {
+      const item = element("li");
+      const row = element("div", "row");
+      row.append(element("span", "name", slot.name),
+                 element("span", "meta", slot.status));
+      item.append(row);
+      if (slot.fail_message) item.append(element("div", "meta", slot.fail_message));
+      historyList.append(item);
+    }
     document.getElementById("message").textContent =
       status.active ? "Downloading: " + status.active : "";
   } catch (error) {
@@ -143,6 +172,17 @@ async function refresh() {
 }
 document.getElementById("pause").addEventListener("click", () => post("/pause"));
 document.getElementById("resume").addEventListener("click", () => post("/resume"));
+document.getElementById("upload").addEventListener("click", async () => {
+  const input = document.getElementById("nzb");
+  const file = input.files[0];
+  if (!file) { document.getElementById("message").textContent = "Choose an NZB first."; return; }
+  const response = await fetch("/add", { method: "POST", headers: headers(),
+                                         body: await file.arrayBuffer() });
+  if (response.status === 403) { askToken(); return; }
+  document.getElementById("message").textContent = "Added " + file.name + ".";
+  input.value = "";
+  refresh();
+});
 refresh();
 setInterval(refresh, 5000);
 </script>
@@ -152,33 +192,44 @@ setInterval(refresh, 5000);
 
 
 class ApiServer(QObject):
-    """A tiny JSON API over 127.0.0.1.
+    """A tiny JSON API over HTTP.
 
-    HTTP requests are turned into Qt signals, so the connected slots run in
-    the main thread (Qt queued connections) and can touch the queue safely.
+    Binds to 127.0.0.1 by default; a configured host (e.g. 0.0.0.0) exposes
+    it to the network, where the token is what protects it. HTTP requests are
+    turned into Qt signals, so the connected slots run in the main thread (Qt
+    queued connections) and can touch the queue safely.
     """
     pause_requested = Signal()
     resume_requested = Signal()
     add_requested = Signal(bytes)
+    delete_requested = Signal(str)                    # batch id
     sab_add_requested = Signal(bytes, str, str, str)   # NZB data, batch id, category, filename
     sab_addurl_requested = Signal(str, str, str)       # NZB URL, batch id, category
     sab_delete_requested = Signal(str)                 # batch id
     open_requested = Signal(str)                       # NZB path or nzblnk:// URI
 
-    def __init__(self, server_key, port=8765, token="", parent=None):
+    def __init__(self, server_key, port=8765, token="", parent=None, host="127.0.0.1"):
         super().__init__(parent)
         self.server_key = server_key
         self.token = token or ""
+        self.host = (host or "127.0.0.1").strip()
         self._wanted_port = int(port)
         self.port = 0
         self.download_dir = ""
+        self.logo_png = b""  # rendered by the window (Qt is GUI-thread only)
         self._httpd = None
         self._thread = None
 
+    def loopback_only(self):
+        return self.host in ("", "127.0.0.1", "localhost", "::1")
+
     def start(self):
+        if not self.loopback_only() and not self.token:
+            # Never expose an unauthenticated API to the network.
+            return False
         handler = self._handler_class()
         try:
-            self._httpd = ThreadingHTTPServer(("127.0.0.1", self._wanted_port), handler)
+            self._httpd = ThreadingHTTPServer((self.host, self._wanted_port), handler)
         except OSError:
             return False
         self.port = self._httpd.server_address[1]
@@ -277,20 +328,41 @@ class ApiServer(QObject):
         api = self
 
         class Handler(BaseHTTPRequestHandler):
-            def _local_request(self):
-                """Reject non-local hosts and foreign browser origins."""
-                host = (self.headers.get("Host") or "").split(":")[0].strip("[]")
-                if host not in ("127.0.0.1", "localhost", "::1", ""):
+            def setup(self):
+                super().setup()
+                # A stalled client must not pin a worker thread forever.
+                self.connection.settimeout(30)
+
+            def _allowed_request(self):
+                """Reject foreign browser origins; a local bind also rejects foreign hosts.
+
+                The Host check stops DNS rebinding against a loopback server.
+                Once the API is deliberately bound to the network, the token is
+                the protection, but a cross-site Origin is still refused.
+                """
+                raw_host = self.headers.get("Host") or ""
+                try:
+                    # urlparse handles IPv6 literals like [::1]:8765.
+                    host = urllib.parse.urlparse(f"//{raw_host}").hostname or ""
+                except ValueError:
+                    host = ""
+                if api.loopback_only() and host not in (
+                    "127.0.0.1", "localhost", "::1", ""
+                ):
                     return False
                 origin = self.headers.get("Origin")
                 if origin:
                     origin_host = urllib.parse.urlparse(origin).hostname
-                    return origin_host in ("127.0.0.1", "localhost", "::1")
+                    return origin_host == host or origin_host in (
+                        "127.0.0.1", "localhost", "::1"
+                    )
                 return True
 
             def _authorised(self):
-                if not self._local_request():
+                if not self._allowed_request():
                     return False
+                if not api.loopback_only() and not api.token:
+                    return False  # fail closed; start() refuses this setup
                 if api.token and not hmac.compare_digest(
                     str(self.headers.get("X-Api-Token") or ""), str(api.token)
                 ):
@@ -304,6 +376,12 @@ class ApiServer(QObject):
                     return
                 if parsed.path in ("/", "/web", "/index.html"):
                     self._html(WEB_PAGE)
+                    return
+                if parsed.path == "/logo.png":
+                    if api.logo_png:
+                        self._png(api.logo_png)
+                    else:
+                        self._json({"error": "not found"}, 404)
                     return
                 if not self._authorised():
                     self._json({"error": "forbidden"}, 403)
@@ -347,6 +425,12 @@ class ApiServer(QObject):
                         self._json({"error": "empty NZB"}, 400)
                         return
                     api.add_requested.emit(bytes(body))
+                elif path == "/delete":
+                    batch = body.decode("utf-8", "replace").strip()
+                    if not batch:
+                        self._json({"error": "empty batch"}, 400)
+                        return
+                    api.delete_requested.emit(batch)
                 elif path == "/open":
                     target = body.decode("utf-8", "replace").strip()
                     if not target:
@@ -365,6 +449,9 @@ class ApiServer(QObject):
                     for key, values in urllib.parse.parse_qs(parsed.query).items()
                 }
                 key = params.get("apikey") or self.headers.get("X-Api-Token") or ""
+                if not api.loopback_only() and not api.token:
+                    self._json({"status": False, "error": "API key required"}, 403)
+                    return
                 if api.token and not hmac.compare_digest(str(key), str(api.token)):
                     self._json({"status": False, "error": "API key incorrect"}, 403)
                     return
@@ -429,6 +516,13 @@ class ApiServer(QObject):
                 data = page.encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _png(self, data, status=200):
+                self.send_response(status)
+                self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)

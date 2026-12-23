@@ -23,22 +23,6 @@ from .utils import (
     normalize_message_id,
 )
 
-POST_LOAD_LIMIT = 20000
-POST_LOAD_STEP = 50000
-
-def dedupe_crossposts(rows):
-    """One row per message-ID: a crossposted article appears once per group."""
-    best = {}
-    for row in rows:
-        message_id = row[6]
-        current = best.get(message_id)
-        if current is None or (current[8] and not row[8]):
-            best[message_id] = row  # prefer an unread copy
-    return list(best.values())
-
-
-
-
 
 class PostingMixin:
     """Composing and sending posts: the composer, the posting queue and posted articles."""
@@ -73,11 +57,11 @@ class PostingMixin:
         if self._submit_post(request):
             self.post_send_btn.setEnabled(False)
             self.post_composer.status.setText("Posting…")
-        else:
-            # The composer is free again for the next post while the queue runs.
-            self.post_composer.subject.clear()
-            self.post_composer.body.clear()
-            self.post_composer.file_path.clear()
+        # The composer is free for the next post either way: the request
+        # (running or queued) holds everything, and a failure restores it.
+        self.post_composer.subject.clear()
+        self.post_composer.body.clear()
+        self.post_composer.file_path.clear()
 
     def _submit_post(self, request):
         """Start the post, or queue it when one is already running."""
@@ -119,6 +103,7 @@ class PostingMixin:
 
 
     def _start_post(self, request):
+        self._post_in_flight = request
         self.post_composer.status.setText("Posting…")
         self.post_job = PostJob(dict(self.config), request=request, parent=self)
         self.post_job.progress.connect(lambda done, total, message: self._log(message))
@@ -156,9 +141,16 @@ class PostingMixin:
         self._log(f"Posting failed: {message}")
         self.post_composer.status.setText(f"Posting failed: {message}")
         QMessageBox.critical(self, "Posting failed", message)
+        request = self._post_in_flight
+        if request is not None and not self.post_composer.body.toPlainText().strip():
+            # Put the failed post back so it is not lost.
+            self.post_composer.subject.setText(request.get("subject", ""))
+            self.post_composer.body.setPlainText(request.get("body", ""))
+            self.post_composer.file_path.setText(request.get("file", ""))
 
     def _post_finished(self):
         self.post_job = None
+        self._post_in_flight = None
         self.post_send_btn.setEnabled(True)
         self._post_queue_next()
 

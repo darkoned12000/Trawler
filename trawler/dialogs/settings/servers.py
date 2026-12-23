@@ -87,22 +87,6 @@ class ServersPageMixin:
         self.proxy_password = QLineEdit()
         self.proxy_password.setEchoMode(QLineEdit.Password)
         self.proxy_password_reveal = add_reveal_action(self.proxy_password)
-        self.test_btn = QPushButton("Test connection")
-        self.fetch_btn = QPushButton("Download group list")
-        self.port_scan_btn = QPushButton("Scan common ports")
-        self.server_status = QLabel("Configure your provider connection.")
-        self.server_status.setTextFormat(Qt.RichText)
-        self.server_status.setWordWrap(True)
-        actions = QHBoxLayout()
-        actions.addWidget(self.test_btn)
-        actions.addWidget(self.fetch_btn)
-        actions.addWidget(self.port_scan_btn)
-        server_layout.addLayout(actions)
-        server_layout.addWidget(self.server_status)
-        self.server_warning = QLabel("")
-        self.server_warning.setWordWrap(True)
-        self.server_warning.setStyleSheet("color: #d9534f;")
-        server_layout.addWidget(self.server_warning)
         form.addRow("Name", self.server_name)
         form.addRow("Server address", self.host)
         port_row = QHBoxLayout()
@@ -135,7 +119,7 @@ class ServersPageMixin:
         backbone_row.addWidget(self.block_remaining)
         form.addRow("Backbone", backbone_row)
         self.server_editor = ListFormEditor(
-            form_widget, add_text="Add server", remove_text="Remove server",
+            None, add_text="Add server", remove_text="Remove server",
             keep_one=True,
             extra_widgets=(self.server_up_btn, self.server_down_btn),
         )
@@ -149,6 +133,28 @@ class ServersPageMixin:
         self.server_editor.read_entry = self._form_server
         self.server_editor.new_entry = self._new_server
         server_layout.addWidget(self.server_editor)
+
+        # Connection actions right under the server list: they act on the
+        # form below, and their status output belongs with them.
+        self.test_btn = QPushButton("Test connection")
+        self.fetch_btn = QPushButton("Download group list")
+        self.port_scan_btn = QPushButton("Scan common ports")
+        self.server_status = QLabel("Configure your provider connection.")
+        self.server_status.setTextFormat(Qt.RichText)
+        self.server_status.setWordWrap(True)
+        actions = QHBoxLayout()
+        actions.addWidget(self.test_btn)
+        actions.addWidget(self.fetch_btn)
+        actions.addWidget(self.port_scan_btn)
+        server_layout.addLayout(actions)
+        server_layout.addWidget(self.server_status)
+        self.server_warning = QLabel("")
+        self.server_warning.setWordWrap(True)
+        self.server_warning.setStyleSheet("color: #d9534f;")
+        server_layout.addWidget(self.server_warning)
+
+        self.server_form = form_widget
+        server_layout.addWidget(form_widget)
 
         proxy_box = QGroupBox("Proxy")
         proxy_form = QFormLayout(proxy_box)

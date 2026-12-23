@@ -1,9 +1,6 @@
 """The first-run setup wizard and provider presets."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import (
-    QPixmap,
-)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -17,10 +14,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from .. import config as app_config
 from ..jobs import (
     ServerJob,
 )
+from ..ui_icons import logo_pixmap
 
 
 class FirstRunDialog(QDialog):
@@ -34,12 +31,9 @@ class FirstRunDialog(QDialog):
         layout = QVBoxLayout(self)
         logo = QLabel()
         logo.setAlignment(Qt.AlignCenter)
-        if app_config.LOGO_FILE.exists():
-            logo.setPixmap(
-                QPixmap(str(app_config.LOGO_FILE)).scaledToHeight(
-                    64, Qt.SmoothTransformation
-                )
-            )
+        pixmap = logo_pixmap(64, self.palette())
+        if not pixmap.isNull():
+            logo.setPixmap(pixmap)
         layout.addWidget(logo)
         intro = QLabel(
             "Connect to your Usenet provider to get started. These details are "
@@ -73,6 +67,13 @@ class FirstRunDialog(QDialog):
         form.addRow("Port", self.port)
         form.addRow("", self.use_ssl)
         form.addRow("Parallel connections", self.connections)
+        connections_hint = QLabel(
+            "More connections can be faster: most providers allow 30-100. "
+            "4 is a safe default for a custom server."
+        )
+        connections_hint.setWordWrap(True)
+        connections_hint.setObjectName("mutedHint")
+        form.addRow("", connections_hint)
         form.addRow("Username", self.username)
         form.addRow("Password", self.password)
         layout.addLayout(form)
@@ -151,9 +152,9 @@ class FirstRunDialog(QDialog):
 
 PROVIDER_PRESETS = [
     ("Custom", "", 563, True, 4),
-    ("Eweka", "news.eweka.nl", 563, True, 4),
-    ("Giganews", "news.giganews.com", 563, True, 4),
-    ("Newshosting", "news.newshosting.com", 563, True, 4),
-    ("UsenetServer", "news.usenetserver.com", 563, True, 4),
-    ("Newsgroup Ninja", "news.newsgroup.ninja", 563, True, 8),
+    ("Eweka", "news.eweka.nl", 563, True, 12),
+    ("Giganews", "news.giganews.com", 563, True, 12),
+    ("Newshosting", "news.newshosting.com", 563, True, 12),
+    ("UsenetServer", "news.usenetserver.com", 563, True, 12),
+    ("Newsgroup Ninja", "news.newsgroup.ninja", 563, True, 12),
 ]

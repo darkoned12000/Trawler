@@ -367,6 +367,18 @@ class ArticleFetchJob(QThread):
             client.quit()
 
 
+def availability_servers(cfg):
+    """Servers for a health check: unlimited accounts first, block ones last.
+
+    Block accounts pay per byte, so they are only asked after every
+    unlimited server has been tried.
+    """
+    servers = [
+        entry for entry in enabled_servers(cfg) if entry.get("host")
+    ] or [primary_server(cfg)]
+    return sorted(servers, key=lambda entry: bool(entry.get("block")))
+
+
 class AvailabilityJob(QThread):
     """Samples articles with STAT to estimate how complete a post is."""
     progress = Signal(int, int, str)      # checked, total, message
@@ -391,9 +403,7 @@ class AvailabilityJob(QThread):
                 pass
 
     def run(self):
-        servers = [
-            entry for entry in enabled_servers(self.cfg) if entry.get("host")
-        ] or [primary_server(self.cfg)]
+        servers = availability_servers(self.cfg)
         total = len(self.message_ids)
         available = 0
         unresolved = list(self.message_ids)

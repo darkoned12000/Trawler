@@ -12,7 +12,6 @@ from PySide6.QtGui import (
     QAction,
     QActionGroup,
     QDesktopServices,
-    QIcon,
     QPalette,
 )
 from PySide6.QtWidgets import (
@@ -35,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import backup, config, nzb, ui_theme
+from . import backup, config, indexers, nzb, ui_theme
 from .automation import split_words
 from .db import (
     auto_subscribe,
@@ -61,16 +60,14 @@ from .importers import parse_pan_home, parse_sabnzbd_ini
 from .plugins import PluginManager
 from .queue import QueueManager
 from .ui_automation import AutomationMixin
-from .ui_browse_tab import (
-    POST_LOAD_LIMIT,
-    BrowseTabMixin,
-)
+from .ui_browse_tab import BrowseTabMixin
+from .ui_common import POST_LOAD_LIMIT
 from .ui_context import AppContext
 from .ui_details_panel import DetailsPanelMixin
 from .ui_downloads_tab import DownloadsView
 from .ui_groups_panel import GroupsPanelMixin
 from .ui_history_tab import HistoryView
-from .ui_icons import icon
+from .ui_icons import icon, logo_icon, logo_pixmap
 from .ui_learning_tab import LearningView
 from .ui_posting import PostingMixin
 from .ui_posts_panel import PostsPanelMixin
@@ -101,6 +98,7 @@ class MainWindow(
         self.article_job = None
         self.post_job = None
         self._post_queue = []
+        self._post_in_flight = None
         self._post_generation = 0
         self.search_index_job = None
         self.indexer_job = None
@@ -126,7 +124,10 @@ class MainWindow(
         self._details_visible = True
         self._last_split_sizes = None
         self._browse_layout = None
+        self._start_page_dismissed = False
+        self._activity_cache = None
         self.tray = None
+        self._headless = False
         self._log_lines = []
         self.article_cache = {}
         self.article_html_cache = {}
@@ -143,6 +144,7 @@ class MainWindow(
         self.current_group = None
         self.updated = None
         self.config = self._load_config()
+        self._apply_web_proxy()
         self._default_app_font = QApplication.instance().font()
         self.theme_name = self.config.get("theme", "system")
         self.queue_manager = QueueManager(self.config, self)
@@ -190,6 +192,7 @@ class MainWindow(
                 search_scope=self._search_scope,
                 plugins=self.plugins,
                 recovery_holds=self._recovery_holds,
+                start_search=self._start_search,
             ),
             self,
         )
@@ -208,7 +211,7 @@ class MainWindow(
         self.history_tab.status_message.connect(self._set_status)
         self.history_tab.viewer_requested.connect(self._open_info_viewer)
         self.tabs.currentChanged.connect(self._tab_changed)
-        self.learning_tab = LearningView(self.config, self._app_icon(), self)
+        self.learning_tab = LearningView(self.config, self)
         self.tabs.addTab(self.learning_tab, self.tr("Learning Center"))
         self.learning_tab.action_requested.connect(self._run_learning_action)
         tab_colour = self.palette().color(QPalette.Text).name()
@@ -502,6 +505,11 @@ class MainWindow(
         log_drawer_action.toggled.connect(self._set_log_drawer_expanded)
         view_menu.addAction(log_drawer_action)
         self.log_drawer_action = log_drawer_action
+        self.start_page_action = QAction("Start page", self)
+        self.start_page_action.setCheckable(True)
+        self.start_page_action.setChecked(True)
+        self.start_page_action.toggled.connect(self._set_start_page_visible)
+        view_menu.addAction(self.start_page_action)
         view_menu.addSeparator()
         wishlist_action = QAction("Wish list…", self)
         wishlist_action.triggered.connect(self._open_wishlist)
@@ -572,9 +580,14 @@ class MainWindow(
             )
         )
 
-        self.speed_pill = QToolButton(corner)
+        self.speed_pill = QPushButton(corner)
         self.speed_pill.setObjectName("speedPill")
         self.speed_pill.setText(self.tr("Idle"))
+        # Reserve the longest label so the theme and settings buttons never
+        # move: the text grows leftwards (it is right-aligned) instead.
+        self.speed_pill.setFixedWidth(
+            self.speed_pill.fontMetrics().horizontalAdvance("↓ 999.9 MB/s · 100%") + 24
+        )
         self.speed_pill.setToolTip(self.tr("Open the Downloads tab"))
         self.speed_pill.clicked.connect(
             lambda: self.tabs.setCurrentWidget(self.downloads_tab)
@@ -630,9 +643,10 @@ class MainWindow(
         self._log_dark = palette.color(QPalette.Window).lightness() < 128
         self._refresh_theme_controls(palette)
         self._retint_tab_icons(palette)
+        self._refresh_app_icon(palette)
         # The Learning Center HTML carries its own colours, so re-render it.
         if hasattr(self, "learning_tab"):
-            self.learning_tab.rerender()
+            self.learning_tab.rerender(palette)
         # Same for a rendered HTML article: rebuild it with the new theme's CSS.
         if hasattr(self, "article_html") and hasattr(self, "article_html_cache"):
             cached_html = self.article_html_cache.get(self.preview_message_id or "")
@@ -647,6 +661,15 @@ class MainWindow(
             self.log_box.setFont(ui_theme.mono_font(self.config, size=9))
         if hasattr(self, "article_preview"):
             self._apply_preview_style()
+
+    def _refresh_app_icon(self, palette):
+        """Keep the window and tray icons in step with the theme."""
+        themed = logo_icon(64, palette)
+        if themed.isNull():
+            return
+        self.setWindowIcon(themed)
+        if self.tray is not None:
+            self.tray.setIcon(themed)
 
     def _refresh_theme_controls(self, palette):
         """Keep the corner button and its menu in sync with the live theme."""
@@ -689,9 +712,15 @@ class MainWindow(
         if result == QDialog.Accepted:
             self._apply_settings_values(dialog.get_config())
 
+    def _apply_web_proxy(self):
+        """Indexer and RSS traffic follows the primary server's proxy."""
+        primary = config.primary_server(self.config)
+        indexers.set_default_proxy(primary.get("proxy") or {})
+
     def _apply_settings_values(self, settings):
         """Apply saved settings (from the dialog's Save button or its OK path)."""
         self.config.update(settings)
+        self._apply_web_proxy()
         self.theme_name = settings.get("theme") or self.theme_name
         self.config["theme"] = self.theme_name
         self._save_config()
@@ -1077,11 +1106,11 @@ class MainWindow(
         self.tray.show()
         self.queue_manager.items_changed.connect(self._update_tray_pause_text)
 
-    def _app_icon(self):
-        path = config.LOGO_FILE
-        if path.exists():
-            return QIcon(str(path))
-        return self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+    def _app_icon(self, size=64):
+        themed = logo_icon(size, self.palette())
+        if themed.isNull():
+            return self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        return themed
 
     def _show_window(self):
         self.showNormal()
@@ -1102,7 +1131,9 @@ class MainWindow(
             "<p>The Learning Center's <i>About Trawler</i> topic has the longer "
             "story.</p>"
         )
-        box.setIconPixmap(self._app_icon().pixmap(96, 96))
+        pixmap = logo_pixmap(96, self.palette())
+        if not pixmap.isNull():
+            box.setIconPixmap(pixmap)
         box.exec()
 
     def _tray_activated(self, reason):
@@ -1215,7 +1246,10 @@ class MainWindow(
             self.status_label.setText(self.tr("Background work did not stop in time; try closing again."))
             event.ignore()
             return
-        self._save_layout()
+        if not self._headless:
+            # A headless window was never shown: saving its layout would
+            # overwrite the user's real geometry and splitter sizes.
+            self._save_layout()
         self._save_config()
         if self.api_server is not None:
             self.api_server.stop()

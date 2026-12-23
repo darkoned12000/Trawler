@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 from trawler import postproc
 
@@ -74,6 +75,10 @@ class HelperTests(unittest.TestCase):
             self.assertTrue((folder / "f8a92c1b0e4d.rar").exists())
             self.assertTrue(text.exists())
 
+    def test_member_names_drop_windows_separators(self):
+        self.assertEqual(postproc.safe_member_name("..\\..\\evil.rar"), "evil.rar")
+        self.assertEqual(postproc.safe_member_name("sub/dir/file.mkv"), "file.mkv")
+
     def test_split_rank_orders_volumes(self):
         names = ["set.part02.rar", "set.rar", "set.r00", "set.001", "set.part01.rar"]
         self.assertEqual(
@@ -94,9 +99,50 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(argv[:4], ["/usr/bin/7z", "x", "-y", "-o/tmp/out"])
         self.assertIn("-psecret", argv)
 
+    def test_extract_command_honours_the_preferred_tool(self):
+        tools = {"7z": "/usr/bin/7z", "unrar": "/usr/bin/unrar"}
+        kind, argv = postproc.extract_command(
+            "movie.rar", "/tmp/out", "", tools, prefer="unrar"
+        )
+        self.assertEqual(kind, "unrar")
+        self.assertEqual(argv[0], "/usr/bin/unrar")
+        kind, _argv = postproc.extract_command(
+            "movie.rar", "/tmp/out", "", tools, prefer="7z"
+        )
+        self.assertEqual(kind, "7z")
+        # A preference for a missing tool falls back to the other one.
+        with patch.object(postproc, "find_tool", return_value=None):
+            kind, _argv = postproc.extract_command(
+                "movie.rar", "/tmp/out", "", {"7z": "/usr/bin/7z"}, prefer="unrar"
+            )
+        self.assertEqual(kind, "7z")
+
     def test_suspicious_files(self):
         found = postproc.suspicious_files(["movie.mkv", "setup.exe", "notes.txt"])
         self.assertEqual([path.name if isinstance(path, Path) else path for path in found], ["setup.exe"])
+
+    def test_archive_listing_names_and_risky_entries(self):
+        listing = (
+            "Path = set.7z\nType = 7z\n\n----------\n\n"
+            "Path = movie.mkv\nSize = 10\nFolder = -\n\n"
+            "Path = setup.exe\nSize = 5\nFolder = -\n\n"
+            "Path = sub\nSize = 0\nFolder = +\n"
+        )
+        self.assertEqual(postproc.listed_names(listing), ["movie.mkv", "setup.exe"])
+        self.assertEqual(
+            postproc.risky_names(["movie.mkv", "setup.exe"]), ["setup.exe"]
+        )
+        self.assertEqual(postproc._smallest_listed_entry(listing), "setup.exe")
+
+    def test_archive_listing_names_uses_unrar_for_rar(self):
+        def run(argv, timeout=0):
+            return 0, "movie.mkv\nsetup.exe\n", ""
+
+        with patch.object(postproc, "find_tool", return_value=None):
+            names = postproc.archive_listing_names(
+                "set.rar", "", run, {"unrar": "/usr/bin/unrar"}
+            )
+        self.assertEqual(names, ["movie.mkv", "setup.exe"])
 
     def test_archive_detection(self):
         self.assertEqual(postproc.archive_kind("x.part03.rar"), "rar")
@@ -151,6 +197,57 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue((self.folder / "real_name.mkv").exists())
         self.assertFalse(obfuscated.exists())
 
+    def test_extraction_stops_when_disk_space_is_low(self):
+        import zipfile
+        archive = self.folder / "bundle.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("hello.txt", "hello")
+        job = postproc.PostProcessJob([archive], {
+            "par2_verify": False, "auto_extract": True,
+        })
+        usage = shutil.disk_usage(self.folder)
+        with patch.object(
+            postproc.shutil, "disk_usage", return_value=usage._replace(free=0)
+        ):
+            summary = job._process()
+        self.assertIn("Not enough disk space", summary)
+        self.assertFalse((self.folder / "hello.txt").exists())
+
+    def test_category_rule_overrides_the_global_policy(self):
+        job = postproc.PostProcessJob([], {
+            "category": "tv",
+            "category_rules": [
+                {"category": "TV", "folder": "/data/tv", "script": "/x.sh",
+                 "cleanup": "*.nfo"},
+                {"category": "movies", "folder": "/data/movies"},
+            ],
+        })
+        rule = job._category_rule()
+        self.assertEqual(rule["folder"], "/data/tv")
+        job.settings["category"] = "unknown"
+        self.assertEqual(job._category_rule(), {})
+
+    def test_antivirus_scan_quarantines_infected_files(self):
+        scratch = self.folder / ".scratch"
+        scratch.mkdir()
+        evil = scratch / "evil.exe"
+        evil.write_bytes(b"x")
+        good = scratch / "good.mkv"
+        good.write_bytes(b"y")
+        job = postproc.PostProcessJob([], {})
+        with patch.object(
+            job, "_run", return_value=(1, f"{evil}: Win.Test-Malware FOUND", "")
+        ):
+            notes = job._scan_extracted(
+                scratch, self.folder, {"clamscan": "/usr/bin/clamscan"}
+            )
+        self.assertIn("infected", notes[0])
+        self.assertFalse(evil.exists())
+        self.assertTrue(
+            (self.folder / postproc.QUARANTINE_FOLDER / "evil.exe").exists()
+        )
+        self.assertTrue(good.exists())
+
     @unittest.skipUnless(HAS_7Z, "7z not installed")
     def test_extracts_archive(self):
         source = self.folder / "hello.txt"
@@ -187,11 +284,30 @@ class IntegrationTests(unittest.TestCase):
         archive = self.folder / "bundle.zip"
         with zipfile.ZipFile(archive, "w") as bundle:
             bundle.writestr("Release/setup.exe", b"x")
+            bundle.writestr("notes.txt", b"y")
         job = postproc.PostProcessJob([archive], {"par2_verify": False, "auto_extract": True})
         summary = job._process()
         self.assertIn("Extracted bundle.zip", summary)
         self.assertTrue((self.folder / "Release" / "setup.exe").exists())
         self.assertIn("suspicious", summary)
+
+    def test_a_single_wrapper_folder_is_flattened(self):
+        scratch = self.folder / ".scratch"
+        (scratch / "Wrapper").mkdir(parents=True)
+        (scratch / "Wrapper" / "movie.mkv").write_bytes(b"x")
+        moved = postproc.PostProcessJob._move_extracted(scratch, self.folder)
+        self.assertEqual([path.name for path in moved], ["movie.mkv"])
+        self.assertTrue((self.folder / "movie.mkv").exists())
+
+    def test_cleanup_patterns_and_scrambled_names(self):
+        scratch = self.folder / ".scratch"
+        scratch.mkdir()
+        (scratch / "a8f91c2b").write_bytes(b"video")
+        (scratch / "movie.nfo").write_text("info")
+        moved = postproc.PostProcessJob._move_extracted(
+            scratch, self.folder, ignore=["*.nfo"], release="some.release"
+        )
+        self.assertEqual([path.name for path in moved], ["some.release"])
 
     @unittest.skipUnless(HAS_7Z, "7z not installed")
     def test_delete_after_extract_keeps_failed_sets(self):

@@ -75,6 +75,7 @@ from .parsing import (
     collection_base,
     parse_subject,
 )
+from .ui_common import POST_LOAD_LIMIT
 from .ui_theme import mono_font
 from .ui_widgets import (
     EmptyStateCard,
@@ -87,21 +88,6 @@ from .utils import (
     safe_filename,
 )
 from .viewers import InfoViewer
-
-POST_LOAD_LIMIT = 20000
-POST_LOAD_STEP = 50000
-
-def dedupe_crossposts(rows):
-    """One row per message-ID: a crossposted article appears once per group."""
-    best = {}
-    for row in rows:
-        message_id = row[6]
-        current = best.get(message_id)
-        if current is None or (current[8] and not row[8]):
-            best[message_id] = row  # prefer an unread copy
-    return list(best.values())
-
-
 
 
 class BrowseTabMixin:
@@ -213,7 +199,7 @@ class BrowseTabMixin:
         self.log_box.setPlaceholderText(self.tr("Connection and download messages appear here."))
         self.log_box.setToolTip(self.tr("Select text and press Ctrl+C, or use 'Copy all'."))
         self.log_box.setFont(mono_font(self.config, 9))
-        # Show 15 lines without scrolling (the old 160 px cap showed ~9).
+        # A few lines minimum; the drawer is resizable.
         self.log_box.setMinimumHeight(self.log_box.fontMetrics().lineSpacing() * 4 + 12)
         drawer_layout.addWidget(self.log_box)
         self.browse_outer_split.addWidget(self.log_drawer)
@@ -234,7 +220,7 @@ class BrowseTabMixin:
         self.queue_summary.setObjectName("mutedHint")
         queue_layout.addWidget(self.queue_summary)
         self.queue_progress = QProgressBar()
-        self.queue_progress.setTextVisible(False)
+        self.queue_progress.setTextVisible(True)
         self.queue_progress.hide()
         queue_layout.addWidget(self.queue_progress)
         self.queue_panel.hide()
@@ -357,10 +343,24 @@ class BrowseTabMixin:
         self.post_model.set_roots([])
         self.post_tree.hide()
         self.posts_placeholder.show()
+        self.posts_placeholder.set_dismissed(self._start_page_dismissed)
+        self.fetch_headers_btn.hide()
+        self.fetch_headers_action.hide()
         self.posts_title.setText(self.tr("<b>Posts</b>"))
         self.post_search.clear()
         self.headers_note.clear()
         self._reset_detail_panel()
+
+    def _dismiss_start_page(self):
+        """Hide the launchpad; View → Start page brings it back."""
+        self.start_page_action.setChecked(False)
+
+    def _set_start_page_visible(self, visible):
+        # Session-only: a launchpad should be back on the next start.
+        self._start_page_dismissed = not visible
+        if self.current_group:
+            return  # the in-group empty state is not the launchpad
+        self.posts_placeholder.set_dismissed(not visible)
 
     def _run_background(self, function, on_success, on_error=None):
         """Run function off the UI thread; callbacks always run on the UI thread."""
@@ -450,6 +450,11 @@ class BrowseTabMixin:
             text_group = self._looks_text_group(self.current_group or "")
         for column in (1, 4):  # Health, Complete
             self.post_tree.setColumnHidden(column, text_group)
+
+    def _fetch_current_group(self):
+        """Open the fetch dialog for the group currently being browsed."""
+        if self.current_group:
+            self._open_group(self.current_group)
 
     def _show_group(self, name):
         if self.current_group != name:
@@ -808,7 +813,17 @@ class BrowseTabMixin:
         center = QFrame()
         middle = QVBoxLayout(center)
         self.posts_title = QLabel(self.tr("<b>Posts</b>"))
-        middle.addWidget(self.posts_title)
+        title_row = QHBoxLayout()
+        title_row.addWidget(self.posts_title)
+        title_row.addStretch(1)
+        self.fetch_headers_btn = QPushButton(self.tr("Fetch headers…"))
+        self.fetch_headers_btn.setToolTip(
+            self.tr("Download the selected group's headers from the server")
+        )
+        self.fetch_headers_btn.clicked.connect(self._fetch_current_group)
+        self.fetch_headers_btn.hide()
+        title_row.addWidget(self.fetch_headers_btn)
+        middle.addLayout(title_row)
 
         search_row = QHBoxLayout()
         self.post_search = QLineEdit()
@@ -926,6 +941,13 @@ class BrowseTabMixin:
             "Open the visual beginner guide in the Learning Center",
             lambda: self._open_learning_topic("welcome"),
         )
+        self.fetch_headers_action = self.posts_placeholder.add_action(
+            "Fetch headers…",
+            "Download the selected group's headers from the server",
+            self._fetch_current_group,
+        )
+        self.fetch_headers_action.hide()
+        self.posts_placeholder.dismissed.connect(self._dismiss_start_page)
         middle.addWidget(self.posts_placeholder, 1)
 
         self.headers_note = QLabel("")

@@ -26,6 +26,13 @@ SEVENZIP_AES = b"\x06\xf1\x07\x01"  # AES-256-SHA256, used for encrypted headers
 LZMA_ERROR = lzma.LZMAError if lzma is not None else ValueError
 
 MAX_ENTRIES = 500
+# Caps for untrusted 7z header fields: a header is tiny compared to the
+# payload, so anything huge is a malformed or malicious archive.
+MAX_HEADER = 16 * 1024 * 1024
+MAX_HEADER_FOLDERS = 256
+MAX_FOLDER_CODERS = 32
+MAX_FOLDER_STREAMS = 64
+MAX_PACK_STREAMS = 4096
 
 
 def _text(raw):
@@ -326,6 +333,8 @@ def _sevenzip_digests(data, position, count):
 
 def _sevenzip_folder(data, position):
     coders, position = _sevenzip_number(data, position)
+    if coders > MAX_FOLDER_CODERS:
+        raise ValueError("too many coders")
     folder = {"coders": [], "in_streams": 0, "out_streams": 0, "packed": []}
     for _ in range(coders):
         flags = data[position]
@@ -336,6 +345,8 @@ def _sevenzip_folder(data, position):
         if flags & 0x10:
             in_streams, position = _sevenzip_number(data, position)
             out_streams, position = _sevenzip_number(data, position)
+            if in_streams > MAX_FOLDER_STREAMS or out_streams > MAX_FOLDER_STREAMS:
+                raise ValueError("too many streams")
         properties = b""
         if flags & 0x20:
             size, position = _sevenzip_number(data, position)
@@ -366,6 +377,8 @@ def _sevenzip_streams_info(data, position):
         if prop == 0x06:  # PackInfo
             info["pack_pos"], position = _sevenzip_number(data, position)
             count, position = _sevenzip_number(data, position)
+            if count > MAX_PACK_STREAMS:
+                raise ValueError("too many packed streams")
             while data[position] != 0x00:
                 sub = data[position]
                 position += 1
@@ -383,6 +396,8 @@ def _sevenzip_streams_info(data, position):
                 raise ValueError("expected Folder")
             position += 1
             folders, position = _sevenzip_number(data, position)
+            if folders > MAX_HEADER_FOLDERS:
+                raise ValueError("too many folders")
             if data[position]:
                 raise ValueError("external folders are not supported")
             position += 1
@@ -467,6 +482,8 @@ def _sevenzip_decoded_header(data, position):
     packed_at = 32 + info["pack_pos"]
     packed = data[packed_at:packed_at + info["pack_sizes"][0]]
     unpacked = info["unpack_sizes"][0]
+    if unpacked <= 0 or unpacked > MAX_HEADER:
+        raise ValueError("the encoded header is too large")
     decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filters)
     return decompressor.decompress(packed, max_length=unpacked)
 

@@ -35,7 +35,15 @@ DATA_DIR = _xdg_base("XDG_DATA_HOME", ".local/share") / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
 PLUGIN_DIR = CONFIG_DIR / "plugins"
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
-LOGO_FILE = ASSETS_DIR / "Trawler_Logo.jpeg"
+LOGO_FILE = next(
+    (
+        path for path in (
+            ASSETS_DIR / "Trawler_Logo.png",
+            ASSETS_DIR / "Trawler_Logo2.png",
+        ) if path.exists()
+    ),
+    ASSETS_DIR / "Trawler_Logo.png",
+)
 TRANSLATIONS_DIR = Path(__file__).resolve().parent.parent / "translations"
 LAST_LOAD_ERROR = ""
 
@@ -62,12 +70,18 @@ DEFAULT_CONFIG = {
     "par2_verify": True,
     "rar_recovery": True,
     "auto_extract": True,
+    "extract_prefer": "auto",
+    "antivirus_scan": False,
     "delete_after_extract": False,
     "category_folder": "",
+    "category_rules": [],
+    "cleanup_patterns": "",
+    "abort_on_suspicious": False,
     "archive_passwords": "",
     "pause_encrypted_archives": True,
     "postprocess_script": "",
     "api_enabled": False,
+    "api_host": "127.0.0.1",
     "api_port": 8765,
     "rss_feeds": [],
     "rss_poll_minutes": 30,
@@ -126,6 +140,9 @@ def _normalise(loaded):
     merged["port"] = _as_int(merged.get("port"), 563, 1, 65535)
     merged["connections"] = _as_int(merged.get("connections"), 4, 1, 64)
     merged["api_port"] = _as_int(merged.get("api_port"), 8765, 1024, 65535)
+    merged["api_host"] = str(merged.get("api_host") or "127.0.0.1").strip()
+    if merged.get("extract_prefer") not in ("auto", "7z", "unrar"):
+        merged["extract_prefer"] = "auto"
     merged["header_retention_days"] = _as_int(
         merged.get("header_retention_days"), 0, 0, 3650
     )
@@ -134,7 +151,7 @@ def _normalise(loaded):
         if not isinstance(merged.get(key), str):
             merged[key] = ""
     for key in ("rss_feeds", "auto_rules", "indexers", "download_days", "servers",
-                "junk_rules", "posting_identities"):
+                "junk_rules", "posting_identities", "category_rules"):
         if not isinstance(merged.get(key), list):
             merged[key] = []
     merged["servers"] = [

@@ -49,22 +49,6 @@ from .utils import (
 )
 from .viewers import is_info_file
 
-POST_LOAD_LIMIT = 20000
-POST_LOAD_STEP = 50000
-
-def dedupe_crossposts(rows):
-    """One row per message-ID: a crossposted article appears once per group."""
-    best = {}
-    for row in rows:
-        message_id = row[6]
-        current = best.get(message_id)
-        if current is None or (current[8] and not row[8]):
-            best[message_id] = row  # prefer an unread copy
-    return list(best.values())
-
-
-
-
 
 class DetailsPanelMixin:
     """The post details panel: manifest, availability, article preview and posting helpers."""
@@ -120,7 +104,6 @@ class DetailsPanelMixin:
     ARTICLE_CACHE_ITEMS = 100
     ARTICLE_CACHE_BYTES = 50 * 1024 * 1024  # in-memory preview text per cache
 
-    @staticmethod
     @staticmethod
     def _remember(cache, key, value, max_items, max_bytes):
         """Keep an insertion-ordered cache within both an item and byte cap."""
@@ -597,7 +580,8 @@ class DetailsPanelMixin:
         if not ok:
             return
         tag = value.strip()
-        set_headers_tag(self._server_key(), self.current_group, node.articles, tag)
+        group = node.group or self.current_group or ""
+        set_headers_tag(self._server_key(), group, node.articles, tag)
         for part in node.all_parts:
             part["tag"] = tag
         self.post_model.refresh_node(node)
@@ -613,7 +597,8 @@ class DetailsPanelMixin:
         if not ok:
             return
         note = value.strip()
-        set_headers_note(self._server_key(), self.current_group, node.articles, note)
+        group = node.group or self.current_group or ""
+        set_headers_note(self._server_key(), group, node.articles, note)
         for part in node.all_parts:
             part["note"] = note
         self.post_model.refresh_node(node)
@@ -807,8 +792,19 @@ class DetailsPanelMixin:
         self._log(f"Availability: {available}/{checked} {label} parts found ({percent}%)"
                   + (f" · {missing} missing." if missing else "."))
         node.health_value = percent
-        self.post_model.refresh_node(node)
+        # The view may have been reloaded while the job ran: a detached node
+        # must not emit dataChanged against rows that now belong to others.
+        if self._node_is_shown(node):
+            self.post_model.refresh_node(node)
         if self.detail_node is node:
             self._show_node_details(node)
+
+    def _node_is_shown(self, node):
+        """Whether the node is still part of the current post tree."""
+        return any(
+            current is node
+            for root in self.post_model.roots()
+            for current in walk_nodes(root)
+        )
 
 

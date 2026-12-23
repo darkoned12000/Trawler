@@ -87,6 +87,75 @@ class ApiTests(QtTestCase):
             fetch("http://evil.example")
         self.assertEqual(raised.exception.code, 403)
 
+    def test_foreign_host_is_rejected_on_a_local_bind(self):
+        request = urllib.request.Request(
+            self.base + "/status",
+            headers={"X-Api-Token": "secret", "Host": "evil.example"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(raised.exception.code, 403)
+
+    def test_network_bind_accepts_remote_hosts_but_not_foreign_origins(self):
+        server = api.ApiServer(self.key, 0, "secret", host="0.0.0.0")
+        self.assertTrue(server.start())
+        base = f"http://127.0.0.1:{server.port}"
+        try:
+            request = urllib.request.Request(
+                base + "/status",
+                headers={"X-Api-Token": "secret", "Host": "192.168.1.5:8765"},
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+            request = urllib.request.Request(
+                base + "/status",
+                headers={
+                    "X-Api-Token": "secret", "Host": "192.168.1.5:8765",
+                    "Origin": "http://evil.example",
+                },
+            )
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(request, timeout=5)
+            self.assertEqual(raised.exception.code, 403)
+            # IPv6 literals in Host/Origin must parse (not become "[").
+            request = urllib.request.Request(
+                base + "/status",
+                headers={
+                    "X-Api-Token": "secret", "Host": "[2001:db8::1]:8765",
+                    "Origin": "http://[2001:db8::1]:8765",
+                },
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            server.stop()
+
+    def test_a_network_bind_without_a_token_refuses_to_start(self):
+        server = api.ApiServer(self.key, 0, "", host="0.0.0.0")
+        self.assertFalse(server.start())
+
+    def test_delete_endpoint_emits_the_batch(self):
+        events = []
+        self.server.delete_requested.connect(events.append)
+        self.post("/delete", b"batch1")
+        self.assertEqual(events, ["batch1"])
+
+    def test_web_page_offers_upload_and_history(self):
+        with urllib.request.urlopen(self.base + "/", timeout=5) as response:
+            body = response.read().decode()
+        self.assertIn('id="nzb"', body)
+        self.assertIn('id="history"', body)
+        self.assertIn('href="/logo.png"', body)
+
+    def test_the_dashboard_serves_its_logo(self):
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(self.base + "/logo.png", timeout=5)
+        self.assertEqual(raised.exception.code, 404)
+        self.server.logo_png = b"\x89PNG\r\n\x1a\nfake"
+        with urllib.request.urlopen(self.base + "/logo.png", timeout=5) as response:
+            self.assertEqual(response.headers.get("Content-Type"), "image/png")
+            self.assertEqual(response.read(), b"\x89PNG\r\n\x1a\nfake")
+
 
     def sab(self, query, body=b"", content_type=None):
         headers = {"Content-Type": content_type} if content_type else {}

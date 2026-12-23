@@ -38,7 +38,10 @@ from trawler import (
     ui,
     ui_automation,
     ui_browse_tab,
+    ui_common,
     ui_downloads_tab,
+    ui_groups_panel,
+    ui_icons,
     ui_posts_panel,
     ui_theme,
     ui_widgets,
@@ -182,7 +185,6 @@ class MainWindowTests(QtTestCase):
         ]
         self.seed(headers, high=5)
         with patch.object(ui_browse_tab, "POST_LOAD_LIMIT", 2), \
-             patch.object(ui_browse_tab, "POST_LOAD_STEP", 2), \
              patch.object(ui_posts_panel, "POST_LOAD_STEP", 2):
             self.win._show_group("alt.ui")
             self.assertEqual(self.win.post_model.rowCount(), 2)
@@ -1394,7 +1396,7 @@ class MainWindowTests(QtTestCase):
         def row(group, seen):
             return (1, "subject", "author", "date", 100, 10, "<same>", 1, seen, 0, "", group)
 
-        deduped = ui_browse_tab.dedupe_crossposts([row("x.y", 1), row("a.b", 0), row("a.b", 0)])
+        deduped = ui_common.dedupe_crossposts([row("x.y", 1), row("a.b", 0), row("a.b", 0)])
         self.assertEqual(len(deduped), 1)
         self.assertEqual(deduped[0][11], "a.b")  # the unread copy wins
 
@@ -2171,6 +2173,22 @@ class ServerSettingsDialogTests(QtTestCase):
         saved = dialog.get_config()
         self.assertTrue(saved["notifications_enabled"])
 
+    def test_every_settings_section_shows_its_page(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        titles = [
+            dialog.section_list.item(row).text()
+            for row in range(dialog.section_list.count())
+        ]
+        self.assertEqual(len(titles), len(set(titles)))  # no duplicated sections
+        self.assertEqual(dialog.stack.count(), len(titles))
+        for row, title in enumerate(titles):
+            scroll = dialog.stack.widget(row)
+            page = scroll.widget()
+            self.assertIsNotNone(page, title)
+            # A page added twice is reparented into the second scroll area,
+            # leaving the first one looking blank.
+            self.assertIs(page.parentWidget(), scroll.viewport(), title)
+
     def test_block_account_fields_roundtrip_and_warn(self):
         dialog = dialogs.ServerSettingsDialog({
             "servers": [
@@ -2204,6 +2222,27 @@ class ServerSettingsDialogTests(QtTestCase):
             dialog._job_done("test", "Connected as bob.\nServer says: 200 ready")
         popup.assert_not_called()
 
+    def test_server_actions_sit_below_the_server_list(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        layout = dialog.server_editor.parentWidget().layout()
+        widgets = [
+            layout.itemAt(index).widget() for index in range(layout.count())
+            if layout.itemAt(index).widget() is not None
+        ]
+        editor = widgets.index(dialog.server_editor)
+        status = widgets.index(dialog.server_status)
+        form = widgets.index(dialog.server_form)
+        self.assertLess(editor, status)
+        self.assertLess(status, form)
+        # The list's own Add/Remove/↑/↓ row lives right under the list.
+        editor_layout = dialog.server_editor.layout()
+        self.assertIs(editor_layout.itemAt(0).widget(), dialog.server_list)
+        self.assertIs(
+            editor_layout.itemAt(1).layout().itemAt(0).widget(),
+            dialog.server_editor.add_btn,
+        )
+        self.assertTrue(dialog.server_up_btn.isVisibleTo(dialog.server_editor))
+
     def test_port_scan_status_is_coloured(self):
         dialog = dialogs.ServerSettingsDialog({}, "system")
         dialog._ports_scanned([563, 443])
@@ -2234,6 +2273,31 @@ class ServerSettingsDialogTests(QtTestCase):
         dialog = dialogs.ServerSettingsDialog({"connections": 7}, "system")
         self.assertEqual(dialog.connections.value(), 7)
         self.assertEqual(dialog.get_config()["connections"], 7)
+
+    def test_api_address_setting(self):
+        dialog = dialogs.ServerSettingsDialog({"api_host": "0.0.0.0"}, "system")
+        self.assertEqual(dialog.api_host.text(), "0.0.0.0")
+        dialog.api_host.setText("192.168.1.10")
+        self.assertEqual(dialog.get_config()["api_host"], "192.168.1.10")
+
+    def test_api_address_warning_appears_for_remote_hosts(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        self.assertTrue(dialog.api_warning.isHidden())
+        dialog.api_host.setText("0.0.0.0")
+        self.assertFalse(dialog.api_warning.isHidden())
+        dialog.api_host.setText("127.0.0.1")
+        self.assertTrue(dialog.api_warning.isHidden())
+
+    def test_plain_http_urls_warn(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        self.assertTrue(dialog.indexer_http_note.isHidden())
+        dialog.indexer_url.setText("http://insecure.example")
+        self.assertFalse(dialog.indexer_http_note.isHidden())
+        dialog.indexer_url.setText("https://secure.example")
+        self.assertTrue(dialog.indexer_http_note.isHidden())
+        self.assertTrue(dialog.rss_http_note.isHidden())
+        dialog.rss_url.setText("http://insecure.example/feed")
+        self.assertFalse(dialog.rss_http_note.isHidden())
 
     def test_rss_edit_is_committed_on_save(self):
         dialog = dialogs.ServerSettingsDialog(
@@ -2296,6 +2360,41 @@ class ServerSettingsDialogTests(QtTestCase):
         self.assertFalse(saved["par2_verify"])
         self.assertEqual(saved["category_folder"], "/tmp/cat")
         self.assertEqual(saved["archive_passwords"], "a,b")
+
+    def test_extraction_tool_setting(self):
+        dialog = dialogs.ServerSettingsDialog({"extract_prefer": "unrar"}, "system")
+        self.assertEqual(dialog.extract_prefer.currentData(), "unrar")
+        dialog.extract_prefer.setCurrentIndex(1)  # 7z
+        self.assertEqual(dialog.get_config()["extract_prefer"], "7z")
+
+    def test_category_rules_and_cleanup_settings(self):
+        dialog = dialogs.ServerSettingsDialog({
+            "category_rules": [{"category": "tv", "folder": "/data/tv"}],
+            "cleanup_patterns": "*.nfo",
+            "abort_on_suspicious": True,
+        }, "system")
+        saved = dialog.get_config()
+        self.assertEqual(saved["category_rules"][0]["folder"], "/data/tv")
+        self.assertEqual(saved["cleanup_patterns"], "*.nfo")
+        self.assertTrue(saved["abort_on_suspicious"])
+        dialog.category_list.setCurrentRow(0)
+        dialog.category_folder_rule.setText("/data/tv2")
+        self.assertEqual(
+            dialog.get_config()["category_rules"][0]["folder"], "/data/tv2"
+        )
+
+    def test_external_tools_label_is_coloured(self):
+        dialog = dialogs.ServerSettingsDialog({}, "system")
+        labels = [
+            label for label in dialog.findChildren(QLabel)
+            if "External tools" in label.text()
+        ]
+        self.assertTrue(labels)
+        text = labels[0].text()
+        self.assertIn("<b>External tools</b>", text)
+        for name in ("par2", "7z", "unrar", "unzip"):
+            self.assertIn(f"{name}:</span>", text)
+        self.assertIn("color:", text)
 
     def test_bandwidth_settings(self):
         dialog = dialogs.ServerSettingsDialog({
@@ -2614,6 +2713,245 @@ class ActivityDrawerTests(QtTestCase):
         self.assertIn("Header download failed: boom", text)
         document_html = self.win.log_box.document().toHtml()
         self.assertIn("font-weight:600", document_html)
+
+
+class UiReviewFixTests(QtTestCase):
+    """Regressions from the UI review: cross-group actions and stale state."""
+
+    def setUp(self):
+        super().setUp()
+        self.win = ui.MainWindow()
+        self.win.config["host"] = "news.example.com"
+        self.win.config["port"] = 563
+        inline_background(self.win)
+
+    def tearDown(self):
+        self.win.close()
+        super().tearDown()
+
+    def test_nzblnk_link_starts_a_search(self):
+        view = self.win.downloads_tab
+        calls = []
+        with patch.object(view, "_start_search", calls.append):
+            self.assertEqual(
+                view.open_nzblnk("nzblnk://?t=Ubuntu&h=ubuntu.iso&p=secret"), 0
+            )
+        self.assertEqual(calls, ["ubuntu.iso"])
+        self.assertEqual(view._take_nzblnk_password(), "secret")
+
+    def test_group_activity_is_cached(self):
+        with patch.object(ui_groups_panel, "group_activity", return_value={}) as activity:
+            self.win._refresh_group_models()
+            self.win._refresh_group_models()
+        self.assertEqual(activity.call_count, 1)
+
+    def test_server_status_colours_follow_the_theme(self):
+        from PySide6.QtGui import QColor, QPalette
+        original = ui_theme.active_theme()
+        try:
+            ui_theme.set_active_theme("system")
+            dark = QPalette()
+            dark.setColor(QPalette.Window, QColor("#101010"))
+            self.assertEqual(
+                ui_downloads_tab._status_colour(dark, "failed"),
+                ui_theme.STATUS_COLOURS_DARK["error"],
+            )
+            light = QPalette()
+            light.setColor(QPalette.Window, QColor("#f0f0f0"))
+            self.assertEqual(
+                ui_downloads_tab._status_colour(light, "too many connections"),
+                ui_theme.STATUS_COLOURS["warn"],
+            )
+        finally:
+            ui_theme.set_active_theme(original)
+
+    def test_queue_progress_shows_its_percentage(self):
+        self.assertTrue(self.win.queue_progress.isTextVisible())
+
+    def test_a_queued_post_frees_the_composer(self):
+        composer = self.win.post_composer
+        composer.groups.setText("alt.ui")
+        composer.subject.setText("subject")
+        composer.body.setPlainText("body")
+        self.win.post_job = MagicMock()
+        self.win.post_job.isRunning.return_value = True
+        self.win._send_post_from_tab()
+        self.assertEqual(composer.subject.text(), "")
+        self.assertEqual(composer.body.toPlainText(), "")
+
+    def test_a_failed_post_is_put_back(self):
+        composer = self.win.post_composer
+        composer.body.clear()
+        self.win._post_in_flight = {"subject": "s", "body": "b", "file": ""}
+        with patch.object(QMessageBox, "critical"):
+            self.win._post_failed("boom")
+        self.assertEqual(composer.body.toPlainText(), "b")
+
+    def test_availability_skips_a_detached_node(self):
+        db.save_groups(self.key, [("alt.ui", 1, "UI group", "y", 10, 1)])
+        db.save_header_chunk(self.key, "alt.ui", [
+            nntp.header_record(
+                1, "A post", "a@b", "Mon, 07 Dec 2026 10:00:00 +0000",
+                "<a1>", "", 100, 1,
+            ),
+        ], 10)
+        self.win._show_group("alt.ui")
+        node = self.win.post_model.roots()[0]
+        self.win.post_model.set_roots([])
+        with patch.object(self.win.post_model, "refresh_node") as refresh, \
+             patch.object(self.win, "_show_node_details"):
+            self.win._availability_done(node, 5, 10)
+        refresh.assert_not_called()
+
+    def test_playback_poll_stops_for_a_failed_item(self):
+        view = self.win.downloads_tab
+        view._play_item = 42
+        view._play_timer = MagicMock()
+        manager = MagicMock()
+        manager.items = [{
+            "id": 42, "status": "failed", "temp_path": "/tmp/x",
+            "total_bytes": 10, "done_bytes": 0,
+        }]
+        with patch.object(view, "queue_manager", manager):
+            view._poll_playback()
+        view._play_timer.stop.assert_called_once()
+
+
+    def test_the_start_page_can_be_dismissed_and_restored(self):
+        win = self.win
+        win.posts_placeholder.show()
+        win._dismiss_start_page()
+        self.assertTrue(win._start_page_dismissed)
+        self.assertTrue(win.posts_placeholder.content.isHidden())
+        self.assertFalse(win.posts_placeholder.isHidden())  # the watermark stays
+        self.assertFalse(win.start_page_action.isChecked())
+        win.start_page_action.setChecked(True)
+        self.assertFalse(win._start_page_dismissed)
+        self.assertFalse(win.posts_placeholder.content.isHidden())
+
+    def test_a_dismissal_is_session_only(self):
+        self.win._dismiss_start_page()
+        self.assertTrue(self.win.posts_placeholder.content.isHidden())
+        second = ui.MainWindow()
+        try:
+            self.assertFalse(second.posts_placeholder.content.isHidden())
+        finally:
+            second._headless = True
+            second.close()
+
+    def test_the_speed_pill_does_not_move_the_corner_buttons(self):
+        from PySide6.QtCore import QPoint
+        win = self.win
+        win.show()
+        self.app.processEvents()
+        win.speed_pill.setText("Idle")
+        self.app.processEvents()
+        idle = win.theme_toggle.mapTo(win, QPoint(0, 0)).x()
+        win.speed_pill.setText("↓ 12.3 MB/s · 45%")
+        self.app.processEvents()
+        self.assertEqual(win.theme_toggle.mapTo(win, QPoint(0, 0)).x(), idle)
+
+    def test_a_dismissed_start_page_stays_dismissed_in_a_group(self):
+        win = self.win
+        win._dismiss_start_page()
+        db.save_groups(self.key, [("alt.empty", 0, "Empty group", "y", 0, 1)])
+        win._show_group("alt.empty")
+        self.assertTrue(win.posts_placeholder.content.isHidden())
+
+    def test_dismiss_is_the_last_launchpad_action(self):
+        card = ui_widgets.EmptyStateCard()
+        card.add_action("One", "", lambda: None)
+        card.add_action("Two", "", lambda: None)
+        buttons = [
+            card.actions_layout.itemAt(index).widget()
+            for index in range(card.actions_layout.count())
+        ]
+        self.assertEqual([button.text() for button in buttons], ["One", "Two", "Dismiss"])
+
+    def test_the_empty_group_hint_cannot_be_dismissed(self):
+        db.save_groups(self.key, [("alt.empty", 0, "Empty group", "y", 0, 1)])
+        self.win._show_group("alt.empty")
+        self.assertTrue(self.win.posts_placeholder.dismiss_btn.isHidden())
+
+    def test_an_empty_group_offers_fetch_headers(self):
+        db.save_groups(self.key, [("alt.empty", 0, "Empty group", "y", 0, 1)])
+        self.win._show_group("alt.empty")
+        self.assertFalse(self.win.fetch_headers_action.isHidden())
+        self.assertFalse(self.win.fetch_headers_btn.isHidden())
+        with patch.object(self.win, "_open_group") as open_group:
+            self.win._fetch_current_group()
+        open_group.assert_called_once_with("alt.empty")
+        self.win._close_group_view()
+        self.assertTrue(self.win.fetch_headers_action.isHidden())
+        self.assertTrue(self.win.fetch_headers_btn.isHidden())
+
+    def test_a_configured_server_starts_cleanly(self):
+        # The activity cache must exist before _refresh_group_models runs;
+        # with no server configured the tests never took that branch.
+        config.save_config({"host": "news.example.com", "port": 563})
+        window = ui.MainWindow()
+        try:
+            self.assertEqual(window._activity_cache[0], "news.example.com:563")
+        finally:
+            window.close()
+
+    def test_provider_presets_raise_the_connection_default(self):
+        presets = {
+            name: connections
+            for name, _host, _port, _ssl, connections in dialogs.PROVIDER_PRESETS
+        }
+        self.assertEqual(presets["Custom"], 4)
+        self.assertGreaterEqual(
+            min(value for name, value in presets.items() if name != "Custom"), 8
+        )
+
+
+class LogoIconTests(QtTestCase):
+    def test_logo_scales_to_the_requested_size(self):
+        pixmap = ui_icons.logo_pixmap(32)
+        self.assertFalse(pixmap.isNull())
+        self.assertEqual(pixmap.width(), round(32 * pixmap.devicePixelRatio()))
+        self.assertIs(ui_icons.logo_pixmap(32), pixmap)  # cached
+
+    def test_the_logo_is_tinted_from_the_palette(self):
+        from PySide6.QtGui import QColor, QPalette
+        palette = QPalette()
+        palette.setColor(QPalette.WindowText, QColor("#ff0000"))
+        palette.setColor(QPalette.Highlight, QColor("#ff0000"))
+        image = ui_icons.logo_pixmap(24, palette).toImage()
+        opaque = 0
+        for y in range(image.height()):
+            for x in range(image.width()):
+                colour = image.pixelColor(x, y)
+                if colour.alpha() > 32:
+                    opaque += 1
+                    self.assertGreater(colour.red(), colour.blue())
+        self.assertGreater(opaque, 0)
+
+    def test_logo_png_is_png_bytes(self):
+        self.assertTrue(ui_icons.logo_png(24).startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_dark_and_light_themes_get_different_logos(self):
+        dark = ui_icons.logo_pixmap(24, ui_theme.palette_for(self.app, "dark")).toImage()
+        light = ui_icons.logo_pixmap(24, ui_theme.palette_for(self.app, "light")).toImage()
+        self.assertNotEqual(dark, light)
+
+    def test_the_launchpad_draws_a_logo_watermark(self):
+        from PySide6.QtGui import QPixmap
+        card = ui_widgets.EmptyStateCard()
+        card.resize(400, 300)
+        watermark = card._watermark_pixmap()
+        self.assertFalse(watermark.isNull())
+        self.assertAlmostEqual(
+            watermark.width() / watermark.devicePixelRatio(),
+            round(300 * ui_widgets.EmptyStateCard.WATERMARK_SCALE), delta=1,
+        )
+        with_watermark = card.grab().toImage()
+        with patch.object(
+            ui_widgets.EmptyStateCard, "_watermark_pixmap", return_value=QPixmap()
+        ):
+            without = card.grab().toImage()
+        self.assertNotEqual(with_watermark, without)
 
 
 if __name__ == "__main__":

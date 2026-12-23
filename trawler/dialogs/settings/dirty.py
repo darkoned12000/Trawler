@@ -43,17 +43,20 @@ class DirtyTrackingMixin:
             self.server_editor.entries,
             self.rss_editor.entries,
             self.auto_rule_editor.entries,
+            self.category_editor.entries,
         )
         try:
             self.server_editor.entries = [dict(entry) for entry in saved[0]]
             self.rss_editor.entries = [dict(entry) for entry in saved[1]]
             self.auto_rule_editor.entries = [dict(entry) for entry in saved[2]]
+            self.category_editor.entries = [dict(entry) for entry in saved[3]]
             return json.dumps(self.get_config(), sort_keys=True, default=str)
         finally:
             (
                 self.server_editor.entries,
                 self.rss_editor.entries,
                 self.auto_rule_editor.entries,
+                self.category_editor.entries,
             ) = saved
 
     def _mark_dirty(self, *_args):

@@ -68,6 +68,7 @@ from .postproc import (
 )
 from .queue import PRIORITY_LEVELS
 from .ui_icons import icon
+from .ui_theme import status_colours
 from .ui_widgets import (
     ProgressDelegate,
     SpeedGraph,
@@ -79,15 +80,16 @@ from .utils import (
 )
 
 
-def _status_colour(status):
+def _status_colour(palette, status):
     """A colour for a server status label ("" = default text colour)."""
+    colours = status_colours(palette)
     text = (status or "").lower()
     if "missing" in text or "failed" in text or "error" in text or "refused" in text:
-        return "#c0392b"
+        return colours["error"]
     if "limited" in text or "too many" in text or "wait" in text or "down" in text:
-        return "#c77d2f"
+        return colours["warn"]
     if "in use" in text or "connect" in text:
-        return "#3d78b8"
+        return colours["info"]
     return ""
 
 
@@ -115,9 +117,9 @@ class DownloadsView(QWidget):
         self._finished_job = context.finished_job
         self._notify = context.notify
         self._queue_idle = context.queue_idle
-        self._run_indexer_search = context.run_indexer_search
-        self._search_scope = context.search_scope
+        self._start_search = context.start_search
         self._recovery_holds = context.recovery_holds
+        self._battery_paused = False
         self.postprocess_job = None
         self._postprocess_queue = []
         self._postprocessed_paths = set()
@@ -205,13 +207,11 @@ class DownloadsView(QWidget):
             self._log(f"Invalid nzblnk link: {exc}")
             return -1
         self._nzblnk_password = info["password"]
-        if self._search_scope() not in ("all", "indexers"):
-            index = self.search_scope.findData("all")
-            if index >= 0:
-                self.search_scope.setCurrentIndex(index)
         query = info["header"] or info["title"]
-        self.global_search.setText(query)
-        self._run_indexer_search()
+        if self._start_search is None:
+            self._log("nzblnk link: the search view is not available.")
+            return -1
+        self._start_search(query)
         self._log(
             f"nzblnk link: searching for '{query}'"
             + (" (a password from the link will be attached)" if info["password"] else "")
@@ -516,7 +516,7 @@ class DownloadsView(QWidget):
         job.finished.connect(job.deleteLater)
         job.start()
 
-    def _postprocess_settings(self):
+    def _postprocess_settings(self, category=""):
         raw_passwords = (self.config.get("archive_passwords") or "").replace("\n", ",")
         passwords = [
             password.strip()
@@ -537,13 +537,28 @@ class DownloadsView(QWidget):
             "par2_verify": bool(self.config.get("par2_verify", True)),
             "auto_extract": bool(self.config.get("auto_extract", True)),
             "delete_after_extract": bool(self.config.get("delete_after_extract", False)),
+            "category": category,
             "category_folder": self.config.get("category_folder", ""),
+            "category_rules": [
+                dict(entry) for entry in self.config.get("category_rules") or []
+            ],
+            "cleanup_patterns": self.config.get("cleanup_patterns", ""),
+            "abort_on_suspicious": bool(self.config.get("abort_on_suspicious", False)),
             "passwords": list(dict.fromkeys(passwords)),
             "postprocess_script": self.config.get("postprocess_script", ""),
         }
 
+    def _batch_category(self, batch):
+        """The category of a queued batch ('' when it has none)."""
+        if not batch:
+            return ""
+        for item in self.queue_manager.items:
+            if (item.get("batch") or "") == batch:
+                return item.get("category") or ""
+        return ""
+
     def _start_postprocess(self, paths, passwords=(), batch=None):
-        settings = self._postprocess_settings()
+        settings = self._postprocess_settings(self._batch_category(batch))
         if not any((settings["par2_verify"], settings["auto_extract"], settings["postprocess_script"])):
             self._recovery_holds.pop(batch, None)
             return
@@ -560,7 +575,7 @@ class DownloadsView(QWidget):
         self._last_postprocess_passwords = list(embedded_passwords)
         self._last_postprocess_batch = batch
         self._postprocess_batch = batch
-        settings = self._postprocess_settings()
+        settings = self._postprocess_settings(self._batch_category(batch))
         if embedded_passwords:
             settings["passwords"] = list(dict.fromkeys(
                 settings["passwords"] + list(embedded_passwords)
@@ -904,7 +919,7 @@ class DownloadsView(QWidget):
             for column, value in enumerate(values):
                 self.server_table.setItem(row, column, QTableWidgetItem(value))
             status_item = self.server_table.item(row, 4)
-            colour = _status_colour(self.server_statuses.get(label, "idle"))
+            colour = _status_colour(self.palette(), self.server_statuses.get(label, "idle"))
             if colour:
                 status_item.setForeground(QColor(colour))
 
@@ -1060,7 +1075,7 @@ class DownloadsView(QWidget):
             (entry for entry in self.queue_manager.items if entry["id"] == self._play_item),
             None,
         )
-        if item is None:
+        if item is None or item.get("status") in ("failed", "cancelled"):
             self._play_timer.stop()
             return
         path = Path(item["temp_path"])
