@@ -340,6 +340,20 @@ class NNTPClient:
         except NNTPError:
             return set()
 
+    def posting_status(self):
+        """(allowed, message) from MODE READER; allowed is None when unknown.
+
+        A server that prohibits posting answers 201: some providers require
+        the user to request posting access (usually by email or on the
+        provider's account page) before it answers 200.
+        """
+        code, text = self.command("MODE READER")
+        if code == 200:
+            return True, text
+        if code == 201:
+            return False, text
+        return None, text
+
     def enable_compression(self):
         """Turn on RFC 8054 DEFLATE or XFEATURE GZIP for this session."""
         if self._compression_wbits or self._multiline_gzip:

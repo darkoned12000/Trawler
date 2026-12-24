@@ -110,6 +110,7 @@ NewsReader/
 │   ├── db.py, models.py               # SQLite storage and item models
 │   ├── jobs.py, queue.py, bandwidth.py # background jobs, queue, rate limiting
 │   ├── nzb.py, postproc.py, posting.py # NZB I/O, post-processing, uploading
+│   ├── cleanup.py                    # Clean Up scanner (leftover packaging)
 │   ├── probe.py, peek.py              # pre-download probe and archive listings
 │   ├── indexers.py, automation.py     # Newznab client, RSS/auto rules
 │   ├── webproxy.py                   # HTTP(S) through the Usenet proxy
@@ -117,7 +118,7 @@ NewsReader/
 │   ├── ui.py, learning.py             # main window, help content
 │   ├── dialogs/                       # the dialogs, split by area (settings/ per page)
 │   ├── ui_browse_tab.py, ui_downloads_tab.py # per-tab parts of the window
-│   ├── ui_history_tab.py, ui_learning_tab.py, ui_automation.py
+│   ├── ui_history_tab.py, ui_cleanup_tab.py, ui_learning_tab.py, ui_automation.py
 │   ├── ui_theme.py, ui_widgets.py     # palettes/stylesheets and custom widgets
 │   ├── junk.py, backup.py, secrets.py, dbus_service.py
 │   └── ...
@@ -141,6 +142,7 @@ NewsReader/
 | Queue | `queue.py` – `QueueManager` |
 | NZB / post-processing | `nzb.py` – `parse_nzb`, `build_nzb`; `postproc.py` – `PostProcessJob` |
 | Discovery | `probe.py` – `probe`, `match_descriptor`; `peek.py` – `archive_entries` |
+| Clean up | `cleanup.py` – `scan_folders`, `classify`; `ui_cleanup_tab.py` – `CleanupView` |
 | Indexers / automation | `indexers.py` – `NewznabClient`; `automation.py` – `download_window`, `item_matches_rules` |
 | Background work | `jobs.py` – `ServerJob`, `HeaderFetchJob`, `DownloadJob`, `ProbeJob`, `IndexerTestJob` |
 | UI | `ui.py` – `MainWindow`; `ui_*_tab.py` – the tab mixins; `ui_theme.py` / `ui_widgets.py` – styling and widgets; `dialogs/` – the dialogs (`__init__.py` re-exports them); `learning.py` – help content |
@@ -178,6 +180,9 @@ NewsReader/
 - Download batches share one connection window: pausing or removing one
   active file pauses the whole batch. Every active file shows its own speed
   and ETA; the speed pill and graph show the batch total.
+- The Clean Up tab is a prototype: it verifies by a completed History record
+  and the presence of extracted content, not by member-level archive checks,
+  so "Not verified" folders need a look before cleaning.
 - Antivirus scanning is optional and only runs when `clamscan` is installed;
   infected files are moved to a `.quarantine` folder inside the release folder.
 - Archive passwords are passed to `7z`/`unrar`/`unzip` as `-p…` arguments

@@ -66,7 +66,8 @@ class ServerJob(QThread):
     def __init__(self, cfg, mode, parent=None):
         super().__init__(parent)
         self.cfg = cfg
-        self.mode = mode  # "test" or "groups"
+        self.mode = mode  # "test", "groups" or "posting"
+        self.posting_allowed = None
 
     def run(self):
         cfg = self.cfg
@@ -80,6 +81,22 @@ class ServerJob(QThread):
             if self.mode == "test":
                 who = f" as {cfg['username']}" if cfg["username"] else ""
                 self.succeeded.emit(f"Connected{who}.\nServer says: {client.greeting}")
+                return
+
+            if self.mode == "posting":
+                allowed, message = client.posting_status()
+                self.posting_allowed = allowed
+                if allowed is None:
+                    self.succeeded.emit(
+                        f"The server did not say whether posting is allowed ({message})."
+                    )
+                elif allowed:
+                    self.succeeded.emit("Your provider allows posting.")
+                else:
+                    self.succeeded.emit(
+                        "Your provider does not allow posting: request posting "
+                        "access from them (usually by email or in your account page)."
+                    )
                 return
 
             groups = []

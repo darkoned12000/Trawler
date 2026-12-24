@@ -140,6 +140,20 @@ def _history(painter, size):
     painter.drawLine(QPointF(size / 2, size / 2), QPointF(size * 0.64, size * 0.6))
 
 
+def _clean(painter, size):
+    """A bin: the Clean Up tab's icon."""
+    lid = size * 0.3
+    painter.drawLine(QPointF(size * 0.26, lid), QPointF(size * 0.74, lid))
+    painter.drawLine(QPointF(size * 0.42, lid), QPointF(size * 0.44, size * 0.2))
+    painter.drawLine(QPointF(size * 0.44, size * 0.2), QPointF(size * 0.56, size * 0.2))
+    painter.drawLine(QPointF(size * 0.56, size * 0.2), QPointF(size * 0.58, lid))
+    painter.drawLine(QPointF(size * 0.33, lid), QPointF(size * 0.37, size * 0.8))
+    painter.drawLine(QPointF(size * 0.67, lid), QPointF(size * 0.63, size * 0.8))
+    painter.drawLine(QPointF(size * 0.37, size * 0.8), QPointF(size * 0.63, size * 0.8))
+    painter.drawLine(QPointF(size * 0.46, size * 0.42), QPointF(size * 0.47, size * 0.7))
+    painter.drawLine(QPointF(size * 0.54, size * 0.42), QPointF(size * 0.53, size * 0.7))
+
+
 def _learn(painter, size):
     painter.drawPolyline(QPolygonF([
         QPointF(size * 0.5, size * 0.25), QPointF(size * 0.18, size * 0.18),
@@ -162,6 +176,7 @@ DRAWERS = {
     "schedule": _schedule, "folder": _folder, "video": _video, "audio": _audio,
     "archive": _archive, "image": _image, "text": _text, "par2": _par2,
     "browse": _browse, "downloads": _downloads, "history": _history, "learn": _learn,
+    "clean": _clean,
     "theme": _theme,
 }
 

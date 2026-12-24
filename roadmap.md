@@ -3,7 +3,7 @@
 **Name:** Trawler (decided 2026-12-07; logo in `assets/Trawler_Logo.png`, with the full-size source `Trawler_Logo2.png` as fallback)
 **Goal:** A simple, GUI-first Usenet binary downloader for Linux in the spirit of GrabIt: add a server, browse or search groups, click a post, download the files. The desktop app is the product; an optional local web dashboard serves headless and remote use, and no separate indexer setup is required for basic use.
 **Stack (current):** Python 3.13+, PySide6 (Qt 6), SQLite, custom NNTP client (`nntplib` was removed in Python 3.13).
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-24
 
 Legend: ✅ done · 🚧 in progress · ⬜ planned · 💡 idea / maybe
 
@@ -380,6 +380,15 @@ of it is committed work.
   notes, see whether a newer posting exists in the cached headers, re-check
   availability with STAT sampling, and download it later (View → Wish list…,
   or right-click a post → Save to wish list)
+- 🚧 Clean Up tab (prototype): scans the download folders for archive, PAR2,
+  temporary and sample files left after post-processing, groups them by release
+  and shows reclaimable space with per-folder bars and drive free space. A
+  folder is only pre-checked when a completed History record and extracted
+  content exist; active queue folders are locked, and individual files can be
+  unchecked (e.g. to keep a .nfo). Cleaning moves the packaging files to
+  `.trash` (or deletes them) and never touches content. Next:
+  member-level verification against the archive listing, duplicate detection
+  by PAR2 FileId and an optional auto-clean hook.
 - ✅ Discovery centre: group directory with description, derived category,
   article activity, latest article number, text/binary type, posting policy
   and subscription state, plus a category filter (Discover tab → Directory)
@@ -660,10 +669,36 @@ Implemented from the reviews of discovery, multipart ordering, archive handling 
 - ✅ Per-file speed and ETA in the queue (the pill keeps the batch total)
 - ✅ The launchpad ("Start here") can be dismissed for the session; View → Start page restores it, and its logo watermark stays
 - ✅ The speed pill keeps a fixed width, so the corner buttons no longer shift when it updates
+- ✅ The Post Article view shows the server's posting permission (`MODE READER`) and the group's policy (read-only/moderated), so a user knows to request posting access from their provider
 
 Next in this round: one-pass PAR2 repair, structured per-file results, passwords
 off the command line, search syntax, `done_bytes` consistency, plugin timeouts,
 keyring coverage, CLI polish, the full SABnzbd API and Apprise notifications.
+
+---
+
+## Quality-of-life ideas worth doing next
+
+### Small, high impact
+1. ⬜ **Clean Up follow-ups** – an *Empty trash* action with its size, an optional auto-clean after successful post-processing, and member-level verification so more folders reach "Safe".
+2. ⬜ **Per-file queue control** – pause/remove one file in an active batch instead of the whole batch (the last big queue limitation).
+3. ⬜ **Search syntax** – phrases, `OR` and `author:`, plus removable chips for the Smart interpretation.
+4. ⬜ **Saved-search watches** – a desktop notification when a saved search gets new hits.
+5. ⬜ **Notification targets** – Apprise/email beyond desktop + webhook, with per-event toggles.
+6. ⬜ **Clickable notifications** – clicking "download finished" opens the item or folder.
+7. ⬜ **Keyring coverage** – proxy passwords, indexer API keys and the API token, so no secrets stay in the JSON.
+8. ⬜ **CLI polish** – `--json` output and progress bars for scripting.
+9. ⬜ **First-run import** – offer "import from SABnzbd / Pan" in the wizard itself.
+10. ⬜ **Statistics per day** – the dashboard only tracks months and servers today.
+
+### Medium
+11. ⬜ **Direct unpack while downloading** – big perceived-speed win on large releases.
+12. ⬜ **Stream from the queue** – the local HTTP range server discussed earlier, plus a player.
+13. ⬜ **Web UI expansion** – browse/search/add from the dashboard, and a systemd unit for headless hosts.
+14. ⬜ **Packaging** – AppImage/Flatpak remains the biggest barrier for new users.
+
+### Larger projects
+15. ⬜ **A native yEnc decoder** (multi-gigabit throughput), **full SABnzbd API compatibility**, and **multi-user web access**.
 
 ---
 

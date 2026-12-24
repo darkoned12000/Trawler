@@ -372,6 +372,31 @@ class HeaderProtocolTests(unittest.TestCase):
         self.assertEqual(mode, "xover")
         self.assertEqual([row["article"] for row in rows], [1, 2, 3])
 
+    def test_posting_status_reads_mode_reader(self):
+        with FakeNNTPServer(handler_for(sample_articles(1))) as server:
+            client = self.connect(server)
+            try:
+                allowed, message = client.posting_status()
+            finally:
+                client.quit()
+        self.assertTrue(allowed)
+        self.assertIn("Posting allowed", message)
+
+    def test_posting_status_reports_a_prohibited_account(self):
+        def handler(command, arg):
+            if command == "MODE":
+                return "201 Posting prohibited", None
+            return "200 ready", None
+
+        with FakeNNTPServer(handler) as server:
+            client = self.connect(server)
+            try:
+                allowed, message = client.posting_status()
+            finally:
+                client.quit()
+        self.assertFalse(allowed)
+        self.assertIn("prohibited", message)
+
 
 if __name__ == "__main__":
     unittest.main()

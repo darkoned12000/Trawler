@@ -475,6 +475,12 @@ class BrowseTabMixin:
         self._reload_posts_async()
         self._reset_detail_panel()
 
+    def _detail_tab_changed(self, index):
+        """Opening the Post Article tab asks the provider about posting."""
+        if self.detail_tabs.widget(index) is self.post_page:
+            self._check_posting_access()
+            self._update_posting_hint()
+
     def _show_binary_guide(self):
         box = QMessageBox(self)
         box.setWindowTitle(self.tr("How binary posts work"))
@@ -1125,6 +1131,7 @@ class BrowseTabMixin:
         post_layout = QVBoxLayout(self.post_page)
         post_layout.setContentsMargins(0, 4, 0, 0)
         self.post_composer = PostComposer(self.config, "", self.post_page)
+        self.post_composer.groups.textChanged.connect(self._update_posting_hint)
         post_layout.addWidget(self.post_composer, 1)
         post_actions = QHBoxLayout()
         self.post_send_btn = QPushButton(self.tr("Post"))
@@ -1137,6 +1144,7 @@ class BrowseTabMixin:
         post_actions.addStretch(1)
         post_layout.addLayout(post_actions)
         self.detail_tabs.addTab(self.post_page, self.tr("Post Article"))
+        self.detail_tabs.currentChanged.connect(self._detail_tab_changed)
 
         detail.addWidget(self.detail_tabs, 1)
         self.detail_actions = QHBoxLayout()

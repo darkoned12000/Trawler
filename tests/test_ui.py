@@ -42,6 +42,7 @@ from trawler import (
     ui_downloads_tab,
     ui_groups_panel,
     ui_icons,
+    ui_posting,
     ui_posts_panel,
     ui_theme,
     ui_widgets,
@@ -87,7 +88,7 @@ class MainWindowTests(QtTestCase):
 
     def test_window_builds(self):
         self.assertIsNotNone(self.win.post_tree.model())
-        self.assertEqual(self.win.tabs.count(), 4)
+        self.assertEqual(self.win.tabs.count(), 5)
         self.assertEqual(self.win.post_model.rowCount(), 0)
 
     def test_group_tree_details_and_marks(self):
@@ -587,6 +588,20 @@ class MainWindowTests(QtTestCase):
         self.assertIn("Repairing ✗", self.win.downloads_tab.postprocess_timeline.text())
         self.assertIn("backup server", self.win.downloads_tab.postprocess_note.text())
         self.assertIn("Extracting –", self.win.downloads_tab.postprocess_timeline.text())
+        self.assertIn("– not needed", self.win.downloads_tab.postprocess_timeline.text())
+        colours = ui_theme.status_colours(self.win.downloads_tab.palette())
+        timeline = self.win.downloads_tab.postprocess_timeline.text()
+        self.assertIn(colours["ok"], timeline)      # verified
+        self.assertIn(colours["error"], timeline)   # repair failed
+        self.assertIn(colours["muted"], timeline)   # skipped stages
+
+    def test_postprocess_completion_message(self):
+        tab = self.win.downloads_tab
+        tab._show_postprocess_complete()
+        self.assertFalse(tab.postprocess_complete.isHidden())
+        text = tab.postprocess_complete.text()
+        self.assertIn("awaiting next job to process", text)
+        self.assertIn(ui_theme.status_colours(tab.palette())["ok"], text)
 
     def test_details_panel_toggles_and_layout_is_saved(self):
         self.assertTrue(self.win.details_panel.isVisibleTo(self.win))
@@ -2729,6 +2744,38 @@ class UiReviewFixTests(QtTestCase):
         self.win.close()
         super().tearDown()
 
+    def test_posting_hint_follows_the_group_and_provider(self):
+        win = self.win
+        note = win.post_composer.posting_note
+        win.cached_groups = [("alt.readonly", 1, "", "n", 10, 1)]
+        win.post_composer.groups.setText("alt.readonly")
+        self.assertFalse(note.isHidden())
+        self.assertIn("does not accept posts", note.text())
+        win.cached_groups = [("alt.mod", 1, "", "m", 10, 1)]
+        win.post_composer.groups.setText("alt.mod")
+        self.assertIn("Moderated", note.text())
+        win.cached_groups = [("alt.ok", 1, "", "y", 10, 1)]
+        win.post_composer.groups.setText("alt.ok")
+        win._posting_access = False
+        win._update_posting_hint()
+        self.assertIn("request", note.text())
+        self.assertIn("posting access", note.text())
+        win._posting_access = True
+        win._update_posting_hint()
+        self.assertIn("allowed", note.text())
+
+    def test_posting_access_is_checked_once(self):
+        self.win.config["host"] = "news.example.com"
+        with patch.object(ui_posting, "ServerJob") as job_class:
+            self.win._check_posting_access()
+            self.win._check_posting_access()
+        self.assertEqual(job_class.call_count, 1)
+
+    def test_taking_an_nzblnk_password_before_any_link_is_empty(self):
+        # Regression: the view used to have no _nzblnk_password until a link
+        # was opened, so importing any NZB raised AttributeError.
+        self.assertEqual(self.win._take_nzblnk_password(), "")
+
     def test_nzblnk_link_starts_a_search(self):
         view = self.win.downloads_tab
         calls = []
@@ -2816,6 +2863,38 @@ class UiReviewFixTests(QtTestCase):
             view._poll_playback()
         view._play_timer.stop.assert_called_once()
 
+
+    def test_the_cleanup_legend_explains_the_states(self):
+        legend = self.win.cleanup_tab.legend.text()
+        for name in ("Safe", "Probably safe", "Not verified", "Active"):
+            self.assertIn(name, legend)
+        self.assertIn("pre-checked", legend)
+        self.assertIn("kept", legend)
+
+    def test_cleanup_file_checks_follow_the_folder(self):
+        tab = self.win.cleanup_tab
+        folder = Path(self._tmp.name) / "Release"
+        folder.mkdir()
+        (folder / "a.rar").write_bytes(b"x" * 10)
+        (folder / "b.nfo").write_bytes(b"y" * 5)
+        tab._entries = [{
+            "folder": folder,
+            "files": [
+                {"path": folder / "a.rar", "kind": "archive", "size": 10},
+                {"path": folder / "b.nfo", "kind": "sample", "size": 5},
+            ],
+            "reclaimable": 15, "kept": 0, "state": "safe", "reason": "",
+        }]
+        tab._fill()
+        item = tab.tree.topLevelItem(0)
+        self.assertEqual(item.checkState(0), Qt.Checked)
+        self.assertEqual(item.child(0).checkState(0), Qt.Checked)
+        item.child(1).setCheckState(0, Qt.Unchecked)  # keep the .nfo
+        self.assertEqual(item.checkState(0), Qt.PartiallyChecked)
+        self.assertEqual(
+            [entry_file["path"].name for _entry, entry_file in tab._selected_files()],
+            ["a.rar"],
+        )
 
     def test_the_start_page_can_be_dismissed_and_restored(self):
         win = self.win

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+from .config import primary_server
 from .db import (
     record_posted_articles,
     set_posted_status,
@@ -18,6 +19,7 @@ from .dialogs import (
 )
 from .jobs import (
     PostJob,
+    ServerJob,
 )
 from .utils import (
     normalize_message_id,
@@ -26,6 +28,77 @@ from .utils import (
 
 class PostingMixin:
     """Composing and sending posts: the composer, the posting queue and posted articles."""
+
+    def _update_posting_hint(self, *_):
+        """The posting status under the composer's article box."""
+        if not hasattr(self, "post_composer"):
+            return
+        group = self.post_composer.groups.text().split(",")[0].strip()
+        flag = ""
+        for row in getattr(self, "cached_groups", []):
+            if row[0] == group:
+                flag = (row[3] or "").lower()
+                break
+        if flag == "n":
+            self.post_composer.set_posting_status(
+                "This group does not accept posts.", "error"
+            )
+            return
+        if flag == "m":
+            self.post_composer.set_posting_status(
+                "Moderated group: your post is sent to the moderator.", "warn"
+            )
+            return
+        access = getattr(self, "_posting_access", None)
+        if access is True:
+            self.post_composer.set_posting_status("Posting access: allowed.", "ok")
+        elif access is False:
+            self.post_composer.set_posting_status(
+                "Your provider does not allow posting. Contact them to request "
+                "posting access (usually by email or in your account page).",
+                "error",
+            )
+        else:
+            self.post_composer.set_posting_status("")
+
+    def _check_posting_access(self):
+        """Ask the provider once per session whether posting is allowed."""
+        if getattr(self, "_posting_checked", False):
+            return
+        if getattr(self, "_posting_job", None) is not None:
+            return
+        primary = primary_server(self.config)
+        if not primary.get("host"):
+            return
+        self._posting_checked = True
+        cfg = {
+            "host": primary.get("host", ""),
+            "port": int(primary.get("port", 563)),
+            "ssl": primary.get("ssl", True),
+            "username": primary.get("username", ""),
+            "password": primary.get("password", ""),
+            "proxy": primary.get("proxy") or {},
+        }
+        job = ServerJob(cfg, "posting", self)
+        self._posting_job = job
+        job.succeeded.connect(self._posting_access_ready)
+        job.failed.connect(self._posting_check_failed)
+        job.finished.connect(self._posting_check_finished)
+        job.start()
+
+    def _posting_access_ready(self, _message):
+        job = self.sender()
+        self._posting_access = getattr(job, "posting_allowed", None)
+        self._update_posting_hint()
+
+    def _posting_check_failed(self, message):
+        self._log(f"Could not check posting access: {message}")
+
+    def _posting_check_finished(self):
+        job = self.sender()
+        if job is not None:
+            self._posting_job = None
+            job.deleteLater()
 
     def _open_post_dialog(self, reply_to=None):
         dialog = PostDialog(self.config, self.current_group or "", self)

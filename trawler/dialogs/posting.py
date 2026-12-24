@@ -38,6 +38,7 @@ from ..jobs import (
     PostJob,
 )
 from ..posting import build_cancel_article
+from ..ui_theme import status_colours
 from .widgets import ListFormEditor
 
 
@@ -100,6 +101,11 @@ class PostComposer(QWidget):
         file_form.addRow("Part size", self.part_size)
         file_form.addRow("", self.create_par2)
         layout.addWidget(self.file_page, 1)
+
+        self.posting_note = QLabel("")
+        self.posting_note.setWordWrap(True)
+        self.posting_note.hide()
+        layout.addWidget(self.posting_note)
 
         self.remember = QCheckBox("Remember my name and email")
         self.remember.setChecked(True)
@@ -188,6 +194,20 @@ class PostComposer(QWidget):
         is_file = self.kind.currentData() == "file"
         self.text_page.setVisible(not is_file)
         self.file_page.setVisible(is_file)
+
+    def set_posting_status(self, text, level="info"):
+        """Show the posting status under the article box ("" hides it)."""
+        if not text:
+            self.posting_note.hide()
+            return
+        colours = status_colours(self.palette())
+        colour = {
+            "ok": colours["ok"],
+            "warn": colours["warn"],
+            "error": colours["error"],
+        }.get(level, colours["muted"])
+        self.posting_note.setText(f'<span style="color:{colour};">{text}</span>')
+        self.posting_note.show()
 
     def _choose_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose a file to post")

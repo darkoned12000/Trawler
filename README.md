@@ -55,6 +55,12 @@ paths and API keys before committing them.
   grouped by FileId), RAR/ZIP/7z extraction with a password list (7z or unrar),
   an optional ClamAV scan with quarantine, cleanup, category folders and an
   optional script.
+- **Clean up** - a maintenance tab that scans the download folders for
+  leftover archives, PAR2 and temporary files, groups them per release with
+  reclaimable-space bars and drive free space, and cleans only what it can
+  verify (a completed History record and extracted content present). Packaging
+  goes to a trash folder by default, individual files can be unchecked, and
+  extracted content is never touched.
 - **Servers** - multiple providers with priorities and automatic fallback for
   missing parts, per-server statistics and fill reports, HTTP/SOCKS5 proxies
   (also used for indexer/RSS traffic), IPv6 and verified SSL/TLS.
@@ -259,6 +265,12 @@ identity, one or more groups, a subject and either a text body or a file to
 upload. Binaries are split into parts (default 750 KB), yEnc-encoded and posted
 with an optional PAR2 set; an NZB is written next to the file. Your provider
 must allow posting.
+
+The Post Article view shows your posting status under the article box: the
+group's policy from the server's group list (read-only or moderated) and,
+once you open the tab, whether your provider account may post at all. Many
+providers require you to request posting access - usually by email or in your
+account page - so a red note there means to contact them.
 
 Half-written posts can be kept as **drafts** (saved locally and reopened from
 the composer), several posts can be sent at once (they wait in a posting queue

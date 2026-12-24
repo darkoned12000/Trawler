@@ -37,6 +37,7 @@ required.
 | `test_queue.py` | Queue manager: enqueue → complete, pause/resume, retry missing parts, crash recovery, priorities and reordering |
 | `test_nzb.py` | NZB parsing/writing round-trip, filename fallback, merge/dedupe, splitting, building from post nodes |
 | `test_postproc.py` | Split-archive ranking, primary volume choice, extract command building and tool preference, PAR2 verify/repair, PAR2 metadata renaming, archive extraction, password retries, low-disk handling |
+| `test_cleanup.py` | The Clean Up scanner: file classification, folder grouping, safety states, progress, cancellation, trash exclusion |
 | `test_peek.py` | Archive listings from partial data: RAR4/RAR5 file headers, ZIP central directory from a tail, 7z plain and LZMA-encoded headers, encrypted-header detection |
 | `test_probe.py` | Pre-download probing: yEnc head metadata, PAR2 index discovery (also yEnc-wrapped), 16 KiB descriptor matching for part-1/single-part articles, archive listings in the result |
 | `test_search.py` | FTS5 header search, group/size filters, exclusions, query building, index rebuild, saved searches |

@@ -632,19 +632,26 @@ def build_stylesheet(palette, theme=None):
         QTimeEdit:focus, QDateTimeEdit:focus, QListWidget:focus {{
             border: 1px solid {accent};
         }}
-        QCheckBox::indicator, QRadioButton::indicator {{
+        QCheckBox::indicator, QRadioButton::indicator,
+        QTreeView::indicator, QListView::indicator {{
             width: 14px;
             height: 14px;
             border: 1px solid {border};
             border-radius: 3px;
             background: {surface};
         }}
-        QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
+        QCheckBox::indicator:hover, QRadioButton::indicator:hover,
+        QTreeView::indicator:hover, QListView::indicator:hover {{
             border-color: {accent};
         }}
-        QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
+        QCheckBox::indicator:checked, QRadioButton::indicator:checked,
+        QTreeView::indicator:checked, QListView::indicator:checked {{
             background: {accent};
             border-color: {accent};
+        }}
+        QTreeView::indicator:indeterminate, QListView::indicator:indeterminate {{
+            background: {status["warn"]};
+            border-color: {status["warn"]};
         }}
         QRadioButton::indicator {{ border-radius: 7px; }}
 

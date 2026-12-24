@@ -134,6 +134,8 @@ def handler_for(articles, group="alt.test", support=("OVER",), low=1, high=None,
     def handler(command, arg):
         if command == "POST":
             return "340 send article to be posted", None
+        if command == "MODE":
+            return "200 Posting allowed", None
         if command == "GROUP":
             if group is None:
                 return "411 no such group", None

@@ -57,6 +57,14 @@ class ThemeRegistryTests(QtTestCase):
         self.assertIn("#ff2a6d", sheet)
         self.assertIn("border-radius: 2px", sheet)
 
+    def test_item_view_checkboxes_are_styled(self):
+        palette = ui_theme.palette_for(self.app, "dark")
+        sheet = ui_theme.build_stylesheet(palette, "dark")
+        # Unchecked boxes in trees/lists must stay visible on every theme.
+        self.assertIn("QTreeView::indicator", sheet)
+        self.assertIn("QTreeView::indicator:checked", sheet)
+        self.assertIn("QTreeView::indicator:indeterminate", sheet)
+
     def test_stylized_themes_add_their_own_effects(self):
         effects = {
             "cyberpunk": ("qlineargradient", "rgba(255, 42, 109"),

@@ -125,6 +125,8 @@ class DownloadsView(QWidget):
         self._postprocessed_paths = set()
         self._last_postprocess_paths = []
         self._postprocess_batch = None
+        self._postprocess_cancelled = False
+        self._nzblnk_password = ""
         self._quota_warned = set()
         self._quota_paused_month = ""
         self._watch_job = None
@@ -590,6 +592,7 @@ class DownloadsView(QWidget):
         self._render_postprocess_timeline()
         self.postprocess_note.clear()
         self.postprocess_job = PostProcessJob(paths, settings, self)
+        self.postprocess_complete.hide()
         self.postprocess_job.log.connect(self._log)
         self.postprocess_job.stage.connect(self._postprocess_stage)
         self.postprocess_job.finished_ok.connect(self._postprocess_finished)
@@ -619,12 +622,29 @@ class DownloadsView(QWidget):
             "pending": "○", "running": "…", "done": "✓",
             "failed": "✗", "skipped": "–",
         }
-        parts = [
-            f"{label} {marks.get(self._postprocess_stages.get(stage, 'pending'), '○')}"
-            for stage, label in labels
-            if stage != "download" or "download" in self._postprocess_stages
-        ]
-        self.postprocess_timeline.setText("   ".join(parts))
+        colours = status_colours(self.palette())
+        state_colours = {
+            "done": colours["ok"],       # green
+            "failed": colours["error"],  # red
+            "skipped": colours["muted"], # grey
+            "running": colours["info"],
+        }
+        parts = []
+        for stage, label in labels:
+            if stage == "download" and "download" not in self._postprocess_stages:
+                continue
+            state = self._postprocess_stages.get(stage, "pending")
+            piece = f"{label} {marks.get(state, '○')}"
+            colour = state_colours.get(state)
+            parts.append(
+                f'<span style="color:{colour};">{piece}</span>' if colour else piece
+            )
+        text = "   ".join(parts)
+        if "skipped" in self._postprocess_stages.values():
+            text += (
+                f'   <span style="color:{colours["muted"]};">(– not needed)</span>'
+            )
+        self.postprocess_timeline.setText(text)
 
     def _finalize_postprocess_stages(self):
         for stage, state in list(self._postprocess_stages.items()):
@@ -699,10 +719,22 @@ class DownloadsView(QWidget):
         self.queue_model.set_postprocess_active("")
         self.postprocess_cancel_btn.setEnabled(False)
         self.postprocess_retry_btn.setEnabled(bool(self._last_postprocess_paths))
+        if not self._postprocess_cancelled:
+            self._show_postprocess_complete()
+        self._postprocess_cancelled = False
         self._run_next_postprocess()
+
+    def _show_postprocess_complete(self):
+        colour = status_colours(self.palette())["ok"]
+        self.postprocess_complete.setText(
+            f'<span style="color:{colour};">Post-Processing has completed, '
+            "awaiting next job to process</span>"
+        )
+        self.postprocess_complete.show()
 
     def _cancel_postprocess(self):
         if self.postprocess_job is not None and self.postprocess_job.isRunning():
+            self._postprocess_cancelled = True
             self.postprocess_job.cancel()
             self._log("Cancelling post-processing…")
             self.postprocess_cancel_btn.setEnabled(False)
@@ -816,11 +848,17 @@ class DownloadsView(QWidget):
         self.postprocess_timeline = QLabel(
             "Idle – post-processing runs after a download batch finishes."
         )
+        self.postprocess_timeline.setTextFormat(Qt.RichText)
         self.postprocess_timeline.setWordWrap(True)
+        self.postprocess_complete = QLabel("")
+        self.postprocess_complete.setTextFormat(Qt.RichText)
+        self.postprocess_complete.setWordWrap(True)
+        self.postprocess_complete.hide()
         self.postprocess_note = QLabel("")
         self.postprocess_note.setWordWrap(True)
         self.postprocess_note.setObjectName("mutedHint")
         postproc_layout.addWidget(self.postprocess_timeline)
+        postproc_layout.addWidget(self.postprocess_complete)
         postproc_layout.addWidget(self.postprocess_note)
         postproc_actions = QHBoxLayout()
         self.postprocess_cancel_btn = QPushButton(self.tr("Cancel"))

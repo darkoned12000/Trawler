@@ -61,6 +61,7 @@ from .plugins import PluginManager
 from .queue import QueueManager
 from .ui_automation import AutomationMixin
 from .ui_browse_tab import BrowseTabMixin
+from .ui_cleanup_tab import CleanupView
 from .ui_common import POST_LOAD_LIMIT
 from .ui_context import AppContext
 from .ui_details_panel import DetailsPanelMixin
@@ -120,6 +121,9 @@ class MainWindow(
         self._recovery_holds = {}
         self._postprocess_batch = None
         self._nzblnk_password = ""
+        self._posting_access = None
+        self._posting_job = None
+        self._posting_checked = False
         self._sab_jobs = set()
         self._details_visible = True
         self._last_split_sizes = None
@@ -210,12 +214,17 @@ class MainWindow(
         self.history_tab.log_message.connect(self._log)
         self.history_tab.status_message.connect(self._set_status)
         self.history_tab.viewer_requested.connect(self._open_info_viewer)
+        self.cleanup_tab = CleanupView(
+            self.config, self._server_key, self._download_dir, self
+        )
+        self.tabs.addTab(self.cleanup_tab, self.tr("Clean up"))
+        self.cleanup_tab.log_message.connect(self._log)
         self.tabs.currentChanged.connect(self._tab_changed)
         self.learning_tab = LearningView(self.config, self)
         self.tabs.addTab(self.learning_tab, self.tr("Learning Center"))
         self.learning_tab.action_requested.connect(self._run_learning_action)
         tab_colour = self.palette().color(QPalette.Text).name()
-        for index, name in enumerate(("browse", "downloads", "history", "learn")):
+        for index, name in enumerate(("browse", "downloads", "history", "clean", "learn")):
             self.tabs.setTabIcon(index, icon(name, tab_colour))
         self._build_status_bar()
         self._build_menu()
@@ -428,6 +437,8 @@ class MainWindow(
     def _tab_changed(self, index):
         if self.tabs.widget(index) is getattr(self, "history_tab", None):
             self.history_tab.reload()
+        elif self.tabs.widget(index) is getattr(self, "cleanup_tab", None):
+            self.cleanup_tab.refresh()
 
     def _open_info_viewer(self, path=None):
         dialog = InfoViewerDialog(path, self)
@@ -690,7 +701,7 @@ class MainWindow(
         if not hasattr(self, "tabs"):
             return
         colour = palette.color(QPalette.Text).name()
-        for index, name in enumerate(("browse", "downloads", "history", "learn")):
+        for index, name in enumerate(("browse", "downloads", "history", "clean", "learn")):
             if index < self.tabs.count():
                 self.tabs.setTabIcon(index, icon(name, colour))
 
@@ -1246,6 +1257,7 @@ class MainWindow(
             self.status_label.setText(self.tr("Background work did not stop in time; try closing again."))
             event.ignore()
             return
+        self.cleanup_tab.stop()
         if not self._headless:
             # A headless window was never shown: saving its layout would
             # overwrite the user's real geometry and splitter sizes.
